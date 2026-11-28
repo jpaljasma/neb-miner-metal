@@ -21,13 +21,20 @@ On the 64 GB M1 Max, the miner preloads the Metal pipelines and prepares gradien
 
 ## Pool mining on M1 Max
 
-In a 30-minute Suprnova pool run on the same Mac, Kepler averaged **23.22 MH/s** and TESS averaged **93.30 MH/s**. Each rate counts completed tickets over the time the pool assigned that model, including setup. Suprnova accepted 59 of 59 Kepler shares and 19 of 20 TESS shares. One TESS share went stale at a job change. [Pool tests and tuning](docs/metal-pool-tuning.md)
+During the first 30 min 02 s of a Suprnova session on November 28, 2026, the M1 Max averaged **56.31 MH/s on Kepler** and **343.67 MH/s on TESS** with ten CPU threads enabled for sky search. Each rate divides completed tickets by the time the pool assigned that model, including setup. [Session report calculator](tools/report_metal_session.py)
+
+| Model | Assigned time | Completed tickets | Accepted shares | Stale shares |
+| --- | ---: | ---: | ---: | ---: |
+| Kepler | 1,432.72 s | 80,681,538,305 | 40 | 1 |
+| TESS | 369.46 s | 126,972,873,616 | 44 | 1 |
+
+The dashboard’s **AVG ACTIVE** uses scanner work time. The job mix and time spent preparing each model affect the rates seen in a pool session. [Pool tests and tuning](docs/metal-pool-tuning.md)
 
 When a job changes model weights, the GPU builds a lookup table of pair digests. On held-out M1 Max jobs, using one 32-lane SIMD group per pair and simplifying the dense arithmetic cut full table build time from **1.653 to 1.541 s on Kepler** and **270 to 239 ms on TESS**. Across six matched job starts per model, Metal completed **2.10% more Kepler tickets** and **1.06% more TESS tickets** in the first five seconds. [Model-turnover benchmarks](docs/metal-turnover.md#one-simd-group-per-pair)
 
 The miner uses the available CPU cores to prepare new model weights for the GPU. Across two M1 Max replays per model, ten setup threads produced **2.04–2.06× as many Kepler tickets** and **1.29–1.31× as many TESS tickets** as one thread during the first five seconds of a job. [CPU thread benchmark](docs/metal-turnover.md#cpu-threads-during-metal-job-setup)
 
-![NEB dashboard mining over TCP, with Kepler active, the last TESS job and recent pool replies](docs/images/metal-miner-dashboard.png)
+![NEB miner dashboard showing Kepler and TESS hashrates, GPU and CPU usage, and a 64-curve sky batch received and accepted in Recent Activity](docs/images/metal-miner-dashboard.png)
 
 ## Try it on your Mac
 
