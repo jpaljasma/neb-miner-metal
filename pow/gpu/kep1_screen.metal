@@ -150,16 +150,33 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
         // output words from one diagonal before doing work on the next.
         uint bi=(j+1)&3u, ci=(j+2)&3u, di=(j+3)&3u;
         uint x=a[j], y=b[bi], z=c[ci], w=d[di];
+        #if SPLIT_LAST
+        // The first two final outputs already determine their sample indices.
+        x += y; w = rotate(w ^ x, 16u); z += w; y = rotate(y ^ z, 12u);
+        x += y; w = rotate(w ^ x, 8u);
+        uint p = ranks[mulhi(x + init[j], args[12])], q = ranks[mulhi(w, args[12])];
+        rank_sum += p + q;
+        if (rank_sum >= 3u * live_tag) break;
+        largest = max(largest, max(p, q));
+        z += w; y = rotate(y ^ z, 7u);
+        p = ranks[mulhi(z + key.hi[ci], args[12])]; q = ranks[mulhi(y + key.lo[bi], args[12])];
+        rank_sum += p + q;
+        if (rank_sum >= 3u * live_tag) break;
+        largest = max(largest, max(p, q));
+        #else
         qr_word(x,y,z,w);
         uint4 words_j=uint4(x+init[j],y+key.lo[bi],z+key.hi[ci],w);
+        #endif
         #else
         uint4 words_j=words[j];
         #endif
+        #if !SPLIT_LAST
         uint4 sample=mulhi(words_j,uint4(args[12]));
         uint4 tagged=uint4(ranks[sample.x],ranks[sample.y],ranks[sample.z],ranks[sample.w]);
         rank_sum+=tagged.x+tagged.y+tagged.z+tagged.w;
         if(rank_sum>=3u*live_tag) break;
         largest=max(largest,max(max(tagged.x,tagged.y),max(tagged.z,tagged.w)));
+        #endif
     }
     live=rank_sum/live_tag;
     if(live==1) row=live_rows[largest-live_tag];

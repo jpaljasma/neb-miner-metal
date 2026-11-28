@@ -16,12 +16,13 @@
 //! can report is split ([`scan_complete`]).
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use neb_cpuminer::Session;
+use neb_cpuminer::{Session, Unit};
 use neb_pow::shares::{Arch, Dataset, Model, N1, N2, ShareBuffers};
 
 /// The kernel that evaluates the attempts on a device.
@@ -120,6 +121,10 @@ pub trait Scanner: Send {
     }
 
     fn request_roll(&self) -> bool {
+        false
+    }
+    /// Can a CPU reference ticket be prepared during a productive device scan?
+    fn parallel_reference_audit(&self) -> bool {
         false
     }
     /// Audit cadence for this scanner's batch size.
@@ -285,6 +290,48 @@ pub struct Lane {
     pub fallback: Option<Fallback>,
 }
 
+/// The scanning thread has at most one outstanding reference ticket. Both ends
+/// are owned by this worker; dropping it closes the request channel.
+struct ReferenceAuditor {
+    requests: mpsc::SyncSender<(Arc<Unit>, u32)>,
+    results: mpsc::Receiver<[u8; 32]>,
+}
+
+impl ReferenceAuditor {
+    fn start(dataset: Arc<dyn Dataset>) -> Option<Self> {
+        let (requests, input) = mpsc::sync_channel::<(Arc<Unit>, u32)>(1);
+        let (output, results) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("kepler-audit".into())
+            .spawn(move || {
+                let mut scratch = ShareBuffers::new();
+                while let Ok((unit, nonce)) = input.recv() {
+                    let ticket = reference_ticket(&mut scratch, &unit, &*dataset, nonce);
+                    if output.send(ticket).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { requests, results })
+    }
+
+    fn submit(&self, unit: &Arc<Unit>, nonce: u32) -> Option<&mpsc::Receiver<[u8; 32]>> {
+        self.requests.try_send((Arc::clone(unit), nonce)).ok()?;
+        Some(&self.results)
+    }
+}
+
+fn nonce_header(unit: &Unit, nonce: u32) -> [u8; 80] {
+    let mut header = unit.header;
+    header[76..].copy_from_slice(&nonce.to_le_bytes());
+    header
+}
+
+fn reference_ticket(scratch: &mut ShareBuffers, unit: &Unit, dataset: &dyn Dataset, nonce: u32) -> [u8; 32] {
+    scratch.ticket(&unit.model, dataset, blake3::hash(&nonce_header(unit, nonce)).as_bytes())
+}
+
 /// Starts a worker that mines the jobs of `session` with `scanner`, for a network of one model. `attempts` counts
 /// the attempts of this device and `mismatches` the nonces that the scanner returned and the CPU check refused.
 pub fn spawn_worker(
@@ -313,6 +360,7 @@ pub fn spawn_worker_with_fallback(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buffers = ShareBuffers::new();
+        let auditor = OnceCell::new();
         // the model loaded on each lane's scanner
         let mut lanes: Vec<(Lane, Option<Arc<Model>>)> = lanes.into_iter().map(|l| (l, None)).collect();
         let mut batches = 0u64;
@@ -355,10 +403,6 @@ pub fn spawn_worker_with_fallback(
                 continue;
             };
             let batch_started = std::time::Instant::now();
-            let reference = |buffers: &mut ShareBuffers, header: &mut [u8; 80], nonce: u32| {
-                header[76..80].copy_from_slice(&nonce.to_le_bytes());
-                buffers.ticket(&unit.model, &**dataset, blake3::hash(header).as_bytes())
-            };
             if !loaded.as_ref().is_some_and(|m| Arc::ptr_eq(m, &unit.model)) {
                 if let Err(e) = scanner.set_weights(&unit.model) {
                     eprintln!("neb-miner-gpu: cannot load the model on the device: {e}");
@@ -366,11 +410,10 @@ pub fn spawn_worker_with_fallback(
                 }
                 *loaded = Some(unit.model.clone());
                 if fallback.is_some() {
-                    let mut header = unit.header;
                     for i in 0..MODEL_PROBES as u32 {
                         let nonce = i.wrapping_mul(0x9E37_79B9);
-                        let want = reference(&mut buffers, &mut header, nonce);
-                        if !probe_ticket(&mut **scanner, &header, nonce, &want).unwrap_or(false) {
+                        let want = reference_ticket(&mut buffers, unit, &**dataset, nonce);
+                        if !probe_ticket(&mut **scanner, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false) {
                             if !switch(
                                 scanner,
                                 fallback,
@@ -397,19 +440,31 @@ pub fn spawn_worker_with_fallback(
                 continue;
             };
             let evaluated = loop {
-                let (hits, evaluated) =
-                    match scanner.mine_range_view(&unit.model, &unit.header, start, count, &unit.share_target.0) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            eprintln!("neb-miner-gpu: the device failed: {e}");
-                            return;
-                        }
-                    };
-                let mut header = unit.header;
+                let audit_nonce = start + count / 2;
+                let overlap = unit.slot == 0
+                    && fallback.is_some()
+                    && scanner.parallel_reference_audit()
+                    && (batches + 1).is_multiple_of(scanner.audit_batches());
+                let pending = if overlap {
+                    auditor
+                        .get_or_init(|| ReferenceAuditor::start(Arc::clone(dataset)))
+                        .as_ref()
+                        .and_then(|a| a.submit(unit, audit_nonce))
+                } else {
+                    None
+                };
+                let result = scanner.mine_range_view(&unit.model, &unit.header, start, count, &unit.share_target.0);
+                let (hits, evaluated) = match result {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("neb-miner-gpu: the device failed: {e}");
+                        return;
+                    }
+                };
                 confirmed.clear();
                 let mut refused = 0u64;
                 for &nonce in hits.iter() {
-                    let ticket = reference(&mut buffers, &mut header, nonce);
+                    let ticket = reference_ticket(&mut buffers, unit, &**dataset, nonce);
                     if unit.share_target.admits(&ticket) {
                         confirmed.push((nonce, ticket));
                     } else {
@@ -418,11 +473,15 @@ pub fn spawn_worker_with_fallback(
                 }
                 mismatches.fetch_add(refused, Ordering::Relaxed);
                 batches += 1;
+                let early_ticket = pending.and_then(|receiver| receiver.recv().ok());
                 let mut fault = refused > 0;
                 if fallback.is_some() && !fault && batches.is_multiple_of(scanner.audit_batches()) {
-                    let nonce = start + count / 2;
-                    let want = reference(&mut buffers, &mut header, nonce);
-                    fault = !probe_ticket(&mut **scanner, &header, nonce, &want).unwrap_or(false);
+                    // Table completion can change the audit cadence during this scan.
+                    // Always perform a due audit, even if no reference task was started.
+                    let want =
+                        early_ticket.unwrap_or_else(|| reference_ticket(&mut buffers, unit, &**dataset, audit_nonce));
+                    fault = !probe_ticket(&mut **scanner, &nonce_header(unit, audit_nonce), audit_nonce, &want)
+                        .unwrap_or(false);
                 }
                 if fault && fallback.is_some() {
                     if !switch(scanner, fallback, &unit.model, "the kernel disagrees with the reference") {

@@ -29,9 +29,18 @@ enum Fault {
     None,
     Always,
     InBatches,
+    AtAuditNonce,
 }
 
 impl Scanner for CpuScanner {
+    fn parallel_reference_audit(&self) -> bool {
+        self.fault == Fault::AtAuditNonce
+    }
+
+    fn audit_batches(&self) -> u64 {
+        if self.parallel_reference_audit() { 1 } else { neb_gpuminer::AUDIT_BATCHES }
+    }
+
     fn capacity(&self) -> u32 {
         64
     }
@@ -61,6 +70,8 @@ impl Scanner for CpuScanner {
             Fault::None => false,
             Fault::Always => true,
             Fault::InBatches => count > 1,
+            // Model probes pass. Only the midpoint probe of the first range fails.
+            Fault::AtAuditNonce => count == 1 && start == self.capacity() / 2,
         };
         if wrong && !hits.contains(&start) {
             hits.push(start);
@@ -254,4 +265,9 @@ fn a_kernel_wrong_on_a_new_model_is_replaced_by_k0() {
 fn a_kernel_that_returns_a_refused_nonce_in_a_batch_is_replaced_by_k0() {
     // the single-nonce probes of the model check pass; the batches do not
     a_faulty_kernel_is_replaced(Fault::InBatches, 0x09, "batches");
+}
+
+#[test]
+fn an_overlapped_audit_still_replays_the_faulty_range_on_the_fallback() {
+    a_faulty_kernel_is_replaced(Fault::AtAuditNonce, 0x0a, "parallel-audit");
 }

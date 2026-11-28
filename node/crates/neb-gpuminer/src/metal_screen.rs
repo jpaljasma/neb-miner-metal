@@ -127,6 +127,8 @@ fn prepare_header(args: &mut ScreenArgs, header: &[u8; 76], columns: bool) {
 }
 pub struct Screen {
     pair: ComputePipelineState,
+    early_pair: Option<ComputePipelineState>,
+    allow_early_pair: bool,
     recovered: Option<ComputePipelineState>,
     compact_tickets: bool,
     tuning: PairTuning,
@@ -170,7 +172,7 @@ impl Screen {
         mask: u8,
         tuning: PairTuning,
     ) -> Result<ComputePipelineState, String> {
-        Self::compile(device, check, mask, tuning, false)
+        Self::compile(device, check, mask, tuning, false, false)
     }
     fn compile(
         device: &metal::DeviceRef,
@@ -178,14 +180,16 @@ impl Screen {
         mask: u8,
         tuning: PairTuning,
         recover: bool,
+        split: bool,
     ) -> Result<ComputePipelineState, String> {
         let src = format!(
             concat!(
-                "#define DEFER_DIAGONALS {}\n#define CHECK_RECORDS {}\n#define SCALAR_CHACHA {}\n#define PAIRS_ONLY {}\n",
+                "#define SPLIT_LAST {}\n#define DEFER_DIAGONALS {}\n#define CHECK_RECORDS {}\n#define SCALAR_CHACHA {}\n#define PAIRS_ONLY {}\n",
                 "#define HEADER_COLUMNS {}\n#define HIGH_WORD {}\n#define GROUP_ARGS {}\n",
                 "#define RANK_QUADS {}\n#define COMPACT_TICKETS {}\n#define SCREEN_GROUP_THREADS {}\n",
                 "#define RANK_LAYOUT {}\n#define RECOVER_THREE {}\n#define SUPPORT_WORDS {}\n{}",
             ),
+            u8::from(split),
             u8::from(tuning.deferred_diagonals),
             u8::from(check),
             u8::from(mask & SCALAR_CHACHA != 0),
@@ -211,6 +215,7 @@ impl Screen {
     }
     #[cfg(feature = "metal-bench")]
     pub(super) fn set_pair_pipeline(&mut self, p: ComputePipelineState, mode: u8, tuning: PairTuning) {
+        self.allow_early_pair = false;
         self.pair = p;
         self.recovered = None;
         self.mode = mode;
@@ -222,6 +227,8 @@ impl Screen {
         let reference_tuning = PairTuning { ranks: tuning.ranks, ..Default::default() };
         Ok(Self {
             pair: Self::tuned_variant(device, false, mode, tuning)?,
+            early_pair: None,
+            allow_early_pair: !compact_tickets,
             recovered: None,
             compact_tickets,
             tuning,
@@ -273,10 +280,22 @@ impl Screen {
                     pair_mode(self.compact_tickets),
                     self.tuning,
                     true,
+                    false,
                 )?),
             }
         } else if check {
             &self.check
+        } else if arity <= 2 && self.allow_early_pair && tables.split_diagonal {
+            if self.early_pair.is_none() {
+                match Self::compile(queue.device(), false, pair_mode(false), self.tuning, false, true) {
+                    Ok(pipeline) => self.early_pair = Some(pipeline),
+                    Err(reason) => {
+                        eprintln!("using standard Kepler pair scanner: {reason}");
+                        self.allow_early_pair = false;
+                    }
+                }
+            }
+            self.early_pair.as_ref().unwrap_or(&self.pair)
         } else if arity <= 2 {
             &self.pair
         } else {
