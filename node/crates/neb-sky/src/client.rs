@@ -200,30 +200,32 @@ fn round_with_agent(agent: &ureq::Agent, config: &Config, stats: &Stats) -> Resu
         204 => return Ok(Round::Idle),
         other => return Err(Error::Status(other)),
     }
+    let curves = crate::read_batch(&raw).map_err(|_| Error::Reply)?;
+    let count = curves.len();
+    eprintln!("sky batch received {count} curves");
     stats.phase.store(Phase::Search as u8, Ordering::Relaxed);
     let start = Instant::now();
-    let Ok((result, workers)) = crate::run_counted(&raw, config.threads) else {
-        return Err(Error::Reply);
-    };
+    let (result, workers) = crate::search_curves(&raw, &curves, config.threads);
     stats.last_threads.store(workers as u64, Ordering::Relaxed);
     stats.last_search_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
     stats.phase.store(Phase::Post as u8, Ordering::Relaxed);
-    let (status, _) = request(agent, config, "/sky/v1/result", Some(&result))?;
-    match status {
-        200 => {
+    let reply = request(agent, config, "/sky/v1/result", Some(&result));
+    let (label, outcome) = match reply {
+        Ok((200, _)) => {
             stats.batches.fetch_add(1, Ordering::Relaxed);
-            stats
-                .curves
-                .fetch_add(((result.len() - 44) / (crate::KEEP * crate::ENTRY_BYTES)) as u64, Ordering::Relaxed);
+            stats.curves.fetch_add(count as u64, Ordering::Relaxed);
+            ("accepted", Ok(Round::Worked))
         }
-        409 => {} // Another worker settled the batch.
-        404 | 413 | 422 => {
+        Ok((409, _)) => ("already_settled", Ok(Round::Worked)),
+        Ok((404 | 413 | 422, _)) => {
             stats.refused.fetch_add(1, Ordering::Relaxed);
-            return Ok(Round::Refused);
+            ("refused", Ok(Round::Refused))
         }
-        other => return Err(Error::Status(other)),
-    }
-    Ok(Round::Worked)
+        Ok((status, _)) => ("unconfirmed", Err(Error::Status(status))),
+        Err(e) => ("unconfirmed", Err(e)),
+    };
+    eprintln!("sky result {label} {count} curves");
+    outcome
 }
 
 /// Empty queues poll near one minute. Consecutive failures use equal jitter with a

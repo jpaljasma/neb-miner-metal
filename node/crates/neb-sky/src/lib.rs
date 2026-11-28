@@ -194,11 +194,10 @@ pub fn run(raw: &[u8]) -> Result<Vec<u8>, BatchError> {
 /// # Errors
 /// When the batch file is refused.
 pub fn run_threads(raw: &[u8], threads: usize) -> Result<Vec<u8>, BatchError> {
-    run_counted(raw, threads).map(|(result, _)| result)
+    Ok(search_curves(raw, &read_batch(raw)?, threads).0)
 }
 
-pub(crate) fn run_counted(raw: &[u8], threads: usize) -> Result<(Vec<u8>, usize), BatchError> {
-    let curves = read_batch(raw)?;
+fn search_curves(raw: &[u8], curves: &[&[u8]], threads: usize) -> (Vec<u8>, usize) {
     let mut found = vec![[Entry::default(); KEEP]; curves.len()];
     let workers = threads.max(1).min(curves.len());
     if workers > 0 {
@@ -209,7 +208,7 @@ pub(crate) fn run_counted(raw: &[u8], threads: usize) -> Result<(Vec<u8>, usize)
             }
         };
         std::thread::scope(|scope| {
-            let (mut input, mut output) = (curves.as_slice(), found.as_mut_slice());
+            let (mut input, mut output) = (curves, found.as_mut_slice());
             for i in 0..workers - 1 {
                 let len = curves.len() / workers + usize::from(i < curves.len() % workers);
                 let (chunk, rest) = input.split_at(len);
@@ -232,7 +231,7 @@ pub(crate) fn run_counted(raw: &[u8], threads: usize) -> Result<(Vec<u8>, usize)
         out.extend_from_slice(&e.start.to_le_bytes());
         out.extend_from_slice(&[e.width, 0]);
     }
-    Ok((out, workers))
+    (out, workers)
 }
 
 #[cfg(test)]
@@ -285,7 +284,7 @@ mod tests {
                 raw.extend_from_slice(&40u16.to_le_bytes());
                 raw.extend((0..40u32).map(|j| (j * (i + 1)) as u8));
             }
-            let (parallel, workers) = run_counted(&raw, 10).unwrap();
+            let (parallel, workers) = search_curves(&raw, &read_batch(&raw).unwrap(), 10);
             assert_eq!(workers, expected);
             assert_eq!(parallel, run(&raw).unwrap());
         }

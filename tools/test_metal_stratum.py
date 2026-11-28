@@ -77,6 +77,14 @@ async def miner_log(proc, monitor):
         final = re.fullmatch(r"final attempts (\d+), mismatches (\d+), fallbacks (\d+)", msg)
         slot = re.fullmatch(r"slot (sample|final) (\d+) evaluated (\d+) screened (\d+) work_ns (\d+)", msg)
         sky = re.fullmatch(r"sky search: (\d+) light curves in (\d+) batches, (\d+) refused, (\d+) failed requests", msg)
+        received = re.fullmatch(r"sky batch received (\d+) curves", msg)
+        if received:
+            monitor.event("sky_batch_received", curves=int(received[1]))
+            continue
+        result = re.fullmatch(r"sky result (accepted|already_settled|refused|unconfirmed) (\d+) curves", msg)
+        if result:
+            monitor.event("sky_result", outcome=result[1], curves=int(result[2]))
+            continue
         activity = re.fullmatch(r"sky activity (fetch|search|post|idle|backoff) wait_s (\d+) last_threads (\d+) search_ms (\d+)", msg)
         if activity:
             phase, *values = activity.groups()

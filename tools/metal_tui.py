@@ -95,6 +95,7 @@ class Session:
         self.sent_at = {}
         self.conn = 0
         self.pid = self.sky_threads = self.sky_sample = self.sky_activity = None
+        self.sky_events = False
         self.recent = deque(maxlen=12)
 
     def update(self, r):
@@ -109,6 +110,7 @@ class Session:
             self.difficulty = "—"
             self.conn = conn
             self.pid = self.sky_sample = self.sky_activity = None
+            self.sky_events = False
         slot = r.get("slot")
         model = self.models[slot] if slot in (0, 1) else None
         label = SLOTS[slot] if model else "Unknown model"
@@ -119,11 +121,27 @@ class Session:
         elif name == "miner_started":
             self.pid = r.get("pid")
             self.sky_sample = self.sky_activity = None
+            self.sky_events = False
         elif name == "miner_reaped":
             self.pid = self.sky_activity = None
         elif name == "sky_activity":
             self.sky_activity = r
+        elif name in ("sky_batch_received", "sky_result"):
+            self.sky_events = True
+            action = "batch received" if name == "sky_batch_received" else "result " + r["outcome"].replace("_", " ")
+            message = f"Sky {action} · {r['curves']:,} curves"
+            if r.get("outcome") in ("refused", "unconfirmed"):
+                name = "sky_result_warning"
         elif name == "sky_sample":
+            # Older miners only report cumulative accepted results.
+            if not self.sky_events:
+                previous = self.sky_sample or {}
+                batches = r["batches"] - previous.get("batches", 0)
+                if batches > 0:
+                    curves = r["curves"] - previous.get("curves", 0)
+                    noun = "batch" if batches == 1 else "batches"
+                    message = f"Sky {batches} {noun} accepted · {curves:,} curves"
+                    name = "sky_result"
             self.sky_sample = r
         elif name == "tcp_connected":
             self.status, self.transport = "Connected", "TCP"
@@ -177,6 +195,10 @@ class Session:
             self.status = str(r.get("outcome", name)).capitalize()
             message = self.status
         if message:
+            if name in ("sky_batch_received", "sky_result", "sky_result_warning"):
+                sky_rows = [row for row in self.recent if row[1].startswith("sky_")]
+                if len(sky_rows) >= 4:
+                    self.recent.remove(sky_rows[0])
             self.recent.append((dt.astimezone().strftime("%H:%M:%S"), name, message))
 
 
@@ -323,10 +345,10 @@ def draw(screen, s, gpu, colors, now, cpu="—"):
               f"{SLOTS[i].upper()}  {state}", rows)
     activity=8+len(rows)
     if height>=activity+3:
-        put(activity,2,"RECENT POOL ACTIVITY",green)
+        put(activity,2,"RECENT ACTIVITY",green)
         for j,(ts,name,msg) in enumerate(reversed(s.recent)):
             if activity+1+j >= height-1: break
-            put(activity+1+j,2,f"{ts}   {msg}",alert if name in ("error","reconnect","rejected") else 0)
+            put(activity+1+j,2,f"{ts}   {msg}",alert if name in ("error","reconnect","rejected","sky_result_warning") else 0)
     put(height-1,1,"q  close viewer   ·   miner runs independently",dim)
     screen.refresh()
 
