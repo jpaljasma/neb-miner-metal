@@ -194,19 +194,32 @@ pub fn run(raw: &[u8]) -> Result<Vec<u8>, BatchError> {
 /// # Errors
 /// When the batch file is refused.
 pub fn run_threads(raw: &[u8], threads: usize) -> Result<Vec<u8>, BatchError> {
+    run_counted(raw, threads).map(|(result, _)| result)
+}
+
+pub(crate) fn run_counted(raw: &[u8], threads: usize) -> Result<(Vec<u8>, usize), BatchError> {
     let curves = read_batch(raw)?;
     let mut found = vec![[Entry::default(); KEEP]; curves.len()];
-    let per = curves.len().div_ceil(threads.max(1)).max(1);
-    std::thread::scope(|scope| {
-        for (some, out) in curves.chunks(per).zip(found.chunks_mut(per)) {
-            scope.spawn(move || {
-                for (c, o) in some.iter().zip(out) {
-                    let x: Vec<i8> = c.iter().map(|&b| b as i8).collect();
-                    *o = search(&x);
-                }
-            });
-        }
-    });
+    let workers = threads.max(1).min(curves.len());
+    if workers > 0 {
+        let search_chunk = |curves: &[&[u8]], out: &mut [[Entry; KEEP]]| {
+            for (c, o) in curves.iter().zip(out) {
+                let x: Vec<i8> = c.iter().map(|&b| b as i8).collect();
+                *o = search(&x);
+            }
+        };
+        std::thread::scope(|scope| {
+            let (mut input, mut output) = (curves.as_slice(), found.as_mut_slice());
+            for i in 0..workers - 1 {
+                let len = curves.len() / workers + usize::from(i < curves.len() % workers);
+                let (chunk, rest) = input.split_at(len);
+                let (dest, remaining) = output.split_at_mut(len);
+                scope.spawn(move || search_chunk(chunk, dest));
+                (input, output) = (rest, remaining);
+            }
+            search_chunk(input, output);
+        });
+    }
     let mut out = Vec::with_capacity(44 + curves.len() * KEEP * ENTRY_BYTES);
     out.extend_from_slice(b"NEBR");
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -219,7 +232,7 @@ pub fn run_threads(raw: &[u8], threads: usize) -> Result<Vec<u8>, BatchError> {
         out.extend_from_slice(&e.start.to_le_bytes());
         out.extend_from_slice(&[e.width, 0]);
     }
-    Ok(out)
+    Ok((out, workers))
 }
 
 #[cfg(test)]
@@ -261,6 +274,21 @@ mod tests {
             }
         }
         assert!(curves > 0);
+    }
+
+    #[test]
+    fn sky_threads_cover_uneven_batches_and_keep_curve_order() {
+        for (n, expected) in [(0u32, 0), (2, 2), (11, 10), (64, 10)] {
+            let mut raw = b"NEBS\x01\0\0\0".to_vec();
+            raw.extend_from_slice(&n.to_le_bytes());
+            for i in 0..n {
+                raw.extend_from_slice(&40u16.to_le_bytes());
+                raw.extend((0..40u32).map(|j| (j * (i + 1)) as u8));
+            }
+            let (parallel, workers) = run_counted(&raw, 10).unwrap();
+            assert_eq!(workers, expected);
+            assert_eq!(parallel, run(&raw).unwrap());
+        }
     }
 
     #[test]

@@ -28,14 +28,14 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use neb_block::Target;
 use neb_engines::{Engine, Prepared};
 use neb_pow::shares::{Model, SharedDataset};
-use neb_work::frames::{self, FrameOut, Hello, Job, MSG_JOB, MSG_MODEL, MSG_RESULT, ResultMsg, ShareMsg, Submit};
+use neb_work::frames::{self, FrameOut, Hello, Job, MSG_JOB, MSG_MODEL, MSG_RESULT, ResultMsg, ShareMsg};
 
 /// Nonces a thread takes from the shared counter at a time. About 4 ms of
 /// work at 0.5 ms per attempt: small enough to leave a stale job quickly,
@@ -43,6 +43,8 @@ use neb_work::frames::{self, FrameOut, Hello, Job, MSG_JOB, MSG_MODEL, MSG_RESUL
 const CHUNK: u64 = 8;
 
 pub mod dashboard;
+mod outbox;
+pub use outbox::Reporter;
 mod term;
 
 /// A block that this miner submitted.
@@ -70,6 +72,11 @@ pub struct Stats {
     pub accepted: AtomicU64,
     pub rejected: AtomicU64,
     pub jobs: AtomicU64,
+    /// Local outbound frames discovered, written, and scan ranges that hit queue backpressure.
+    pub outbound_attempted: AtomicU64,
+    pub outbound_written: AtomicU64,
+    pub outbound_backpressure: AtomicU64,
+    pub outbound_write_errors: AtomicU64,
 }
 
 #[derive(Default)]
@@ -83,7 +90,9 @@ impl Stats {
     /// What a miner prints when the node ends the connection. A node without `--miner-lock` closes it before the
     /// first job, so a miner that never received one was refused.
     pub fn disconnect_message(&self) -> &'static str {
-        if self.jobs.load(Ordering::Relaxed) == 0 {
+        if self.outbound_write_errors.load(Ordering::Relaxed) != 0 {
+            "work-service submission write failed"
+        } else if self.jobs.load(Ordering::Relaxed) == 0 {
             "the node refused the miner: start neb-node with --miner-lock (the lock printed by `neb-wallet lock`)"
         } else {
             "the node closed the connection"
@@ -144,7 +153,8 @@ struct Shared {
     job_changed: Condvar,
     generation: AtomicU64,
     stop: AtomicBool,
-    writer: Mutex<TcpStream>,
+    control: TcpStream,
+    outbox: mpsc::SyncSender<outbox::Outbound>,
     stats: Arc<Stats>,
     /// Blocks submitted by this miner, oldest first.
     blocks: Mutex<Vec<FoundBlock>>,
@@ -154,6 +164,21 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(control: TcpStream, outbox: mpsc::SyncSender<outbox::Outbound>) -> Self {
+        Self {
+            current: Mutex::new(None),
+            job_changed: Condvar::new(),
+            generation: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            control,
+            outbox,
+            stats: Arc::new(Stats::default()),
+            blocks: Mutex::new(Vec::new()),
+            tip: AtomicU64::new(0),
+            bits: AtomicU32::new(0),
+        }
+    }
+
     fn stop_workers(&self) {
         // Use the waiter's mutex so shutdown cannot race between the predicate check and the wait.
         let _current = self.current.lock().expect("current job");
@@ -172,11 +197,23 @@ impl Session {
     /// Private adapter extension, enabled only for a pool client that can roll
     /// extranonce2. The standard solo work-service path never emits this frame.
     pub fn request_adapter_header(&self, job_id: u64) {
-        send(&self.shared, &frames::frame(8, &job_id.to_le_bytes()));
+        outbox::send_one(&self.shared, outbox::Outbound::Roll(job_id));
     }
     /// The job to mine, once the node has sent a model and a job.
     pub fn current(&self) -> Option<Arc<Unit>> {
         self.shared.current.lock().expect("current job").clone()
+    }
+
+    /// Reuse a single session's immutable job across batches while its generation is current.
+    pub fn cached_job<'a>(&self, cache: &'a mut Option<Arc<Unit>>) -> Option<&'a Arc<Unit>> {
+        if cache.as_ref().map_or(0, |u| u.generation) != self.shared.generation.load(Ordering::Acquire) {
+            *cache = self.current();
+        }
+        cache.as_ref()
+    }
+
+    pub fn reporter(&self) -> Reporter {
+        Reporter::new(self.clone())
     }
 
     /// Let the socket reader wake a worker waiting for its first or next job.
@@ -224,29 +261,15 @@ impl Session {
 
     /// Reports a nonce whose ticket meets the share target of `unit`.
     pub fn report_share(&self, unit: &Unit, nonce: u32) {
-        self.shared.stats.shares.fetch_add(1, Ordering::Relaxed);
-        send(&self.shared, &ShareMsg { job_id: unit.job.id, nonce }.encode());
+        outbox::send_one(&self.shared, outbox::Outbound::Share(ShareMsg { job_id: unit.job.id, nonce }));
     }
 
     /// Submits a nonce whose ticket meets the block target of `unit`. Only the
     /// first solution of a job is submitted; the workers stop on this job.
     pub fn report_solution(&self, unit: &Unit, nonce: u32) {
-        if unit.found.swap(true, Ordering::Relaxed) {
-            return;
+        if let Some(msg) = outbox::Outbound::solution(unit, nonce) {
+            outbox::send_one(&self.shared, msg);
         }
-        self.shared.stats.blocks.fetch_add(1, Ordering::Relaxed);
-        let id = unit.job.header(&unit.extranonce, unit.job.time_start, nonce).id();
-        let found_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        self.shared.blocks.lock().expect("blocks").push(FoundBlock {
-            height: unit.job.height,
-            nonce,
-            id,
-            found_at,
-            seconds: unit.installed.elapsed().as_secs_f64(),
-            accepted: false,
-        });
-        let submit = Submit { id: unit.job.id, extranonce: unit.extranonce.clone(), time: unit.job.time_start, nonce };
-        send(&self.shared, &submit.encode());
     }
 }
 
@@ -271,7 +294,8 @@ impl MinerHandle {
 
     pub fn stop(self) {
         self.shared.stop_workers();
-        let _ = self.shared.writer.lock().expect("writer").shutdown(std::net::Shutdown::Both);
+        let _ = self.shared.control.shutdown(std::net::Shutdown::Both);
+        outbox::wake(&self.shared.outbox);
         for t in self.threads {
             let _ = t.join();
         }
@@ -318,25 +342,20 @@ pub fn start_with(
 ) -> io::Result<MinerHandle> {
     let mut stream = TcpStream::connect(node)?;
     stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.write_all(&frame_hello(name))?;
     let reader = stream.try_clone()?;
-    let shared = Arc::new(Shared {
-        current: Mutex::new(None),
-        job_changed: Condvar::new(),
-        generation: AtomicU64::new(0),
-        stop: AtomicBool::new(false),
-        writer: Mutex::new(stream),
-        stats: Arc::new(Stats::default()),
-        blocks: Mutex::new(Vec::new()),
-        tip: AtomicU64::new(0),
-        bits: AtomicU32::new(0),
-    });
-    let mut handles = Vec::new();
+    let (outbox, receiver) = mpsc::sync_channel(outbox::CAPACITY);
+    let shared = Arc::new(Shared::new(stream.try_clone()?, outbox));
+    let writer = shared.clone();
+    let mut handles = vec![thread::spawn(move || outbox::write_frames(stream, receiver, &writer))];
     {
         let shared = shared.clone();
         handles.push(thread::spawn(move || {
             read_frames(reader, &shared);
             shared.stop_workers();
+            let _ = shared.control.shutdown(std::net::Shutdown::Both);
+            outbox::wake(&shared.outbox);
         }));
     }
     handles.extend(spawn(&Session { shared: shared.clone() }));
@@ -377,7 +396,7 @@ fn read_frames(mut stream: TcpStream, shared: &Shared) {
                                 let counter =
                                     if result.accepted { &shared.stats.accepted } else { &shared.stats.rejected };
                                 counter.fetch_add(1, Ordering::Relaxed);
-                                answer_latest(shared, result.accepted);
+                                answer_oldest(shared, result.accepted);
                             }
                         }
                         _ => {}
@@ -390,10 +409,10 @@ fn read_frames(mut stream: TcpStream, shared: &Shared) {
     }
 }
 
-/// A result frame answers the latest submitted block that has no answer yet; a miner submits one solution per job.
-fn answer_latest(shared: &Shared, accepted: bool) {
+/// A result frame answers the oldest submitted block that has no answer yet; a miner submits one solution per job.
+fn answer_oldest(shared: &Shared, accepted: bool) {
     let mut blocks = shared.blocks.lock().expect("blocks");
-    if let Some(i) = blocks.iter().rposition(|b| !b.accepted) {
+    if let Some(i) = blocks.iter().position(|b| !b.accepted) {
         if accepted {
             blocks[i].accepted = true;
         } else {
@@ -406,7 +425,8 @@ fn answer_latest(shared: &Shared, accepted: bool) {
 fn install(shared: &Shared, job: Job, slot: u8, model: Arc<Model>) {
     let extranonce = vec![0u8; job.extranonce_size as usize];
     let header = job.header(&extranonce, job.time_start, 0).encode();
-    let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // Only the socket reader installs jobs. Publish the snapshot before advertising its generation.
+    let generation = shared.generation.load(Ordering::Relaxed) + 1;
     shared.bits.store(job.bits, Ordering::Relaxed);
     shared.tip.store(job.height as u64, Ordering::Relaxed);
     let unit = Unit {
@@ -423,26 +443,28 @@ fn install(shared: &Shared, job: Job, slot: u8, model: Arc<Model>) {
         prepared: OnceLock::new(),
         slot,
     };
-    *shared.current.lock().expect("current job") = Some(Arc::new(unit));
+    {
+        let mut current = shared.current.lock().expect("current job");
+        *current = Some(Arc::new(unit));
+        shared.generation.store(generation, Ordering::Release);
+    }
     shared.job_changed.notify_all();
     shared.stats.jobs.fetch_add(1, Ordering::Relaxed);
-}
-
-fn send(shared: &Shared, frame: &[u8]) {
-    let _ = shared.writer.lock().expect("writer").write_all(frame);
 }
 
 /// CPU worker loop. The job is shared; each worker owns its scratch buffers. The engine decides every hit with the
 /// reference (see [`neb_engines::Worker::attempt`]).
 fn work(session: &Session, engines: &[Arc<Engine>]) {
     let mut workers: Vec<_> = engines.iter().map(|e| e.worker()).collect();
-    while !session.stopped() {
-        let Some(unit) = session.current() else {
-            thread::sleep(Duration::from_millis(20));
+    let mut reports = session.reporter();
+    let mut cache = None;
+    while reports.ready() {
+        let Some(unit) = session.cached_job(&mut cache) else {
+            session.wait_for_job_change(None, Duration::from_millis(20));
             continue;
         };
         let Some((start, len)) = unit.take_nonces(CHUNK as u32) else {
-            thread::sleep(Duration::from_millis(20));
+            session.wait_for_job_change(Some(unit), Duration::from_millis(20));
             continue;
         };
         // A slot this miner has no dataset for cannot be mined: wait for the next job.
@@ -451,13 +473,13 @@ fn work(session: &Session, engines: &[Arc<Engine>]) {
         let Some((engine, worker)) =
             engines.get(unit.slot as usize).zip(workers.get_mut(unit.slot as usize)).filter(|_| fits)
         else {
-            thread::sleep(Duration::from_millis(200));
+            session.wait_for_job_change(Some(unit), Duration::from_millis(200));
             continue;
         };
         let prepared = unit.prepared(engine).clone();
         let mut header = unit.header;
         for nonce in (start as u64..start as u64 + len as u64).map(|n| n as u32) {
-            if session.superseded(&unit) {
+            if session.superseded(unit) {
                 break;
             }
             header[76..80].copy_from_slice(&nonce.to_le_bytes());
@@ -465,10 +487,10 @@ fn work(session: &Session, engines: &[Arc<Engine>]) {
             let attempt = worker.attempt(&prepared, &key, &unit.share_target, &unit.target);
             session.stats().attempts.fetch_add(1, Ordering::Relaxed);
             if attempt.share {
-                session.report_share(&unit, nonce);
+                reports.share(unit, nonce);
             }
             if attempt.block {
-                session.report_solution(&unit, nonce);
+                reports.solution(unit, nonce);
             }
         }
     }

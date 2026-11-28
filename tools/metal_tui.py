@@ -94,7 +94,7 @@ class Session:
         self.previous = {}
         self.sent_at = {}
         self.conn = 0
-        self.pid = self.sky_threads = self.sky_sample = None
+        self.pid = self.sky_threads = self.sky_sample = self.sky_activity = None
         self.recent = deque(maxlen=12)
 
     def update(self, r):
@@ -108,7 +108,7 @@ class Session:
             self.sent_at.clear()
             self.difficulty = "—"
             self.conn = conn
-            self.pid = self.sky_sample = None
+            self.pid = self.sky_sample = self.sky_activity = None
         slot = r.get("slot")
         model = self.models[slot] if slot in (0, 1) else None
         label = SLOTS[slot] if model else "Unknown model"
@@ -118,9 +118,11 @@ class Session:
             self.sky_threads = r.get("sky_threads", 0)
         elif name == "miner_started":
             self.pid = r.get("pid")
-            self.sky_sample = None
+            self.sky_sample = self.sky_activity = None
         elif name == "miner_reaped":
-            self.pid = None
+            self.pid = self.sky_activity = None
+        elif name == "sky_activity":
+            self.sky_activity = r
         elif name == "sky_sample":
             self.sky_sample = r
         elif name == "tcp_connected":
@@ -240,7 +242,8 @@ def draw(screen, s, gpu, colors, now, cpu="—"):
     sky = None
     if s.sky_threads:
         unit = "thread" if s.sky_threads == 1 else "threads"
-        sky = f"SKY SEARCH  ON · {s.sky_threads} {unit}"
+        phase = s.sky_activity["phase"].upper() if s.sky_activity and s.pid and not stale else "ON"
+        sky = f"SKY SEARCH  {phase} · {s.sky_threads} {unit}"
     elif s.sky_threads == 0:
         sky = "SKY SEARCH  OFF"
     if width < 58 or height < 18:
@@ -274,6 +277,13 @@ def draw(screen, s, gpu, colors, now, cpu="—"):
             put(y,x+14,v,curses.A_BOLD,w-16)
             put(y,x+w-1,"│",dim)
         put(6+len(rows), x, "╰"+"─"*(w-2)+"╯", dim,w)
+    if s.sky_activity and s.sky_activity["phase"] in ("idle", "backoff") and s.pid and status == "Mining":
+        elapsed = max(0, now - datetime.fromisoformat(s.sky_activity["utc"]).timestamp())
+        remaining = max(0, s.sky_activity["wait_s"] - int(elapsed))
+        detail = f"Next poll {remaining}s"
+        if s.sky_activity["last_threads"]:
+            detail += f" · last {s.sky_activity['last_threads']}T/{s.sky_activity['search_ms']}ms"
+        put(0, telemetry_x, detail, dim)
     put(1, telemetry_x, f"GPU   {gpu}", dim)
     put(2, telemetry_x, f"CPU   {cpu}", dim)
     if sky:

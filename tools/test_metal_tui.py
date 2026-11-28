@@ -29,7 +29,10 @@ class Dashboard(unittest.TestCase):
         event("miner_started", 1, pid=111)
         event("sky_sample", 1, curves=11, batches=1, refused=0, errors=0)
         self.assertEqual((s.pid, s.sky_threads, s.sky_sample["curves"]), (111, 2, 11))
+        event("sky_activity", 1, phase="idle", wait_s=55, last_threads=2, search_ms=34)
+        self.assertEqual(s.sky_activity["last_threads"], 2)
         event("miner_reaped", 1)
+        self.assertIsNone(s.sky_activity)
         self.assertIsNone(s.pid)
         event("tcp_connected", 2)
         self.assertEqual((s.pid, s.sky_threads, s.sky_sample), (None, 2, None))
@@ -107,6 +110,13 @@ class Dashboard(unittest.TestCase):
                     self.assertIn("2.34G", content)
                 for value in ("KEPLER", "TESS", "10.00 MH/S", "20.00 MH/S", "23.4%", "SKY SEARCH  ON"):
                     self.assertIn(value, content)
+
+        state.pid, state.status = 123, "Mining"
+        state.sky_activity = dict(phase="idle", wait_s=55, last_threads=2, search_ms=34, utc="1970-01-01T00:00:00+00:00")
+        screen = Screen((40, 140))
+        draw(screen, state, "—", (0, 0, 0), 2)
+        self.assertIn("Next poll 53s · last 2T/34ms", screen.lines)
+        self.assertIn("SKY SEARCH  IDLE · 2 threads", screen.lines)
 
     def test_partial_record_and_reconnect_accounting(self):
         def line(name, conn, **fields):
