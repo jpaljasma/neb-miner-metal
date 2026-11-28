@@ -85,12 +85,22 @@ class Transport(unittest.IsolatedAsyncioTestCase):
 class Sink:
     def __init__(self):
         self.sent = asyncio.Queue()
+        self.next_gate = None
+        self.drain_gate = None
+
+    def stall_next_write(self):
+        self.next_gate = asyncio.Event()
+        return self.next_gate
 
     def write(self, data):
+        if self.next_gate is not None:
+            self.drain_gate, self.next_gate = self.next_gate, None
         self.sent.put_nowait(data)
 
     async def drain(self):
-        pass
+        if self.drain_gate is not None:
+            await self.drain_gate.wait()
+            self.drain_gate = None
 
     def close(self):
         pass
@@ -204,8 +214,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
     async def test_blocked_socket_write_times_out_and_pending_share_is_unconfirmed(self):
         await self.job()
-        gate = asyncio.Event()
-        self.to_pool.drain = gate.wait
+        self.to_pool.stall_next_write()
         with patch.object(bridge, "WRITE_TIMEOUT_S", 0.02):
             self.hit(1, 3)
             sent = await self.recv_pool()
@@ -265,8 +274,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
     async def test_pool_ack_and_clean_job_progress_while_pool_write_drains(self):
         await self.job()
-        release = asyncio.Event()
-        self.to_pool.drain = release.wait
+        release = self.to_pool.stall_next_write()
         self.hit(1, 71)
         sent = await self.recv_pool()
         self.send(id=sent["id"], result=True)
@@ -281,8 +289,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_miner_coalesces_jobs_and_retains_clean_invalidation(self):
         await self.job()
-        release = asyncio.Event()
-        self.to_worker.drain = release.wait
+        release = self.to_worker.stall_next_write()
         self.notify("slow", False)
         await asyncio.wait_for(self.to_worker.sent.get(), 1)
         self.notify("clean", True)
