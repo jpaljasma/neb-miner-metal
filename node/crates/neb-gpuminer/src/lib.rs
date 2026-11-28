@@ -339,8 +339,10 @@ pub fn spawn_worker_with_fallback(
                     }
                 }
             };
-        while !session.stopped() {
-            let Some(unit) = session.current() else {
+        let mut cache = None;
+        let mut reports = session.reporter();
+        while reports.ready() {
+            let Some(unit) = session.cached_job(&mut cache) else {
                 session.wait_for_job_change(None, Duration::from_millis(20));
                 continue;
             };
@@ -349,7 +351,7 @@ pub fn spawn_worker_with_fallback(
             let Some((Lane { dataset, scanner, fallback }, loaded)) =
                 lanes.get_mut(unit.slot as usize).filter(|(l, _)| l.dataset.arch() == unit.model.arch())
             else {
-                session.wait_for_job_change(Some(&unit), Duration::from_millis(200));
+                session.wait_for_job_change(Some(unit), Duration::from_millis(200));
                 continue;
             };
             let batch_started = std::time::Instant::now();
@@ -382,16 +384,16 @@ pub fn spawn_worker_with_fallback(
                     }
                 }
             }
-            if session.superseded(&unit) {
+            if session.superseded(unit) {
                 continue;
             }
             let batch = scanner.mining_capacity();
             let Some((start, count)) = unit.take_nonces(batch) else {
                 if scanner.request_roll() && requested_roll != Some(unit.job.id) {
-                    session.request_adapter_header(unit.job.id);
+                    reports.roll(unit.job.id);
                     requested_roll = Some(unit.job.id);
                 }
-                session.wait_for_job_change(Some(&unit), Duration::from_millis(20));
+                session.wait_for_job_change(Some(unit), Duration::from_millis(20));
                 continue;
             };
             let evaluated = loop {
@@ -444,13 +446,13 @@ pub fn spawn_worker_with_fallback(
                 slot_stats.work_ns.fetch_add(batch_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             attempts.fetch_add(evaluated as u64, Ordering::Relaxed);
-            if session.superseded(&unit) {
+            if session.superseded(unit) {
                 continue;
             }
             for &(nonce, ticket) in &confirmed {
-                session.report_share(&unit, nonce);
+                reports.share(unit, nonce);
                 if unit.target.admits(&ticket) {
-                    session.report_solution(&unit, nonce);
+                    reports.solution(unit, nonce);
                 }
             }
         }

@@ -65,6 +65,18 @@ mod apple {
         }
     }
 
+    fn log_submission_queue(stats: &neb_cpuminer::Stats, kind: &str) {
+        let written = stats.outbound_written.load(Ordering::Relaxed);
+        let attempted = stats.outbound_attempted.load(Ordering::Relaxed);
+        let pressure = stats.outbound_backpressure.load(Ordering::Relaxed);
+        let errors = stats.outbound_write_errors.load(Ordering::Relaxed);
+        if kind == "final" || attempted != written || pressure > 0 || errors > 0 {
+            eprintln!(
+                "submission {kind} attempted {attempted} written {written} backpressure {pressure} write_errors {errors}"
+            );
+        }
+    }
+
     fn mine(
         addr: &str,
         datasets: Vec<SharedDataset>,
@@ -118,8 +130,10 @@ mod apple {
                 );
                 last = (Instant::now(), n);
                 log_slots(s, "sample");
+                log_submission_queue(s, "sample");
                 if let Some(stats) = &sky_stats {
                     eprintln!("{}", neb_sky::client::status(stats));
+                    eprintln!("{}", neb_sky::client::activity(stats));
                 }
             }
         }
@@ -129,6 +143,7 @@ mod apple {
         handle.stop();
         worker.join().map_err(|_| "scanner panicked")?;
         log_slots(&stats, "final");
+        log_submission_queue(&stats, "final");
         eprintln!(
             "final attempts {}, mismatches {}, fallbacks {}",
             stats.attempts.load(Ordering::Relaxed),

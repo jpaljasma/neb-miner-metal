@@ -52,6 +52,8 @@ With Python 3 installed, save your NEB payout address in `.neb-payout-address` a
 
 The launcher opens a 24-hour pool worker and its dashboard in separate Terminal windows. Press **q** to close the dashboard. Press **Control-C** in the worker window to stop mining.
 
+After a disconnect the pool worker reconnects with a randomized delay. Repeated failures increase the delay from 1–2 seconds to at most 32 seconds. An accepted share resets it. Shares whose replies were lost are logged as unconfirmed.
+
 The dashboard shows device-wide GPU load and miner-process CPU load below it (100% CPU is one core). Pool difficulty uses K, M, G and T, with G denoting one billion. Each model’s work time shows days, hours, minutes and seconds as needed.
 
 ## Optional TESS sky search
@@ -62,6 +64,6 @@ The Metal miner includes the CPU sky-search client from NEB v1.0.11. On a fresh 
 ./start-neb.command --sky http://sky.neuralenginebyte.org --sky-threads 1
 ```
 
-The same flags work on `neb-miner-metal --node HOST:PORT` and the Stratum adapter. Mining alone is the default. Sky search starts with one CPU thread unless you set `--sky-threads N`. The dashboard shows whether search is enabled, its thread count and batch progress. The server receives the Metal device name by default. Use `--sky-device TEXT` to change it and `--sky-address ADDRESS` to send an optional address. The sky address defaults to empty independently of the pool payout address. [Upstream sky-search release](https://github.com/SilasEigen/neb/releases/tag/v1.0.11) · [Batch and result formats](spec/sky-search.md)
+The same flags work on `neb-miner-metal --node HOST:PORT` and the Stratum adapter. Mining alone is the default. Sky search starts with one CPU thread unless you set `--sky-threads N`. The dashboard shows when the CPU is searching curves, waiting for another batch, or backing off after a failure. Recent Activity records batch arrivals and result acknowledgements. It keeps the four newest sky entries alongside pool activity. The thread setting limits how many curves can run in parallel. An empty server queue leaves those cores free. The server receives the Metal device name by default. Use `--sky-device TEXT` to change it and `--sky-address ADDRESS` to send an optional address. The sky address defaults to empty independently of the pool payout address. [Upstream sky-search release](https://github.com/SilasEigen/neb/releases/tag/v1.0.11) · [Batch and result formats](spec/sky-search.md)
 
 The mining base is [SilasEigen/neb v1.0.9](https://github.com/SilasEigen/neb/tree/v1.0.9). [Apache-2.0 license](LICENSE)

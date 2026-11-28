@@ -3,15 +3,14 @@
 //! every result. This port of the v1.0.11 client uses ureq for HTTP framing and
 //! counts service failures separately from an empty queue or a refused result.
 
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Longest reply read from the server.
 const MOST_BYTES: u64 = 64 << 20;
-/// Seconds between two tries when the server has no batch or does not answer.
-const WAIT: u64 = 60;
 
 /// Where the batches come from and what the miner says of itself. The three text fields are optional.
 #[derive(Clone, Debug, Default)]
@@ -39,6 +38,37 @@ pub struct Stats {
     pub refused: AtomicU64,
     /// Requests that failed.
     pub errors: AtomicU64,
+    phase: AtomicU8,
+    wait_secs: AtomicU64,
+    last_threads: AtomicU64,
+    last_search_ms: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Phase {
+    Fetch,
+    Search,
+    Post,
+    Idle,
+    Backoff,
+}
+
+/// Snapshot for the dashboard. Thread count and duration describe the most recent search.
+pub fn activity(stats: &Stats) -> String {
+    let phase = match stats.phase.load(Ordering::Relaxed) {
+        x if x == Phase::Search as u8 => "search",
+        x if x == Phase::Post as u8 => "post",
+        x if x == Phase::Idle as u8 => "idle",
+        x if x == Phase::Backoff as u8 => "backoff",
+        _ => "fetch",
+    };
+    format!(
+        "sky activity {phase} wait_s {} last_threads {} search_ms {}",
+        stats.wait_secs.load(Ordering::Relaxed),
+        stats.last_threads.load(Ordering::Relaxed),
+        stats.last_search_ms.load(Ordering::Relaxed)
+    )
 }
 
 /// Why a request failed.
@@ -51,6 +81,8 @@ pub enum Error {
     Io(std::io::Error),
     /// The server returned an unexpected HTTP status.
     Status(u16),
+    /// A busy server supplied a minimum time before retrying.
+    RetryAfter(u16, Duration),
     /// The server returned an invalid batch.
     Reply,
 }
@@ -60,7 +92,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Url(u) => write!(f, "the sky server address must be http://host:port, got {u}"),
             Error::Io(e) => write!(f, "sky server: {e}"),
-            Error::Status(code) => write!(f, "sky server returned HTTP {code}"),
+            Error::Status(code) | Error::RetryAfter(code, _) => write!(f, "sky server returned HTTP {code}"),
             Error::Reply => f.write_str("the sky server sent an invalid batch"),
         }
     }
@@ -113,8 +145,32 @@ fn request(agent: &ureq::Agent, config: &Config, route: &str, body: Option<&[u8]
     }
     .map_err(ureq::Error::into_io)?;
     let status = response.status().as_u16();
+    if matches!(status, 429 | 503)
+        && let Some(delay) = response
+            .headers()
+            .get("Retry-After")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| retry_after(s, SystemTime::now()))
+    {
+        return Err(Error::RetryAfter(status, delay));
+    }
     let payload = response.body_mut().with_config().limit(MOST_BYTES).read_to_vec().map_err(ureq::Error::into_io)?;
     Ok((status, payload))
+}
+
+fn retry_after(s: &str, now: SystemTime) -> Option<Duration> {
+    let value = s.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    httpdate::parse_http_date(value).ok().map(|time| time.duration_since(now).unwrap_or_default())
+}
+
+#[derive(PartialEq, Eq)]
+enum Round {
+    Worked,
+    Idle,
+    Refused,
 }
 
 /// One round: a batch asked, searched and posted. `Ok(true)` when the server had a batch.
@@ -122,57 +178,107 @@ fn request(agent: &ureq::Agent, config: &Config, route: &str, body: Option<&[u8]
 /// # Errors
 /// When a request fails. A result the server refuses is counted, not an error.
 pub fn round(config: &Config, stats: &Stats) -> Result<bool, Error> {
-    let agent = ureq::Agent::config_builder()
+    round_with_agent(&agent(), config, stats).map(|result| result != Round::Idle)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_global(Some(Duration::from_secs(120)))
         .build()
-        .new_agent();
-    let (status, raw) = request(&agent, config, "/sky/v1/batch", None)?;
-    match status {
-        200 => {}
-        204 => return Ok(false),
-        other => return Err(Error::Status(other)),
-    }
-    let Ok(result) = crate::run_threads(&raw, config.threads) else {
-        return Err(Error::Reply);
-    };
-    let (status, _) = request(&agent, config, "/sky/v1/result", Some(&result))?;
-    match status {
-        200 => {
-            stats.batches.fetch_add(1, Ordering::Relaxed);
-            stats
-                .curves
-                .fetch_add(((result.len() - 44) / (crate::KEEP * crate::ENTRY_BYTES)) as u64, Ordering::Relaxed);
-        }
-        409 => {} // Another worker settled the batch.
-        404 | 413 | 422 => {
-            stats.refused.fetch_add(1, Ordering::Relaxed);
-        }
-        other => return Err(Error::Status(other)),
-    }
-    Ok(true)
+        .new_agent()
 }
 
-/// Starts a thread that runs rounds until `stop` is set. It waits a minute when the server has no batch or does
-/// not answer: a server that is away never slows mining down.
+fn round_with_agent(agent: &ureq::Agent, config: &Config, stats: &Stats) -> Result<Round, Error> {
+    stats.phase.store(Phase::Fetch as u8, Ordering::Relaxed);
+    let (status, raw) = request(agent, config, "/sky/v1/batch", None)?;
+    match status {
+        200 => {}
+        204 => return Ok(Round::Idle),
+        other => return Err(Error::Status(other)),
+    }
+    let curves = crate::read_batch(&raw).map_err(|_| Error::Reply)?;
+    let count = curves.len();
+    eprintln!("sky batch received {count} curves");
+    stats.phase.store(Phase::Search as u8, Ordering::Relaxed);
+    let start = Instant::now();
+    let (result, workers) = crate::search_curves(&raw, &curves, config.threads);
+    stats.last_threads.store(workers as u64, Ordering::Relaxed);
+    stats.last_search_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    stats.phase.store(Phase::Post as u8, Ordering::Relaxed);
+    let reply = request(agent, config, "/sky/v1/result", Some(&result));
+    let (label, outcome) = match reply {
+        Ok((200, _)) => {
+            stats.batches.fetch_add(1, Ordering::Relaxed);
+            stats.curves.fetch_add(count as u64, Ordering::Relaxed);
+            ("accepted", Ok(Round::Worked))
+        }
+        Ok((409, _)) => ("already_settled", Ok(Round::Worked)),
+        Ok((404 | 413 | 422, _)) => {
+            stats.refused.fetch_add(1, Ordering::Relaxed);
+            ("refused", Ok(Round::Refused))
+        }
+        Ok((status, _)) => ("unconfirmed", Err(Error::Status(status))),
+        Err(e) => ("unconfirmed", Err(e)),
+    };
+    eprintln!("sky result {label} {count} curves");
+    outcome
+}
+
+/// Empty queues poll near one minute. Consecutive failures use equal jitter with a
+/// five-minute ceiling. A Retry-After floor still gets jitter across clients.
+fn retry_delay(failures: u32, minimum: Duration, entropy: u64) -> Duration {
+    let (floor, span) = if failures == 0 {
+        (55, 10)
+    } else {
+        let ceiling = (60u64 << (failures - 1).min(3)).min(300);
+        (ceiling / 2, ceiling / 2)
+    };
+    minimum.max(Duration::from_secs(floor)).saturating_add(Duration::from_millis(entropy % (span * 1000 + 1)))
+}
+
+/// Runs the HTTP and compute work off the mining thread. Only an accepted or
+/// already-settled result immediately requests a new job.
 pub fn spawn(config: Config, stop: Arc<AtomicBool>) -> (JoinHandle<()>, Arc<Stats>) {
     let stats = Arc::new(Stats::default());
     let shared = stats.clone();
     let handle = thread::spawn(move || {
+        let agent = agent();
+        let jitter = RandomState::new();
+        let mut sequence = 0u64;
+        let mut failures = 0u32;
         while !stop.load(Ordering::Relaxed) {
-            let busy = round(&config, &shared).unwrap_or_else(|_| {
-                shared.errors.fetch_add(1, Ordering::Relaxed);
-                false
-            });
-            for _ in 0..if busy { 0 } else { WAIT } {
-                if stop.load(Ordering::Relaxed) {
-                    return;
+            let mut minimum = Duration::ZERO;
+            match round_with_agent(&agent, &config, &shared) {
+                Ok(Round::Worked) => {
+                    failures = 0;
+                    continue;
                 }
-                thread::sleep(Duration::from_secs(1));
+                Ok(Round::Idle) => failures = 0,
+                Ok(Round::Refused) => failures = failures.saturating_add(1),
+                Err(e) => {
+                    shared.errors.fetch_add(1, Ordering::Relaxed);
+                    failures = failures.saturating_add(1);
+                    if let Error::RetryAfter(_, delay) = e {
+                        minimum = delay;
+                    }
+                }
             }
+            let mut wait = retry_delay(failures, minimum, jitter.hash_one(sequence));
+            shared.phase.store(if failures == 0 { Phase::Idle } else { Phase::Backoff } as u8, Ordering::Relaxed);
+            sequence = sequence.wrapping_add(1);
+            while !wait.is_zero() && !stop.load(Ordering::Relaxed) {
+                shared
+                    .wait_secs
+                    .store(wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() != 0)), Ordering::Relaxed);
+                let slice = wait.min(Duration::from_secs(1));
+                thread::sleep(slice);
+                wait -= slice;
+            }
+            shared.wait_secs.store(0, Ordering::Relaxed);
         }
     });
     (handle, stats)
@@ -338,6 +444,25 @@ mod tests {
             assert_eq!(server.join().unwrap(), [Vec::new(), crate::run(&batch).unwrap()]);
             assert_eq!((stats.batches.load(Ordering::Relaxed), stats.curves.load(Ordering::Relaxed)), (1, 2));
         }
+    }
+
+    #[test]
+    fn backoff_is_jittered_bounded_and_honors_server_retry_after() {
+        for (streak, low, high) in [(0, 55, 65), (1, 30, 60), (2, 60, 120), (4, 150, 300), (u32::MAX, 150, 300)] {
+            assert_eq!(retry_delay(streak, Duration::ZERO, 0), Duration::from_secs(low));
+            assert_eq!(retry_delay(streak, Duration::ZERO, (high - low) * 1000), Duration::from_secs(high));
+        }
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let future = httpdate::fmt_http_date(now + Duration::from_secs(400));
+        assert_eq!(retry_after(&future, now), Some(Duration::from_secs(400)));
+        assert_eq!(retry_after("400", now), Some(Duration::from_secs(400)));
+        assert_eq!(retry_after("invalid", now), None);
+        let reply = b"HTTP/1.1 429 Busy\r\nRetry-After: 400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (config, server) = mock_server(vec![reply]);
+        let outcome = round(&config, &Stats::default());
+        let Err(Error::RetryAfter(429, min)) = outcome else { panic!("expected a server retry floor") };
+        assert_eq!(retry_delay(1, min, 900), Duration::from_millis(400900));
+        server.join().unwrap();
     }
 
     #[test]

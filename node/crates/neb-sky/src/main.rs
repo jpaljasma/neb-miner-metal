@@ -5,7 +5,7 @@
 //! threads, at least one, when absent: the search should not take the machine from the miner). `--sky-address` gives the server a NEB address, `--sky-device` names the cards
 //! or the processor. With `--once` it stops when the server has no batch left; without it, it asks again every
 //! minute, and it keeps going while the server is away.
-//! Exit code: 0 after `--once` has emptied the server, 1 when a request failed in that mode, 2 on a usage error.
+//! Exit code: 0 after `--once` has emptied the server, 1 when a request failed or a result was refused in that mode, 2 on a usage error.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +56,7 @@ fn run(args: &[String]) -> i32 {
         let stats = Stats::default();
         let outcome = loop {
             match round(&config, &stats) {
+                Ok(true) if stats.refused.load(Ordering::Relaxed) > 0 => break 1,
                 Ok(true) => {}
                 Ok(false) => break 0,
                 Err(e) => {

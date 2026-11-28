@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 U256_MAX = (1 << 256) - 1
 ACK_TIMEOUT_S = 30
+WRITE_TIMEOUT_S = 10
+MAX_PENDING = 16
 JOB_TIMEOUT_S = 95
 
 
@@ -75,6 +77,27 @@ async def miner_log(proc, monitor):
         final = re.fullmatch(r"final attempts (\d+), mismatches (\d+), fallbacks (\d+)", msg)
         slot = re.fullmatch(r"slot (sample|final) (\d+) evaluated (\d+) screened (\d+) work_ns (\d+)", msg)
         sky = re.fullmatch(r"sky search: (\d+) light curves in (\d+) batches, (\d+) refused, (\d+) failed requests", msg)
+        received = re.fullmatch(r"sky batch received (\d+) curves", msg)
+        if received:
+            monitor.event("sky_batch_received", curves=int(received[1]))
+            continue
+        result = re.fullmatch(r"sky result (accepted|already_settled|refused|unconfirmed) (\d+) curves", msg)
+        if result:
+            monitor.event("sky_result", outcome=result[1], curves=int(result[2]))
+            continue
+        activity = re.fullmatch(r"sky activity (fetch|search|post|idle|backoff) wait_s (\d+) last_threads (\d+) search_ms (\d+)", msg)
+        if activity:
+            phase, *values = activity.groups()
+            wait, workers, elapsed = map(int, values)
+            monitor.event("sky_activity", phase=phase, wait_s=wait, last_threads=workers, search_ms=elapsed)
+            continue
+        submission = re.fullmatch(r"submission (sample|final) attempted (\d+) written (\d+) backpressure (\d+) write_errors (\d+)", msg)
+        if submission:
+            kind, *values = submission.groups()
+            attempted, written, pressure, errors = map(int, values)
+            monitor.event("submission_" + kind, attempted=attempted, written=written,
+                          backpressure=pressure, write_errors=errors)
+            continue
         if sky:
             curves, batches, refused, errors = map(int, sky.groups())
             monitor.event("sky_sample", curves=curves, batches=batches, refused=refused, errors=errors)
@@ -149,6 +172,13 @@ def request(writer, number, method, params):
     writer.write((json.dumps(dict(id=number, method=method, params=params)) + "\n").encode())
 
 
+async def flush(writer, peer):
+    try:
+        await asyncio.wait_for(writer.drain(), WRITE_TIMEOUT_S)
+    except asyncio.TimeoutError as error:
+        raise Reconnect(f"{peer} write timeout") from error
+
+
 async def read_miner(reader):
     size, = struct.unpack("<I", await reader.readexactly(4))
     if not 1 <= size <= 4096:
@@ -165,7 +195,9 @@ async def session(pool, worker, login, monitor, hint_sink=None):
     if kind != 1 or hello != struct.pack("<HB", 1, len(name)) + name:
         raise RuntimeError("expected neb-miner-metal work-service greeting")
     request(writer, 1, "mining.subscribe", ["neb-miner-metal/1.0.9"])
-    await writer.drain()
+    pool_flush = asyncio.create_task(flush(writer, "pool"))
+    miner_flush = None
+    roll_id = None
     authorized = False
     en1, en2_size, difficulty = None, None, None
     models, jobs, pending = {0: {}, 1: {}}, {}, {}
@@ -197,8 +229,8 @@ async def session(pool, worker, login, monitor, hint_sink=None):
         hint_key = digest
         monitor.event("tess_hint")
 
-    async def dispatch(job, target_diff, rolled=False, received_utc=None):
-        nonlocal serial, last_model, job_deadline, hint_key
+    def dispatch(job, target_diff, rolled=False, received_utc=None):
+        nonlocal serial, last_model, job_deadline, hint_key, miner_flush
         slot, digest = job[11], job[10]
         model = models[slot].get(digest)
         if model is None:
@@ -208,8 +240,6 @@ async def session(pool, worker, login, monitor, hint_sink=None):
             hint_key = None
             if hint_timer is not None:
                 hint_timer.cancel()
-        if job[8] and not rolled:
-            jobs.clear()
         if len(jobs) >= 16:
             del jobs[next(iter(jobs))]
             monitor.event("evicted_job")
@@ -223,7 +253,7 @@ async def session(pool, worker, login, monitor, hint_sink=None):
             miner_out.write(model)
             last_model = (job[11], digest)
         miner_out.write(job_frame(serial, job, en1 + tag, en2_size-len(tag), target_diff))
-        await miner_out.drain()
+        miner_flush = asyncio.create_task(flush(miner_out, "local miner"))
         if monitor.started is None:
             monitor.started = time.monotonic()
             monitor.event("first_job")
@@ -234,10 +264,20 @@ async def session(pool, worker, login, monitor, hint_sink=None):
     try:
         while True:
             now = time.monotonic()
+            if pool_flush is not None and pool_flush.done():
+                pool_flush.result()
+                pool_flush = None
+            if miner_flush is not None and miner_flush.done():
+                miner_flush.result()
+                miner_flush = None
             if monitor.pause_file and monitor.pause_file.exists() and not pending and not draining:
                 raise Pause()
             if monitor.remaining() == 0 and not draining:
                 draining = True
+                if miner_flush is not None:
+                    miner_flush.cancel()
+                    await asyncio.gather(miner_flush, return_exceptions=True)
+                    miner_flush = None
                 miner_out.close()
                 monitor.event("mining_deadline", awaiting=len(pending))
                 job_deadline = now + 4
@@ -248,7 +288,26 @@ async def session(pool, worker, login, monitor, hint_sink=None):
             ack_left = min((v[1] + ACK_TIMEOUT_S - now for v in pending.values()), default=float("inf"))
             if ack_left <= 0:
                 raise Reconnect("pool share acknowledgement timeout")
-            reads = [pool_read, miner_read] if len(pending) < 16 and not draining else [pool_read]
+            if authorized and not draining and miner_flush is None:
+                if buffered_job is not None:
+                    latest_job = buffered_job
+                    buffered_job = None
+                    roll_id = None
+                    dispatch(*latest_job, received_utc=buffered_received_utc)
+                elif roll_id is not None:
+                    if latest_job and roll_id == serial and roll_id in jobs:
+                        deadline = job_deadline
+                        dispatch(*latest_job, rolled=True)
+                        job_deadline = deadline
+                        monitor.event("extranonce_roll")
+                    roll_id = None
+            reads = [pool_read]
+            if pool_flush is not None:
+                reads.append(pool_flush)
+            elif len(pending) < MAX_PENDING and not draining:
+                reads.append(miner_read)
+            if miner_flush is not None:
+                reads.append(miner_flush)
             timeout = min(job_deadline-now, ack_left, 1, float("inf") if draining else monitor.remaining())
             ready, _ = await asyncio.wait(reads, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
             if pool_read in ready:
@@ -268,6 +327,8 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                     if len(en1) != 8 or en2_size != 8:
                         raise ValueError("unexpected NEB extranonce size")
                     request(writer, 2, "mining.authorize", [login, "x"])
+                    if pool_flush is None:
+                        pool_flush = asyncio.create_task(flush(writer, "pool"))
                 elif number == 2 and not method:
                     if msg.get("result") is not True or msg.get("error"):
                         raise RuntimeError("pool refused payout address")
@@ -288,7 +349,8 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                     else:
                         error = msg.get("error")
                         code = error[0] if isinstance(error, list) and error and type(error[0]) is int else None
-                        current_diff = latest_job[1] if latest_job is not None else share_diff
+                        active_job = buffered_job or latest_job
+                        current_diff = active_job[1] if active_job is not None else share_diff
                         monitor.event("rejected", slot=slot, request=number, code=code, latency_ms=latency_ms,
                                       difficulty=str(share_diff), current_job_difficulty=str(current_diff))
                         if code == 21:
@@ -314,7 +376,9 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                     # decode_model in the miner verifies this hash before accepting the model frame.
                     entries = models[slot]
                     if digest not in entries and len(entries) >= 3:
-                        del entries[next(k for k in entries if k != confirmed_models.get(slot))]
+                        waiting = buffered_job[0] if buffered_job is not None else None
+                        pinned = (confirmed_models.get(slot), waiting[10] if waiting and waiting[11] == slot else None)
+                        del entries[next(k for k in entries if k not in pinned)]
                     entries[digest] = frame(7, bytes([slot]) + hash_bytes(digest) + packed)
                     monitor.event("model", slot=slot)
                     if slot == 1 and hint_sink is not None and confirmed_models.get(1) != digest:
@@ -326,6 +390,9 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                 elif method == "mining.notify":
                     if len(params) != 15 or difficulty is None or en1 is None:
                         raise ValueError("incomplete Suprnova NEB job")
+                    if params[8]:
+                        # Retirement follows the clean notification even while the local socket drains.
+                        jobs.clear()
                     buffered_job = (params, difficulty)
                     buffered_received_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
                 elif method:
@@ -336,12 +403,7 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                     monitor.event("unknown_method", method=re.sub(r"[^a-z_.]", "?", str(method)[:64]))
                 else:
                     monitor.event("unexpected_response", request=number if type(number) is int else None)
-                if authorized and buffered_job is not None and not draining:
-                    latest_job = buffered_job
-                    buffered_job = None
-                    await dispatch(*latest_job, received_utc=buffered_received_utc)
-                await writer.drain()
-            if miner_read in ready:
+            if miner_read in ready and pool_flush is None and not draining:
                 kind, payload = miner_read.result()
                 if kind == 6:
                     # Give the already-pending pool read one event-loop turn. A clean
@@ -364,18 +426,11 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                         monitor.event("submitted", slot=slot, request=next_id, sequence=local_id,
                                       difficulty=str(job_diff), in_flight=len(pending))
                         next_id += 1
-                        await writer.drain()
+                        pool_flush = asyncio.create_task(flush(writer, "pool"))
                     else:
                         monitor.event("stale_local_hit", sequence=local_id)
                 elif kind == 8:
-                    last_id, = struct.unpack("<Q", payload)
-                    if latest_job and last_id == serial and last_id in jobs:
-                        # Keep the original pool freshness deadline. Rolling en2
-                        # locally must not mask a silent/dead pool connection.
-                        deadline = job_deadline
-                        await dispatch(*latest_job, rolled=True)
-                        job_deadline = deadline
-                        monitor.event("extranonce_roll")
+                    roll_id, = struct.unpack("<Q", payload)
                 elif kind == 4:
                     candidate_id, = struct.unpack_from("<Q", payload)
                     job = jobs.get(candidate_id)
@@ -391,9 +446,10 @@ async def session(pool, worker, login, monitor, hint_sink=None):
             hint_timer.cancel()
         for number, (slot, _, _, _) in pending.items():
             monitor.event("unconfirmed", request=number, slot=slot)
-        for task in (pool_read, miner_read):
+        tasks = [t for t in (pool_read, miner_read, pool_flush, miner_flush) if t is not None]
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(pool_read, miner_read, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def open_pool(endpoint):
@@ -494,6 +550,12 @@ async def run(args, monitor):
                 await log_reader
 
 
+def reconnect_delay(failures):
+    # Equal jitter keeps repeated failures from producing either a hot loop or a fleet-wide retry burst.
+    ceiling = 2 ** min(max(1, failures), 5)
+    return ceiling / 2 + secrets.randbelow(1001) / 1000 * (ceiling / 2)
+
+
 async def supervise(args, monitor):
     failures = 0
     startup_deadline = time.monotonic() + 60
@@ -519,8 +581,11 @@ async def supervise(args, monitor):
         except (OSError, asyncio.IncompleteReadError) as error:
             if not args.duration or isinstance(error, FileNotFoundError):
                 raise
-            failures = 0 if monitor.counts["accepted"] > accepted else failures + 1
-            delay = min(monitor.remaining(), 2 ** min(failures, 5))
+            failures = 1 if monitor.counts["accepted"] > accepted else min(failures + 1, 5)
+            available = monitor.remaining()
+            if monitor.started is None:
+                available = min(available, max(0, startup_deadline - time.monotonic()))
+            delay = min(available, reconnect_delay(failures))
             monitor.event("reconnect", reason=safe_error(error), retry_s=delay)
             await asyncio.sleep(delay)
 

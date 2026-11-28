@@ -1,7 +1,11 @@
+import asyncio
 import io
 import json
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
+
+from test_metal_stratum import miner_log
 
 from metal_tui import Session, compact_difficulty, draw, miner_cpu_usage, read_events, work_time
 
@@ -29,7 +33,10 @@ class Dashboard(unittest.TestCase):
         event("miner_started", 1, pid=111)
         event("sky_sample", 1, curves=11, batches=1, refused=0, errors=0)
         self.assertEqual((s.pid, s.sky_threads, s.sky_sample["curves"]), (111, 2, 11))
+        event("sky_activity", 1, phase="idle", wait_s=55, last_threads=2, search_ms=34)
+        self.assertEqual(s.sky_activity["last_threads"], 2)
         event("miner_reaped", 1)
+        self.assertIsNone(s.sky_activity)
         self.assertIsNone(s.pid)
         event("tcp_connected", 2)
         self.assertEqual((s.pid, s.sky_threads, s.sky_sample), (None, 2, None))
@@ -107,6 +114,48 @@ class Dashboard(unittest.TestCase):
                     self.assertIn("2.34G", content)
                 for value in ("KEPLER", "TESS", "10.00 MH/S", "20.00 MH/S", "23.4%", "SKY SEARCH  ON"):
                     self.assertIn(value, content)
+
+        state.pid, state.status = 123, "Mining"
+        state.sky_activity = dict(phase="idle", wait_s=55, last_threads=2, search_ms=34, utc="1970-01-01T00:00:00+00:00")
+        screen = Screen((40, 140))
+        draw(screen, state, "—", (0, 0, 0), 2)
+        self.assertIn("Next poll 53s · last 2T/34ms", screen.lines)
+        self.assertIn("SKY SEARCH  IDLE · 2 threads", screen.lines)
+
+    def test_short_sky_batches_reach_recent_activity_and_leave_room_for_pool_events(self):
+        state = Session()
+        class Monitor:
+            def event(self, name, **fields):
+                state.update(dict(utc="2026-11-27T12:00:00+00:00", connection=1, event=name, **fields))
+        monitor = Monitor()
+        monitor.event("authorized")
+
+        async def replay():
+            reader = asyncio.StreamReader()
+            for outcome in ["accepted", "already_settled", "refused", "unconfirmed"]:
+                reader.feed_data(b"sky batch received 64 curves\n")
+                reader.feed_data(f"sky result {outcome} 64 curves\n".encode())
+                reader.feed_data(b"sky search: 64 light curves in 1 batches, 0 refused, 0 failed requests\n")
+                reader.feed_data(b"sky activity idle wait_s 55 last_threads 10 search_ms 1000\n")
+            reader.feed_eof()
+            await miner_log(SimpleNamespace(stderr=reader), monitor)
+        asyncio.run(replay())
+        self.assertEqual([row[1:] for row in state.recent], [
+            ("authorized", "Pool login accepted"),
+            ("sky_batch_received", "Sky batch received · 64 curves"),
+            ("sky_result_warning", "Sky result refused · 64 curves"),
+            ("sky_batch_received", "Sky batch received · 64 curves"),
+            ("sky_result_warning", "Sky result unconfirmed · 64 curves"),
+        ])
+        self.assertEqual(state.models[0].rejected + state.models[1].rejected, 0)
+
+    def test_older_sky_samples_report_only_new_accepted_results(self):
+        state = Session()
+        for curves, batches in [(0, 0), (64, 1), (64, 1), (192, 3)]:
+            state.update(dict(utc="2026-11-27T12:00:00+00:00", connection=1, event="sky_sample",
+                              curves=curves, batches=batches, errors=0, refused=0))
+        self.assertEqual([row[2] for row in state.recent], [
+            "Sky 1 batch accepted · 64 curves", "Sky 2 batches accepted · 128 curves"])
 
     def test_partial_record_and_reconnect_accounting(self):
         def line(name, conn, **fields):

@@ -22,6 +22,47 @@ class SkyOptions(unittest.TestCase):
                                                 "--sky-address", "explicit-address", "--sky-device", "test device"])
 
 
+class ReconnectBackoff(unittest.IsolatedAsyncioTestCase):
+    def test_exponential_windows_include_jitter_and_stop_growing(self):
+        for failures, low, high in [(1, 1, 2), (2, 2, 4), (4, 8, 16), (5, 16, 32), (100, 16, 32)]:
+            with patch.object(bridge.secrets, "randbelow", return_value=0):
+                self.assertEqual(bridge.reconnect_delay(failures), low)
+            with patch.object(bridge.secrets, "randbelow", return_value=1000):
+                self.assertEqual(bridge.reconnect_delay(failures), high)
+
+    async def test_reconnect_streak_resets_after_an_accepted_share(self):
+        args = Namespace(duration=60, test_reconnect=False, pause_file=None, log=None)
+        monitor = bridge.Monitor(args)
+        monitor.started = bridge.time.monotonic()
+
+        async def disconnect(*_):
+            if monitor.connection == 3:
+                monitor.counts["accepted"] += 1
+            if monitor.connection <= 4:
+                raise ConnectionResetError()
+
+        with patch.object(bridge, "run", side_effect=disconnect), patch.object(bridge.secrets, "randbelow", return_value=0), \
+             patch.object(bridge.asyncio, "sleep") as sleep, patch("builtins.print"):
+            await bridge.supervise(args, monitor)
+        self.assertEqual([c.args[0] for c in sleep.await_args_list], [1, 2, 1, 2])
+
+
+    async def test_retry_sleep_fits_the_remaining_session_and_certificate_errors_stop(self):
+        args = Namespace(duration=60, test_reconnect=False, pause_file=None, log=None)
+        monitor = bridge.Monitor(args)
+        monitor.started = bridge.time.monotonic()
+        with patch.object(monitor, "remaining", side_effect=[0.25, 0.25, 0]), \
+             patch.object(bridge, "run", side_effect=ConnectionResetError()), \
+             patch.object(bridge.asyncio, "sleep") as sleep, patch("builtins.print"):
+            await bridge.supervise(args, monitor)
+            sleep.assert_awaited_once_with(0.25)
+        with patch.object(bridge, "run", side_effect=ssl.SSLCertVerificationError()), \
+             patch.object(bridge.asyncio, "sleep") as sleep:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                await bridge.supervise(args, monitor)
+            sleep.assert_not_awaited()
+
+
 class Transport(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_tcp_and_verified_tls(self):
         with patch("asyncio.open_connection") as connect:
@@ -44,12 +85,22 @@ class Transport(unittest.IsolatedAsyncioTestCase):
 class Sink:
     def __init__(self):
         self.sent = asyncio.Queue()
+        self.next_gate = None
+        self.drain_gate = None
+
+    def stall_next_write(self):
+        self.next_gate = asyncio.Event()
+        return self.next_gate
 
     def write(self, data):
+        if self.next_gate is not None:
+            self.drain_gate, self.next_gate = self.next_gate, None
         self.sent.put_nowait(data)
 
     async def drain(self):
-        pass
+        if self.drain_gate is not None:
+            await self.drain_gate.wait()
+            self.drain_gate = None
 
     def close(self):
         pass
@@ -161,6 +212,17 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.task, 1)
         self.assertEqual(sum(e=="unconfirmed" for e,_ in self.events.events),1)
 
+    async def test_blocked_socket_write_times_out_and_pending_share_is_unconfirmed(self):
+        await self.job()
+        self.to_pool.stall_next_write()
+        with patch.object(bridge, "WRITE_TIMEOUT_S", 0.02):
+            self.hit(1, 3)
+            sent = await self.recv_pool()
+            with self.assertRaisesRegex(bridge.Reconnect, "pool write timeout"):
+                await asyncio.wait_for(self.task, 1)
+        self.assertTrue(self.task.done())
+        self.assertEqual([d["request"] for e, d in self.events.events if e == "unconfirmed"], [sent["id"]])
+
     async def test_silent_job_feed_reconnects(self):
         with patch.object(bridge,"JOB_TIMEOUT_S",0.02):
             await self.job()
@@ -209,6 +271,52 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submission["params"][1], "first")
         sent = next(r for name, r in self.events.events if name == "submitted")
         self.assertEqual((sent["sequence"], sent["difficulty"]), (1, "1000000"))
+
+    async def test_pool_ack_and_clean_job_progress_while_pool_write_drains(self):
+        await self.job()
+        release = self.to_pool.stall_next_write()
+        self.hit(1, 71)
+        sent = await self.recv_pool()
+        self.send(id=sent["id"], result=True)
+        self.notify("second", True)
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        self.assertEqual(self.events.slots[0], 1)
+        self.hit(1, 72)
+        self.hit(2, 73)
+        release.set()
+        self.assertEqual((await self.recv_pool())["params"][-1], "00000049")
+        self.assertIn("stale_local_hit", [name for name, _ in self.events.events])
+
+    async def test_slow_miner_coalesces_jobs_and_retains_clean_invalidation(self):
+        await self.job()
+        release = self.to_worker.stall_next_write()
+        self.notify("slow", False)
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        self.notify("clean", True)
+        self.notify("latest", False)
+        self.hit(1, 81)
+        async def wait_for_stale():
+            while not any(name == "stale_local_hit" for name, _ in self.events.events):
+                await asyncio.sleep(0)
+        await asyncio.wait_for(wait_for_stale(), 1)
+        self.assertTrue(self.to_worker.sent.empty())
+        release.set()
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        self.hit(3, 82)
+        self.assertEqual((await self.recv_pool())["params"][1], "latest")
+
+    async def test_inflight_limit_allows_acks_and_retires_buffered_old_shares(self):
+        await self.job()
+        for n in range(bridge.MAX_PENDING + 2):
+            self.hit(1, n)
+        sent = [await self.recv_pool() for _ in range(bridge.MAX_PENDING)]
+        self.notify("new", True)
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        self.assertTrue(self.to_pool.sent.empty())
+        self.send(id=sent[0]["id"], result=True)
+        self.hit(2, 90)
+        self.assertEqual((await self.recv_pool())["params"][1], "new")
+        self.assertEqual(sum(name == "stale_local_hit" for name, _ in self.events.events), 2)
 
     async def test_request_reconnect_discards_peer_redirect(self):
         self.send(method="client.reconnect", params=["untrusted.invalid", 1234])
