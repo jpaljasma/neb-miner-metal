@@ -1,0 +1,43 @@
+--- a/pow/ref/nebhash2.c
++++ b/pow/ref/nebhash2.c
+@@ -145,21 +145,26 @@
+   }
+   const int n = L->in_len, cl = L->conv_len, k = L->k, st = L->stride, pad = L->pad;
+   if (L->kind == NEB2_CONV1D) {
+-    for (int o = 0; o < L->cout; o++)
++    /* For a given tap the valid positions are contiguous. Accumulating across
++     * that range removes padding checks from the inner multiply-add loop. */
++    for (int o = 0; o < L->cout; o++) {
++      int32_t *restrict sums = B->y + (size_t)o * cl;
++      memset(sums, 0, (size_t)cl * sizeof(*sums));
++      for (int c = 0; c < L->cin; c++) {
++        const int8_t *row = in + (size_t)c * n;
++        const int8_t *w = wl + ((size_t)o * L->cin + c) * k;
++        for (int t = 0; t < k; t++) {
++          const int offset = t - pad;
++          const int first = clipi((st - 1 - offset) / st, 0, cl);
++          const int end = clipi((n + st - 1 - offset) / st, 0, cl);
++          for (int p = first; p < end; p++) sums[p] += (int32_t)w[t] * row[p * st + offset];
++        }
++      }
+       for (int p = 0; p < cl; p++) {
+-        int32_t z = 0;
+-        for (int c = 0; c < L->cin; c++) {
+-          const int8_t *w = wl + ((size_t)o * L->cin + c) * k;
+-          const int8_t *row = in + (size_t)c * n;
+-          for (int t = 0; t < k; t++) {
+-            const int q = p * st + t - pad;
+-            if (q >= 0 && q < n) z += (int32_t)w[t] * row[q];
+-          }
+-        }
+-        const int g = o * cl + p;
+-        B->y[g] = rshift(z, L->s);
+-        B->a[g] = (int8_t)clipi(B->y[g], -8, 7);
+-      }
++        sums[p] = rshift(sums[p], L->s);
++        B->a[o * cl + p] = (int8_t)clipi(sums[p], -8, 7);
++      }
++    }
+     const int ol = L->out_len, pl = L->pool;
+     for (int o = 0; o < L->cout; o++)
+       for (int j = 0; j < ol; j++) {

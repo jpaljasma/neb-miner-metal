@@ -210,3 +210,33 @@ fn nebhash2_packed_weights_round_trip_and_datasets_parse() {
         assert!(FileDataset::from_bytes(&label2).is_err());
     }
 }
+
+#[test]
+fn zero_output_error_preserves_linear_inputs_and_clears_the_previous_gradient() {
+    for arch in [Arch::Kep1, Arch::Ret2] {
+        let layers = arch.layers();
+        let output = layers.last().unwrap();
+        let mut weights = vec![1; arch.weights()];
+        weights[output.offset..output.offset + output.cin].fill(7);
+        weights[output.offset + output.cin..].fill(-8);
+        let model = Model::from_parts(arch, &weights, &vec![0; weights.len()]).unwrap();
+        let x = vec![7; arch.nin()];
+        let mut gradient = vec![0; arch.weights()];
+        let mut factors = vec![0; arch.factor_bytes()];
+        sample_grad(&model, &x, 1, &mut gradient, Some(&mut factors));
+        assert!(gradient.iter().any(|&v| v != 0));
+        let active_factors = factors.clone();
+
+        sample_grad(&model, &x, 0, &mut gradient, Some(&mut factors));
+        assert!(gradient.iter().all(|&v| v == 0));
+        let mut offset = 0;
+        for layer in layers.iter().filter(|l| l.linear) {
+            let inputs = offset + layer.cout;
+            let end = inputs + layer.cin;
+            assert!(factors[offset..inputs].iter().all(|&d| d == 0));
+            assert!(factors[inputs..end].iter().any(|&x| x != 0));
+            assert_eq!(factors[inputs..end], active_factors[inputs..end]);
+            offset = end;
+        }
+    }
+}

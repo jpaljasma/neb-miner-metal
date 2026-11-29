@@ -32,6 +32,8 @@ The two miners make different tradeoffs. This backend spent 306 ms on Kepler and
 
 The trained-model screen can stop the last ChaCha8 round as soon as a nonce has too many live rows for the pair table. In ten-second settled Kepler replays, the M1 Max completed **2.1–4.2% more tickets** across three recorded models. [GPU comparisons and methods](docs/metal-pool-tuning.md#suprminer-1963-and-intel-arc)
 
+On matched two-header jobs, faster model preparation and CPU share checks raised completed throughput from **32.03 to 33.43 MH/s on Kepler** and **292.10 to 310.71 MH/s on TESS**, including startup. Each build ran two seeds on three trained models per slot. [Calculation timings, worker replays and share latency](pow/bench/results/2026-11-29-model-math/README.md)
+
 On the 64 GB M1 Max, the miner preloads the Metal pipelines and prepares gradient rows directly in shared memory. Larger dispatches after table warm-up raised **audited throughput by 5.9–12.2% on Kepler and 10.0–10.9% on TESS** across three recorded model transitions. On a moderately dense Kepler model the exhaustive engine also improved from **0.91 to 1.05–1.06 MH/s**. [GPU utilization, latency and exhaustive replays](docs/metal-pool-tuning.md#feeding-the-m1-max-gpu)
 
 ## Pool mining on M1 Max
@@ -77,6 +79,8 @@ The launcher opens a 24-hour pool worker and its dashboard in separate Terminal 
 After a disconnect the pool worker reconnects with a randomized delay. Repeated failures increase the delay from 1–2 seconds to at most 32 seconds. An accepted share resets it. Shares whose replies were lost are logged as unconfirmed.
 
 The dashboard shows device-wide GPU load and miner-process CPU load below it (100% CPU is one core). Pool difficulty uses K, M, G and T, with G denoting one billion. Each model’s work time shows days, hours, minutes and seconds as needed.
+
+The bottom-right readout updates every five seconds. On M1 Macs, ▦ pairs the hottest CPU sensor (°C) with miner CPU usage, and 🎮 pairs the hottest GPU sensor (°C) with device-wide GPU usage. 🌀 shows the highest fan speed percentage, calculated from each fan’s actual and maximum RPM. A dash indicates an unavailable reading.
 
 ## Optional TESS sky search
 

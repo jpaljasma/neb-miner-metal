@@ -13,7 +13,11 @@ from pathlib import Path
 import plistlib
 import subprocess
 import sys
+import threading
 import time
+import unicodedata
+
+from mac_thermals import Thermals, read_thermals
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGO = ("            █", "            █", "█▀▀▄ ▄▀▀█▀▀ █▀▀█", "█  █ █▀▀▀▀▀ █  █", "▀  ▀ ▀▀▀▀▀▀ ▀▀▀▀")
@@ -251,14 +255,82 @@ def miner_cpu_usage(pid):
     return "—"
 
 
-def draw(screen, s, gpu, colors, now, cpu="—"):
+class HardwareSampler:
+    """One background reader for the viewer. Curses only reads completed samples."""
+    def __init__(self):
+        self._target = (False, None)
+        self._sample = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    def _run(self):
+        while not self._stop.is_set():
+            started = time.monotonic()
+            active, pid = self._target
+            gpu = device_usage() if active else "—"
+            cpu = miner_cpu_usage(pid) if active else "—"
+            self._sample = (started, pid, gpu, cpu, read_thermals())
+            self._stop.wait(max(0, 5 - (time.monotonic() - started)))
+
+    def read(self, active, pid):
+        self._target = (active, pid)
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="dashboard-sensors", daemon=True)
+            self._thread.start()
+        sample = self._sample
+        if sample is None or time.monotonic() - sample[0] > 10:
+            return "—", "—", Thermals()
+        _, sampled_pid, gpu, cpu, thermals = sample
+        return gpu if active else "—", cpu if active and pid == sampled_pid else "—", thermals
+
+    def close(self):
+        self._stop.set()
+
+
+def cell_width(text):
+    # Terminal.app renders the gamepad and spiral as two cells each.
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text)
+
+
+def footer_labels(thermals, gpu, cpu, available):
+    def value(number, unit):
+        return "—" if number is None else f"{number:.0f}{unit}"
+
+    gpu_percent = gpu.partition(" ")[0]
+    if not gpu_percent.endswith("%"):
+        gpu_percent = "—"
+    groups = [f"▦ {value(thermals.cpu_c, '°C')} {cpu}",
+              f"🎮 {value(thermals.gpu_c, '°C')} {gpu_percent}",
+              f"🌀 {value(thermals.fan_percent, '%')}"]
+    # Keep complete groups on narrow terminals by reducing the gap first.
+    while groups:
+        for gap in ("    ", "  ", " "):
+            metrics = gap.join(groups)
+            cells = cell_width(metrics)
+            if cells <= available:
+                hints = ("q  close viewer   ·   miner runs independently", "q close viewer", "q")
+                hint = next((h for h in hints if len(h) + 2 + cells <= available), "")
+                return hint, metrics
+        groups.pop()
+    return ("q" if available > 0 else ""), ""
+
+
+def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
     height, width = screen.getmaxyx()
     screen.erase()
-    def put(y, x, value, style=0, length=None):
-        if 0 <= y < height and 0 <= x < width-1:
+    def put(y, x, value, style=0, length=None, *, footer_row=False):
+        limit = height if footer_row else height - 1
+        if 0 <= y < limit and 0 <= x < width-1:
             text = "".join(c if c.isprintable() else " " for c in str(value))
             screen.addnstr(y, x, text, max(0, min(width-x-1, length if length is not None else width)), style)
     green, dim, alert = colors
+    def footer():
+        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2)
+        if hint:
+            put(height - 1, 1, hint, dim, footer_row=True)
+        if metrics:
+            put(height - 1, width - 1 - cell_width(metrics), metrics, dim, footer_row=True)
+
     stale = s.status == "Mining" and now - s.last > 20
     status = "No recent data" if stale else s.status
     sky = None
@@ -277,7 +349,9 @@ def draw(screen, s, gpu, colors, now, cpu="—"):
         put(4, 0, f"CPU   {cpu}", dim)
         if sky:
             put(5, 0, sky, green if s.sky_threads else dim)
-        put(6, 0, "58×18 for full dashboard · q closes viewer", dim)
+        if height > 7:
+            put(6, 0, "58×18 for full dashboard", dim)
+        footer()
         screen.refresh()
         return
     for y, line in enumerate(LOGO):
@@ -349,7 +423,7 @@ def draw(screen, s, gpu, colors, now, cpu="—"):
         for j,(ts,name,msg) in enumerate(reversed(s.recent)):
             if activity+1+j >= height-1: break
             put(activity+1+j,2,f"{ts}   {msg}",alert if name in ("error","reconnect","rejected","sky_result_warning") else 0)
-    put(height-1,1,"q  close viewer   ·   miner runs independently",dim)
+    footer()
     screen.refresh()
 
 
@@ -367,23 +441,18 @@ def watch(screen, stream):
         curses.init_pair(3,250 if curses.COLORS >= 256 else curses.COLOR_WHITE,curses.COLOR_BLACK)
         colors=(curses.color_pair(1)|curses.A_BOLD,curses.color_pair(3),curses.color_pair(2))
     state=Session()
-    next_sample=0
-    sampled_pid=None
-    gpu=cpu="—"
-    while True:
-        read_events(stream,state)
-        now=time.time()
-        if state.status=="Mining" and now-state.last<20:
-            if time.monotonic()>=next_sample or sampled_pid!=state.pid:
-                gpu=device_usage()
-                cpu=miner_cpu_usage(state.pid)
-                sampled_pid=state.pid
-                next_sample=time.monotonic()+5
-        else:
-            gpu=cpu="—"
-            next_sample=0
-        draw(screen,state,gpu,colors,now,cpu)
-        if screen.getch() in (ord("q"),ord("Q"),27): return
+    sampler = HardwareSampler()
+    try:
+        while True:
+            read_events(stream, state)
+            now = time.time()
+            active = state.status == "Mining" and now - state.last < 20
+            gpu, cpu, thermals = sampler.read(active, state.pid)
+            draw(screen, state, gpu, colors, now, cpu, thermals)
+            if screen.getch() in (ord("q"), ord("Q"), 27):
+                return
+    finally:
+        sampler.close()
 
 
 if __name__=="__main__":
