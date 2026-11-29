@@ -12,6 +12,7 @@ from test_metal_stratum import miner_log
 
 from mac_thermals import Thermals, _number, _sample
 from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, miner_cpu_usage, read_events, work_time
+from suprnova_stats import PoolStatus
 
 
 class Dashboard(unittest.TestCase):
@@ -83,7 +84,7 @@ class Dashboard(unittest.TestCase):
             with self.subTest(width=width):
                 screen = Mock()
                 screen.getmaxyx.return_value = (24, width)
-                draw(screen, Session(), "85%", (1, 2, 3), 1_000, "22.5%", thermals, "SOLO + PPLNS")
+                draw(screen, Session(), "85%", (1, 2, 3), 1_000, "22.5%", thermals, PoolStatus("SOLO + PPLNS"))
                 footer = [(x, value) for y, x, value, _, _ in
                           (call.args for call in screen.addnstr.call_args_list) if y == 23]
                 self.assertTrue(footer[0][1].startswith(expected))
@@ -91,8 +92,17 @@ class Dashboard(unittest.TestCase):
                     self.assertLess(footer[0][0] + cell_width(footer[0][1]), footer[1][0])
                 if width == 100:
                     self.assertIn("🌀 42%", footer[-1][1])
-        left, _ = footer_labels(thermals, "85%", "22.5%", 75, "")
-        self.assertTrue(left.startswith("Pool mode unknown"))
+        for width, status, label in (
+            (75, PoolStatus(), "Awaiting pool report"),
+            (13, PoolStatus(), "Pool pending"),
+            (75, PoolStatus("SOLO", 42), "Last pool report SOLO · share 42s ago"),
+            (22, PoolStatus("SOLO", 42), "Last pool: SOLO (42s)"),
+            (20, PoolStatus("SOLO + PPLNS", 42), "Last: SOLO + PPLNS"),
+            (75, None, "q"),
+        ):
+            with self.subTest(width=width, status=status):
+                left, _ = footer_labels(thermals, "85%", "22.5%", width, status)
+                self.assertTrue(left.startswith(label), left)
 
     def test_pool_login_requires_authorization_and_live_work_after_opening(self):
         state = Session()

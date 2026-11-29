@@ -1,5 +1,7 @@
 """Read Suprnova's pool-reported reward flags for one exact wallet/worker."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import http.client
@@ -42,9 +44,17 @@ class PoolReport:
     scheme: str
     last_share: float
 
+    def recent(self, now):
+        return -FUTURE_GRACE <= now - self.last_share < SHARE_MAX_AGE
+
     def fresh(self, login, now):
-        # The pool's timestamp may only carry whole seconds.
-        return int(login.authorized_at) <= self.last_share and -FUTURE_GRACE <= now - self.last_share <= SHARE_MAX_AGE
+        return login.authorized_at <= self.last_share and self.recent(now)
+
+
+@dataclass(frozen=True)
+class PoolStatus:
+    scheme: str | None = None
+    historical_age: int | None = None
 
 
 def parse_pool_report(payload, login, now):
@@ -62,15 +72,22 @@ def parse_pool_report(payload, login, now):
     return report if report.fresh(login, now) else None
 
 
-def fetch_pool_report(address_file, login):
+def read_payout_address(address_file):
     try:
         if not address_file.is_file():
             return None
         with address_file.open(encoding="ascii") as stream:
             contents = stream.read(129)
         address = contents.strip()
-        if len(contents) > 128 or not re.fullmatch(r"neb1[a-z0-9]{58}", address):
-            return None
+        if len(contents) <= 128 and re.fullmatch(r"neb1[a-z0-9]{58}", address):
+            return address
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def fetch_pool_report(address, login):
+    try:
         context = ssl.create_default_context()
         ca_file = Path("/etc/ssl/cert.pem")
         if not context.get_ca_certs() and ca_file.is_file():
@@ -96,14 +113,30 @@ def fetch_pool_report(address_file, login):
 class PoolPoller:
     def __init__(self, address_file):
         self.address_file = address_file
+        self._address = None
+        self._worker = None
+        self._history = None
         self._target = None
         self._generation = 0
         self._next_poll = 0
         self._thread = None
+        self._verified = None
         self._result = None
 
-    def _poll(self, login, generation):
-        self._result = (generation, fetch_pool_report(self.address_file, login))
+    def _check_wallet(self, login, generation, poll):
+        address = read_payout_address(self.address_file)
+        if self._address is None:
+            self._address = address
+        # The supervisor loads its address at startup. A changed file can no
+        # longer establish the identity behind this viewer's log.
+        matches = address is not None and address == self._address
+        if not matches:
+            self._result = (generation, None)
+        self._verified = (generation, matches)
+        if poll:
+            self._next_poll = time.monotonic() + POLL_SECONDS
+            if matches:
+                self._result = (generation, fetch_pool_report(address, login))
 
     def read(self, login, now):
         if login != self._target:
@@ -111,15 +144,32 @@ class PoolPoller:
             self._generation += 1
         if login is None:
             return None
+        if login.worker != self._worker:
+            self._worker = login.worker
+            self._history = None
+
+        idle = self._thread is None or not self._thread.is_alive()
         monotonic = time.monotonic()
-        if monotonic >= self._next_poll and (self._thread is None or not self._thread.is_alive()):
-            self._next_poll = monotonic + POLL_SECONDS
-            self._thread = threading.Thread(target=self._poll, args=(login, self._generation),
+        poll = monotonic >= self._next_poll
+        verified = self._verified
+        checked = verified is not None and verified[0] == self._generation
+        if checked and not verified[1]:
+            self._history = None
+        if idle and (poll or not checked):
+            self._verified = None
+            self._thread = threading.Thread(target=self._check_wallet, args=(login, self._generation, poll),
                                             name="dashboard-pool-stats", daemon=True)
             self._thread.start()
+            return PoolStatus()
+        if not checked or not verified[1]:
+            return PoolStatus()
+
         result = self._result
         if result is not None:
             generation, report = result
             if generation == self._generation and report is not None and report.fresh(login, now):
-                return report.scheme
-        return None
+                self._history = report
+                return PoolStatus(report.scheme)
+        if self._history is not None and self._history.recent(now):
+            return PoolStatus(self._history.scheme, max(0, int(now - self._history.last_share)))
+        return PoolStatus()

@@ -112,7 +112,7 @@ The dashboard shows device-wide GPU load and miner-process CPU load below it (10
 
 The bottom-right readout updates every five seconds. On M1 Macs, ▦ pairs the hottest CPU sensor (°C) with miner CPU usage, and 🎮 pairs the hottest GPU sensor (°C) with device-wide GPU usage. 🌀 shows the highest fan speed percentage, calculated from each fan’s actual and maximum RPM. A dash indicates an unavailable reading.
 
-For an official Suprnova session launched here, the footer shows `Pool reports SOLO`, `Pool reports PPLNS`, or both when Suprnova explicitly reports recent activity for the payout address and exact worker. These flags describe pool-side worker activity. The viewer requires a share timestamp within five minutes and on or after login. It shows `Pool mode unknown` when the report is unavailable.
+For an official Suprnova session launched here, the footer shows `Pool reports SOLO`, `Pool reports PPLNS`, or both when Suprnova explicitly reports activity for the payout address and exact worker. A current report requires a share timestamp less than five minutes old and on or after the current login. While confirmation is pending, the footer shows `Awaiting pool report` or labels a recent report for the same payout address and worker as `Last pool report` with the share's age.
 
 To enable reports when opening an existing live log manually, supply the supervisor’s actual Stratum URL and the same local payout file it used. The viewer sends the payout address only to Suprnova’s official HTTPS API, at most once a minute while there is fresh mining activity. [Suprnova NEB pool](https://neb.suprnova.cc/StartMining.html)
 
