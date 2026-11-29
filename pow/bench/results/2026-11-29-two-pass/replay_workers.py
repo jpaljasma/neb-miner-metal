@@ -10,6 +10,9 @@ Example from the repository root:
   python3 pow/bench/results/2026-11-29-two-pass/replay_workers.py \
     --worker ./neb-miner-metal --dataset ./datasets.bin --payout-file ./local-payout \
     --slot TESS --fixture B --seed 22200 --headers 7
+
+For timed template refreshes, replace --headers with --seconds 120. Use
+--private-frame-digest only for local input parity checks.
 """
 
 import argparse
@@ -30,6 +33,7 @@ from pathlib import Path
 PUBLIC_FIXTURES = Path(__file__).resolve().parent.parent / "2026-11-28-m1-max"
 SLOTS = ("Kepler", "TESS")
 WARM_HEADERS = 2
+REFRESH_SECONDS = 2
 NONCES_PER_HEADER = 1 << 32
 DIFFICULTY = 100_000_000
 POOL_TARGET = ((1 << 256) - 1) // DIFFICULTY
@@ -106,7 +110,10 @@ async def read_frame(reader):
     size, = struct.unpack("<I", await reader.readexactly(4))
     if not 1 <= size <= 4096:
         raise ReplayError("Invalid worker frame size.")
-    data = await reader.readexactly(size)
+    try:
+        data = await reader.readexactly(size)
+    except asyncio.IncompleteReadError:
+        raise ReplayError("Truncated worker frame.") from None
     return data[0], data[1:]
 
 
@@ -121,8 +128,11 @@ class Measurement:
     mode: str | None = None
     two_pass_verified: bool = False
     two_pass_disabled: bool = False
+    offered_s: float | None = None
+    frame_digest: str | None = None
     samples: list = field(default_factory=list)
     rolls: list = field(default_factory=list)
+    sends: list = field(default_factory=list)
     hits: list = field(default_factory=list)
 
 
@@ -153,45 +163,104 @@ async def read_status(stderr, slot, result, warm_sample):
                 warm_sample.set()
 
 
-async def serve(reader, writer, model, seed, height, prefix, headers, result, warm_sample):
+def record_response(message, last_sent, result):
+    kind, payload = message
+    if kind == 8:
+        return struct.unpack("<Q", payload)[0]
+    if kind != 6:
+        raise ReplayError("Unexpected worker frame.")
+    hit = PAIR.unpack(payload)
+    if not 1 <= hit[0] <= last_sent:
+        raise ReplayError("Share references a job that was never sent.")
+    if hit[0] > WARM_HEADERS:
+        result.hits.append(hit)
+    return None
+
+
+async def wait_for_rollover(reader, seq, result):
+    while (roll := record_response(await read_frame(reader), seq, result)) is None:
+        pass
+    if roll != seq:
+        raise ReplayError("Unexpected worker rollover sequence.")
+
+
+async def serve_timed(reader, writer, packet, seconds, result, deadline):
+    count = seconds // REFRESH_SECONDS
+
+    async def offer():
+        digest = hashlib.sha256()
+        for index in range(count):
+            job = packet(WARM_HEADERS + 1 + index)
+            await asyncio.sleep(max(0, result.started + REFRESH_SECONDS * index - time.monotonic()))
+            writer.write(job)
+            result.sends.append(time.monotonic() - result.started)
+            digest.update(job)
+            await writer.drain()
+        await asyncio.sleep(max(0, result.started + seconds - time.monotonic()))
+        result.offered_s = time.monotonic() - result.started
+        result.frame_digest = digest.hexdigest()
+        writer.close()
+        deadline.reschedule(min(deadline.when(), asyncio.get_running_loop().time() + 4))
+
+    async def receive():
+        try:
+            while True:
+                message = await read_frame(reader)
+                roll = record_response(message, WARM_HEADERS + len(result.sends), result)
+                if roll is not None:
+                    raise ReplayError("Worker exhausted a timed template before its refresh.")
+        except (asyncio.IncompleteReadError, ConnectionError) as error:
+            if result.offered_s is None or getattr(error, "partial", b""):
+                raise ReplayError("Worker connection closed before its timed replay completed.") from None
+
+    offer_task = asyncio.create_task(offer())
+    receive_task = asyncio.create_task(receive())
+    try:
+        await asyncio.gather(offer_task, receive_task)
+    finally:
+        for task in (offer_task, receive_task):
+            task.cancel()
+        await asyncio.gather(offer_task, receive_task, return_exceptions=True)
+
+
+async def serve(reader, writer, model, height, prefix, args, result, warm_sample, deadline):
     if await read_frame(reader) != (1, HELLO):
         raise ReplayError("Expected the Metal worker's version-one greeting.")
+
+    def packet(seq):
+        return job_frame(seq, args.seed, height, prefix)
+
     writer.write(model)
-    writer.write(job_frame(1, seed, height, prefix))
+    writer.write(packet(1))
     await writer.drain()
     warm_started = time.monotonic()
-    for seq in range(1, WARM_HEADERS + headers + 1):
-        while True:
-            kind, payload = await read_frame(reader)
-            if kind == 6:
-                hit = PAIR.unpack(payload)
-                if not 1 <= hit[0] <= seq:
-                    raise ReplayError("Share references a job that was never sent.")
-                if hit[0] > WARM_HEADERS:
-                    result.hits.append(hit)
-            elif kind == 8 and payload == struct.pack("<Q", seq):
-                break
-            else:
-                raise ReplayError("Unexpected worker frame or rollover sequence.")
-        now = time.monotonic()
-        if seq == WARM_HEADERS:
-            result.warm_time = now - warm_started
-            await warm_sample.wait()
-            result.started = time.monotonic()
-        elif seq > WARM_HEADERS:
-            result.rolls.append(now - result.started)
-        if seq == WARM_HEADERS + headers:
-            writer.close()
-            return
-        writer.write(job_frame(seq + 1, seed, height, prefix))
+
+    async def warm_up():
+        await wait_for_rollover(reader, 1, result)
+        writer.write(packet(2))
         await writer.drain()
+        await wait_for_rollover(reader, 2, result)
+        result.warm_time = time.monotonic() - warm_started
+        await warm_sample.wait()
+
+    await asyncio.wait_for(warm_up(), 15 if args.seconds is not None else None)
+    result.started = time.monotonic()
+    if args.seconds is not None:
+        await serve_timed(reader, writer, packet, args.seconds, result, deadline)
+    else:
+        for seq in range(WARM_HEADERS + 1, WARM_HEADERS + args.headers + 1):
+            writer.write(packet(seq))
+            await writer.drain()
+            await wait_for_rollover(reader, seq, result)
+            result.rolls.append(time.monotonic() - result.started)
+        writer.close()
 
 
-def summarize(args, result, returncode):
-    if result.final is None or result.offset is None or len(result.rolls) != args.headers:
+def summarize(args, result, returncode, ended):
+    if result.final is None or result.offset is None:
         raise ReplayError("Worker did not complete the warmed replay.")
     evaluated, screened, _ = (end - start for end, start in zip(result.final, result.offset))
-    if not 0 < evaluated <= screened == args.headers * NONCES_PER_HEADER:
+    if not 0 < evaluated <= screened:
         raise ReplayError("Invalid measured slot counters.")
     if returncode != 1 or result.mode != "selective" or result.attempts != (result.final[0], 0, 0):
         raise ReplayError("Worker failed its selective-mode, disconnect, or validation check.")
@@ -200,22 +269,50 @@ def summarize(args, result, returncode):
     verified = result.two_pass_verified and not result.two_pass_disabled
     if args.require_two_pass and not verified:
         raise ReplayError("Worker did not verify and retain the two-pass scanner.")
+    extra = {}
+    if args.seconds is None:
+        headers = args.headers
+        if len(result.rolls) != headers or screened != headers * NONCES_PER_HEADER:
+            raise ReplayError("Worker did not complete the requested full headers.")
+        elapsed = result.rolls[-1]
+        extra["rollover_s"] = result.rolls
+    else:
+        headers = args.seconds // REFRESH_SECONDS
+        elapsed = ended - result.started
+        if len(result.sends) != headers or screened >= headers * NONCES_PER_HEADER:
+            raise ReplayError("Invalid timed header or nonce count.")
+        skew = max(abs(t - REFRESH_SECONDS * i) for i, t in enumerate(result.sends))
+        if skew >= 0.12 or result.offered_s - args.seconds >= 0.12:
+            raise ReplayError("Timed headers missed their refresh cadence.")
+        if not args.seconds <= result.offered_s <= elapsed < args.seconds + 2:
+            raise ReplayError("Worker exceeded the shutdown drain window.")
+        if result.two_pass_disabled:
+            raise ReplayError("Worker switched to the direct scanner in timed replay.")
+        extra.update(offered_s=result.offered_s, max_skew_ms=skew * 1000, refresh_s=REFRESH_SECONDS)
+        if args.private_frame_digest:
+            extra["frame_digest"] = result.frame_digest
     samples = [(0.0, 0)] + [(t, counts[0] - result.offset[0]) for t, counts in result.samples]
+    timed = args.seconds is not None
+    low = 4.7 if timed else 4.8
     intervals = [(after - before) / (end - start) for (start, before), (end, after) in zip(samples, samples[1:])
-                 if 4.8 < end - start < 5.3 and end <= result.rolls[-1] and 0 <= before <= after <= evaluated]
-    if not intervals:
-        raise ReplayError("No complete approximately five-second measurement interval.")
+                 if (low <= end - start <= 5.3 if timed else low < end - start < 5.3)
+                 and end <= elapsed and 0 <= before <= after <= evaluated]
+    if len(intervals) < (max(1, args.seconds // 5 - 2) if timed else 1):
+        raise ReplayError("Too few complete approximately five-second measurement intervals.")
+    if timed:
+        extra.update(windows_5s=len(intervals), min_5s_tickets_per_s=min(intervals),
+                     avg_5s_tickets_per_s=sum(intervals) / len(intervals))
     hits = sorted(result.hits)
     if len(hits) != len(set(hits)):
         raise ReplayError("Worker returned duplicate hits.")
     hit_hash = hashlib.sha256()
     for match in hits:
         hit_hash.update(PAIR.pack(*match))
-    return dict(slot=args.slot, fixture=args.fixture, seed=args.seed, headers=args.headers, difficulty=DIFFICULTY,
-                warm_headers=WARM_HEADERS, warm_s=result.warm_time, elapsed_s=result.rolls[-1], rollover_s=result.rolls,
-                evaluated=evaluated, screened=screened, tickets_per_s=evaluated / result.rolls[-1],
+    return dict(slot=args.slot, fixture=args.fixture, seed=args.seed, headers=headers, difficulty=DIFFICULTY,
+                warm_headers=WARM_HEADERS, warm_s=result.warm_time, elapsed_s=elapsed,
+                evaluated=evaluated, screened=screened, tickets_per_s=evaluated / elapsed,
                 peak_5s_tickets_per_s=max(intervals), hits=len(hits), hits_sha256=hit_hash.hexdigest(),
-                two_pass_verified=verified, mismatches=0, fallbacks=0)
+                two_pass_verified=verified, mismatches=0, fallbacks=0, **extra)
 
 
 async def replay(args, model, height, prefix):
@@ -239,13 +336,14 @@ async def replay(args, model, height, prefix):
         status = asyncio.create_task(read_status(proc.stderr, SLOTS.index(args.slot), result, warm_sample))
         protocol = None
         try:
-            async with asyncio.timeout(args.timeout):
+            async with asyncio.timeout(args.timeout) as deadline:
                 reader, writer = await asyncio.wait_for(asyncio.shield(connected), 10)
                 server.close()
-                protocol = asyncio.create_task(serve(reader, writer, model, args.seed, height, prefix,
-                                                     args.headers, result, warm_sample))
+                protocol = asyncio.create_task(serve(reader, writer, model, height, prefix, args, result,
+                                                     warm_sample, deadline))
                 await asyncio.gather(protocol, status)
-                return summarize(args, result, await proc.wait())
+                returncode = await proc.wait()
+                return summarize(args, result, returncode, time.monotonic())
         finally:
             server.close()
             if connected.done() and not connected.cancelled():
@@ -276,14 +374,23 @@ def main():
     parser.add_argument("--slot", required=True, choices=SLOTS)
     parser.add_argument("--fixture", required=True, help="fixture ID from the manifest (A, B, or C by default)")
     parser.add_argument("--seed", required=True, type=int)
-    parser.add_argument("--headers", required=True, type=int)
+    schedule = parser.add_mutually_exclusive_group(required=True)
+    schedule.add_argument("--headers", type=int, help="number of full measured nonce ranges")
+    schedule.add_argument("--seconds", type=int, help="even measured duration with a clean job every two seconds")
+    parser.add_argument("--private-frame-digest", action="store_true", help="include a private timed-input digest")
     parser.add_argument("--timeout", type=float, default=900, help="replay timeout in seconds")
     parser.add_argument("--require-two-pass", action="store_true", help="require the worker to verify two-pass mode")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Z]", args.fixture):
         parser.error("fixture ID must be an uppercase letter")
-    if not 0 <= args.seed < 1 << 32 or not 1 <= args.headers < (1 << 32) - WARM_HEADERS:
-        parser.error("seed or header count out of range")
+    if not 0 <= args.seed < 1 << 32:
+        parser.error("seed out of range")
+    max_headers = (1 << 32) - WARM_HEADERS - 1
+    if args.headers is not None and (not 1 <= args.headers <= max_headers or args.private_frame_digest):
+        parser.error("header count out of range or incompatible option")
+    if args.seconds is not None and (not 6 <= args.seconds <= REFRESH_SECONDS * max_headers
+                                     or args.seconds % REFRESH_SECONDS):
+        parser.error("seconds must be even and at least six")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("timeout must be finite and positive")
     try:
