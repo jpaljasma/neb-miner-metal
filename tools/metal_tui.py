@@ -287,23 +287,32 @@ class HardwareSampler:
         self._stop.set()
 
 
-def footer_labels(thermals, available):
+def cell_width(text):
+    # Terminal.app renders the gamepad and spiral as two cells each.
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text)
+
+
+def footer_labels(thermals, gpu, cpu, available):
     def value(number, unit):
         return "—" if number is None else f"{number:.0f}{unit}"
 
-    # Terminal.app renders the gamepad and spiral as two cells each.
-    parts = [f"▦ {value(thermals.cpu_c, '°C')}", f"🎮 {value(thermals.gpu_c, '°C')}",
-             f"🌀 {value(thermals.fan_percent, '%')}"]
-    while parts:
-        sensors = "  ".join(parts)
-        cells = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in sensors)
-        if cells <= available:
-            for hint in ("q  close viewer   ·   miner runs independently", "q close viewer", "q"):
-                if cells + 2 + len(hint) <= available:
-                    return sensors, hint
-            return sensors, ""
-        parts.pop()
-    return "", "q" if available > 0 else ""
+    gpu_percent = gpu.partition(" ")[0]
+    if not gpu_percent.endswith("%"):
+        gpu_percent = "—"
+    groups = [f"▦ {value(thermals.cpu_c, '°C')} {cpu}",
+              f"🎮 {value(thermals.gpu_c, '°C')} {gpu_percent}",
+              f"🌀 {value(thermals.fan_percent, '%')}"]
+    # Keep complete groups on narrow terminals by reducing the gap first.
+    while groups:
+        for gap in ("    ", "  ", " "):
+            metrics = gap.join(groups)
+            cells = cell_width(metrics)
+            if cells <= available:
+                hints = ("q  close viewer   ·   miner runs independently", "q close viewer", "q")
+                hint = next((h for h in hints if len(h) + 2 + cells <= available), "")
+                return hint, metrics
+        groups.pop()
+    return ("q" if available > 0 else ""), ""
 
 
 def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
@@ -316,10 +325,11 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
             screen.addnstr(y, x, text, max(0, min(width-x-1, length if length is not None else width)), style)
     green, dim, alert = colors
     def footer():
-        sensors, hint = footer_labels(thermals, width - 2)
-        put(height - 1, 1, sensors, dim, footer_row=True)
+        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2)
         if hint:
-            put(height - 1, width - len(hint) - 1, hint, dim, footer_row=True)
+            put(height - 1, 1, hint, dim, footer_row=True)
+        if metrics:
+            put(height - 1, width - 1 - cell_width(metrics), metrics, dim, footer_row=True)
 
     stale = s.status == "Mining" and now - s.last > 20
     status = "No recent data" if stale else s.status

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from test_metal_stratum import miner_log
 
 from mac_thermals import Thermals, _number, _sample
-from metal_tui import HardwareSampler, Session, compact_difficulty, draw, footer_labels, miner_cpu_usage, read_events, work_time
+from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, miner_cpu_usage, read_events, work_time
 
 
 class Dashboard(unittest.TestCase):
@@ -65,8 +65,16 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(_sample(data.get, False), Thermals(fan_percent=72.5))
         self.assertEqual(_sample({"FNum": 1, "F0Ac": 0, "F0Mx": 4000}.get, True), Thermals(fan_percent=0))
         self.assertEqual(_sample({"FNum": 1, "F0Ac": 1700, "F0Mx": 0}.get, True), Thermals())
-        self.assertEqual(footer_labels(Thermals(), 38)[0], "▦ —  🎮 —  🌀 —")
-        self.assertEqual(footer_labels(Thermals(83, 90, 55), 14)[0], "▦ 83°C")
+
+    def test_footer_keeps_utilization_with_its_temperature(self):
+        _, empty = footer_labels(Thermals(), "unavailable", "—", 78)
+        self.assertEqual(empty, "▦ — —    🎮 — —    🌀 —")
+        values = Thermals(100, 101, 100)
+        _, narrow = footer_labels(values, "100%   1.20 GiB", "124.3%", 38)
+        self.assertEqual(narrow, "▦ 100°C 124.3%  🎮 101°C 100%  🌀 100%")
+        self.assertLessEqual(cell_width(narrow), 38)
+        self.assertEqual(footer_labels(values, "100%", "124.3%", 14)[1], "▦ 100°C 124.3%")
+
 
     def test_slow_sensor_reader_leaves_the_viewer_responsive(self):
         entered, release = threading.Event(), threading.Event()
@@ -150,9 +158,14 @@ class Dashboard(unittest.TestCase):
             with self.subTest(size=size):
                 screen = Screen(size)
                 draw(screen, state, "72%   1.00 GiB", (0, 0, 0), 0, "23.4%", Thermals(83, 90, 55))
-                footer = [v for y, x, v in screen.writes if y == size[0] - 1]
-                self.assertEqual(footer[0], "▦ 83°C  🎮 90°C  🌀 55%")
-                self.assertTrue(footer[-1].startswith("q"))
+                footer = [(x, v) for y, x, v in screen.writes if y == size[0] - 1]
+                x, metrics = footer[-1]
+                self.assertEqual(metrics, "▦ 83°C 23.4%    🎮 90°C 72%    🌀 55%")
+                self.assertEqual(x + cell_width(metrics), size[1] - 1)
+                if len(footer) > 1:
+                    hx, hint = footer[0]
+                    self.assertTrue(hint.startswith("q"))
+                    self.assertLess(hx + len(hint), x)
                 content = "\n".join(screen.lines).upper()
                 gpu_y, gpu_x = next((y,x) for y,x,v in screen.writes if v.startswith("GPU"))
                 cpu_y, cpu_x = next((y,x) for y,x,v in screen.writes if v.startswith("CPU"))
