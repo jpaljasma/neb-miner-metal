@@ -18,6 +18,7 @@ import time
 import unicodedata
 
 from mac_thermals import Thermals, read_thermals
+from suprnova_stats import PoolLogin, PoolPoller, official_pool
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGO = ("            █", "            █", "█▀▀▄ ▄▀▀█▀▀ █▀▀█", "█  █ █▀▀▀▀▀ █  █", "▀  ▀ ▀▀▀▀▀▀ ▀▀▀▀")
@@ -98,6 +99,7 @@ class Session:
         self.previous = {}
         self.sent_at = {}
         self.conn = 0
+        self.pool_worker = self.authorized_at = self.last_work = None
         self.pid = self.sky_threads = self.sky_sample = self.sky_activity = None
         self.sky_events = False
         self.recent = deque(maxlen=12)
@@ -108,6 +110,7 @@ class Session:
         self.last = dt.timestamp()
         conn = r.get("connection", 0)
         if conn != self.conn:
+            self.authorized_at = self.last_work = None
             self.slot = None
             self.previous.clear()
             self.sent_at.clear()
@@ -120,7 +123,9 @@ class Session:
         label = SLOTS[slot] if model else "Unknown model"
         message = None
         if name == "start":
-            self.worker = r.get("worker") or "unnamed"
+            self.pool_worker = r.get("worker")
+            self.authorized_at = self.last_work = None
+            self.worker = self.pool_worker or "unnamed"
             self.sky_threads = r.get("sky_threads", 0)
         elif name == "miner_started":
             self.pid = r.get("pid")
@@ -129,6 +134,7 @@ class Session:
         elif name == "miner_reaped":
             self.pid = self.sky_activity = None
             self.slot = None
+            self.authorized_at = self.last_work = None
         elif name == "sky_activity":
             self.sky_activity = r
         elif name in ("sky_batch_received", "sky_result"):
@@ -154,10 +160,12 @@ class Session:
             self.status, self.transport = "Connected", r.get("tls", "TLS")
         elif name == "authorized":
             self.status, message = "Authorized", "Pool login accepted"
+            self.authorized_at, self.last_work = self.last, None
         elif name == "job" and model:
             if self.slot != slot or model.height != r["height"]:
                 message = f"{label} job  #{r['height']:,}"
             self.slot, model.height, self.status = slot, r["height"], "Mining"
+            self.last_work = self.last
             if not r.get("rolled") or "difficulty" in r:
                 model.difficulty = r.get("difficulty", self.difficulty)
         elif name == "difficulty":
@@ -167,6 +175,8 @@ class Session:
             prev = self.previous.get(slot, (0, 0))
             model.add_work(current[0] - prev[0], current[1] - prev[1])
             self.previous[slot] = current
+            if name == "slot_sample" and current[0] > prev[0] and current[1] > prev[1]:
+                self.last_work = self.last
         elif name == "submitted" and model:
             model.submitted += 1
             self.sent_at[r["request"]] = self.last
@@ -197,6 +207,7 @@ class Session:
                     self.models[int(fields[3])].engine = fields[4]
                     message = f"{SLOTS[int(fields[3])]} · {fields[4]}"
         elif name in ("paused", "reconnect", "error", "mining_deadline", "summary"):
+            self.authorized_at = self.last_work = None
             self.status = str(r.get("outcome", name)).capitalize()
             message = self.status
         if message:
@@ -206,6 +217,12 @@ class Session:
                     self.recent.remove(sky_rows[0])
             self.recent.append((dt.astimezone().strftime("%H:%M:%S"), name, message))
 
+    def pool_login(self, now, opened_at):
+        if (self.status == "Mining" and self.pid and isinstance(self.pool_worker, str) and self.pool_worker
+                and self.authorized_at is not None and self.last_work is not None
+                and self.last_work >= max(self.authorized_at, opened_at) and 0 <= now - self.last_work < 20):
+            return PoolLogin(self.pool_worker, self.conn, self.authorized_at)
+
 
 def read_events(stream, state):
     # The miner may still be writing the last line when the viewer reads it.
@@ -214,8 +231,9 @@ def read_events(stream, state):
         line = stream.readline()
         if not line.endswith(b"\n"):
             stream.seek(pos)
-            return
+            return True
         state.update(json.loads(line))
+    return False
 
 
 def latest_log(directory):
@@ -293,7 +311,7 @@ def cell_width(text):
     return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text)
 
 
-def footer_labels(thermals, gpu, cpu, available):
+def footer_labels(thermals, gpu, cpu, available, pool_report=None):
     def value(number, unit):
         return "—" if number is None else f"{number:.0f}{unit}"
 
@@ -303,20 +321,28 @@ def footer_labels(thermals, gpu, cpu, available):
     groups = [f"▦ {value(thermals.cpu_c, '°C')} {cpu}",
               f"🎮 {value(thermals.gpu_c, '°C')} {gpu_percent}",
               f"🌀 {value(thermals.fan_percent, '%')}"]
+    hints = ("q  close viewer   ·   miner runs independently", "q close viewer", "q")
+    status = ""
+    if pool_report is not None:
+        labels = ((f"Pool reports {pool_report}", f"Pool: {pool_report}") if pool_report
+                  else ("Pool mode unknown", "Pool: unknown"))
+        status = next((label for label in labels if len(label) <= available), "")
+        if status:
+            hints = tuple(f"{status}   ·   {h}" for h in hints) + (status,)
+    reserved = len(status) + 2 if status else 0
     # Keep complete groups on narrow terminals by reducing the gap first.
     while groups:
         for gap in ("    ", "  ", " "):
             metrics = gap.join(groups)
             cells = cell_width(metrics)
-            if cells <= available:
-                hints = ("q  close viewer   ·   miner runs independently", "q close viewer", "q")
+            if cells + reserved <= available:
                 hint = next((h for h in hints if len(h) + 2 + cells <= available), "")
                 return hint, metrics
         groups.pop()
-    return ("q" if available > 0 else ""), ""
+    return next((h for h in hints if len(h) <= available), ""), ""
 
 
-def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
+def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_report=None):
     height, width = screen.getmaxyx()
     screen.erase()
     def put(y, x, value, style=0, length=None, *, footer_row=False):
@@ -326,7 +352,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
             screen.addnstr(y, x, text, max(0, min(width-x-1, length if length is not None else width)), style)
     green, dim, alert = colors
     def footer():
-        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2)
+        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2, pool_report)
         if hint:
             put(height - 1, 1, hint, dim, footer_row=True)
         if metrics:
@@ -432,7 +458,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
     screen.refresh()
 
 
-def watch(screen, stream):
+def watch(screen, stream, pool_stats=None):
     try:
         curses.curs_set(0)
     except curses.error:
@@ -447,13 +473,16 @@ def watch(screen, stream):
         colors=(curses.color_pair(1)|curses.A_BOLD,curses.color_pair(3),curses.color_pair(2))
     state=Session()
     sampler = HardwareSampler()
+    opened_at = time.time()
     try:
         while True:
-            read_events(stream, state)
+            at_tail = read_events(stream, state)
             now = time.time()
             active = state.status == "Mining" and now - state.last < 20
             gpu, cpu, thermals = sampler.read(active, state.pid)
-            draw(screen, state, gpu, colors, now, cpu, thermals)
+            login = state.pool_login(now, opened_at) if at_tail else None
+            pool_report = pool_stats.read(login, now) if pool_stats else None
+            draw(screen, state, gpu, colors, now, cpu, thermals, pool_report or "")
             if screen.getch() in (ord("q"), ord("Q"), 27):
                 return
     finally:
@@ -463,14 +492,24 @@ def watch(screen, stream):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log",nargs="?",type=Path,help="default: most recently modified mining log under build/")
-    path=parser.parse_args().log
+    parser.add_argument("--suprnova-stats", metavar="POOL_URL",
+                        help="enable official pool reports for this live log's actual Suprnova endpoint")
+    parser.add_argument("--address-file", type=Path, default=ROOT / ".neb-payout-address",
+                        help="use the same local payout file as the supervisor when querying pool reports")
+    args = parser.parse_args()
+    path = args.log
+    pool_stats = None
+    if args.suprnova_stats is not None:
+        if path is None or not official_pool(args.suprnova_stats):
+            parser.error("--suprnova-stats requires an explicit live log and an official Suprnova Stratum URL")
+        pool_stats = PoolPoller(args.address_file)
     if path is None:
         path=latest_log(ROOT/"build")
     if path is None: parser.exit(1,"No session log found. Start the pool adapter with --log FILE.\n")
     if not sys.stdout.isatty(): parser.exit(1,"Open the dashboard in a terminal.\n")
     try:
         with path.open("rb") as stream:
-            curses.wrapper(watch, stream)
+            curses.wrapper(watch, stream, pool_stats)
     except KeyboardInterrupt:
         pass
     except (OSError,ValueError,curses.error) as exc:
