@@ -50,6 +50,7 @@ APPLESCRIPT
 # An existing supervisor owns the writable log even while its GPU child reconnects.
 # Only attach to this checkout and the configured pool.
 log=''
+stats_context=1
 for pid in ${(f)"$(/usr/bin/pgrep -U "$EUID" -f '[/ ]test_metal_stratum[.]py[[:space:]]' || true)"}; do
   [[ -n "$pid" ]] || continue
   active=$(/usr/sbin/lsof -nP -a -p "$pid" -Ffan 2>/dev/null | /usr/bin/awk -v dir="$root/build/" '
@@ -64,6 +65,11 @@ for pid in ${(f)"$(/usr/bin/pgrep -U "$EUID" -f '[/ ]test_metal_stratum[.]py[[:s
   if (( ${#sky_args} )); then
     print -u2 'A worker is already running. Stop it before launching with sky options, or omit the options to open its dashboard.'
     exit 1
+  fi
+  # Only reuse the default payout file for a worker launched from this checkout.
+  if [[ " $cmd " != *" $root/tools/test_metal_stratum.py "* || " $cmd " != *" --worker $worker "* ||
+        " $cmd " == *--address-file* ]]; then
+    stats_context=0
   fi
   log=$active
   break
@@ -81,4 +87,9 @@ if [[ -z "$log" ]]; then
   done
   [[ -s "$log" ]] || { print -u2 'The miner did not create its log. Check the miner window.'; exit 1; }
 fi
-terminal "NEB · Kepler and TESS" "$python" "$root/tools/metal_tui.py" "$log"
+stats_args=()
+if (( stats_context )) && PYTHONPATH="$root/tools" "$python" -c \
+    'import sys; from suprnova_stats import official_pool; sys.exit(not official_pool(sys.argv[1]))' "$pool"; then
+  stats_args=(--suprnova-stats "$pool")
+fi
+terminal "NEB · Kepler and TESS" "$python" "$root/tools/metal_tui.py" "$log" "${stats_args[@]}"

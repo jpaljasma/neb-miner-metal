@@ -4,6 +4,7 @@ import json
 import struct
 import threading
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
@@ -74,6 +75,53 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(narrow, "▦ 100°C 124.3%  🎮 101°C 100%  🌀 100%")
         self.assertLessEqual(cell_width(narrow), 38)
         self.assertEqual(footer_labels(values, "100%", "124.3%", 14)[1], "▦ 100°C 124.3%")
+
+    def test_pool_footer_reserves_space_for_pool_report_before_thermals(self):
+        thermals = Thermals(80, 85, 42)
+        for width, expected in ((100, "Pool reports SOLO + PPLNS"), (40, "Pool reports SOLO + PPLNS"),
+                                (22, "Pool: SOLO + PPLNS")):
+            with self.subTest(width=width):
+                screen = Mock()
+                screen.getmaxyx.return_value = (24, width)
+                draw(screen, Session(), "85%", (1, 2, 3), 1_000, "22.5%", thermals, "SOLO + PPLNS")
+                footer = [(x, value) for y, x, value, _, _ in
+                          (call.args for call in screen.addnstr.call_args_list) if y == 23]
+                self.assertTrue(footer[0][1].startswith(expected))
+                if len(footer) == 2:
+                    self.assertLess(footer[0][0] + cell_width(footer[0][1]), footer[1][0])
+                if width == 100:
+                    self.assertIn("🌀 42%", footer[-1][1])
+        left, _ = footer_labels(thermals, "85%", "22.5%", 75, "")
+        self.assertTrue(left.startswith("Pool mode unknown"))
+
+    def test_pool_login_requires_authorization_and_live_work_after_opening(self):
+        state = Session()
+
+        def event(name, at, conn=1, **fields):
+            stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+            state.update(dict(event=name, utc=stamp, connection=conn, **fields))
+
+        event("start", 900, conn=0, worker="test-worker")
+        event("miner_started", 950, pid=10)
+        event("job", 960, slot=0, height=100)
+        self.assertIsNone(state.pool_login(970, 955))
+        event("authorized", 975)
+        event("job", 980, slot=0, height=100)
+        self.assertIsNone(state.pool_login(985, 983))
+        event("sky_batch_received", 985, curves=1)
+        self.assertIsNone(state.pool_login(987, 983))
+        event("slot_sample", 989, slot=0, evaluated=123, work_ns=20)
+        login = state.pool_login(990, 983)
+        self.assertEqual((login.worker, login.connection, login.authorized_at), ("test-worker", 1, 975))
+        self.assertIsNone(state.pool_login(1009, 983))
+        event("reconnect", 995)
+        self.assertIsNone(state.pool_login(996, 983))
+        event("miner_started", 997, conn=2, pid=11)
+        event("authorized", 998, conn=2)
+        event("job", 999, conn=2, slot=1, height=101)
+        self.assertEqual(state.pool_login(1000, 983).connection, 2)
+        event("miner_reaped", 1001, conn=2)
+        self.assertIsNone(state.pool_login(1002, 983))
 
 
     def test_slow_sensor_reader_leaves_the_viewer_responsive(self):
