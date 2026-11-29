@@ -4,6 +4,21 @@ If you have an Apple silicon Mac, its GPU can contribute to NEB’s Kepler and T
 
 We’d like to contribute this backend to NEB. A starting point for upstream review is the exhaustive scanner behind the optional `metal` Cargo feature. Run the offline benchmark below to compare every byte of 8,192 GPU tickets per model against the CPU on the same jobs. The selective pool scanner and terminal dashboard can be evaluated separately. [Metal scanner](node/crates/neb-gpuminer/src/metal_scanner.rs) · [CPU parity benchmark](docs/metal-benchmark.md)
 
+## Trained Kepler and TESS jobs on M1 Max
+
+On a 32-core M1 Max GPU with 64 GB of unified memory, we replayed the same trained jobs through our Metal miner and SilasEigen’s v1.0.11 CPU miner using its optimized table engine on all ten CPU cores. The rates count completed tickets per second after warm-up. Metal screens each nonce and counts a ticket only when it can finish the calculation from its lookup tables. [Upstream CPU release](https://github.com/SilasEigen/neb/releases/tag/v1.0.11)
+
+| Trained job | Upstream CPU tickets/s | Selective Metal tickets/s | Metal / CPU |
+| --- | ---: | ---: | ---: |
+| Kepler A | 314,038 | 56,285,380 | 179.2× |
+| Kepler B | 325,972 | 13,365,175 | 41.0× |
+| Kepler C | 322,882 | 50,834,135 | 157.4× |
+| TESS A | 316,542 | 235,196,324 | 743.0× |
+| TESS B | 334,653 | 340,885,038 | 1,018.6× |
+| TESS C | 313,064 | 219,328,542 | 700.6× |
+
+The weights matter. On fixture B, Metal completed tickets for 0.72% of screened Kepler nonces and 31.93% of TESS nonces. In a separate exhaustive scan, both engines evaluated every nonce in identical ranges. Metal ran **3.55–4.52× as fast on Kepler** and **3.77–4.06× on TESS**. All **1,179,648** ordered tickets matched byte for byte. [Full benchmark, fixtures and raw measurements](pow/bench/results/2026-11-28-m1-max/README.md) · [Download the full ticket data](https://github.com/jpaljasma/neb-miner-metal/releases/download/bench-m1-max-trained-2026-11-28/m1-max-trained-job-data.zip)
+
 ## M1 Max scan speed
 
 On a 32-core M1 Max with 64 GB of unified memory, neb-miner-metal scanned **146.7× as fast on Kepler** and **135.6× as fast on TESS** as `pramonoutomo/neb-metalminer` once each model was loaded. Both miners produced the same 8,192 tickets per model on identical jobs. The table shows median exhaustive scan rates over five passes.
