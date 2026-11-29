@@ -1,13 +1,16 @@
 import asyncio
 import io
 import json
+import struct
+import threading
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
 from test_metal_stratum import miner_log
 
-from metal_tui import Session, compact_difficulty, draw, miner_cpu_usage, read_events, work_time
+from mac_thermals import Thermals, _number, _sample
+from metal_tui import HardwareSampler, Session, compact_difficulty, draw, footer_labels, miner_cpu_usage, read_events, work_time
 
 
 class Dashboard(unittest.TestCase):
@@ -49,6 +52,47 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(miner_cpu_usage(17), "124.3%")
         run.return_value.stdout = "12.3 /another-process"
         self.assertEqual(miner_cpu_usage(17), "—")
+
+    def test_sensor_decoding_and_fan_percentage(self):
+        self.assertEqual(_number(b"flt ", struct.pack("<f", 76.25)), 76.25)
+        self.assertEqual(_number(b"fpe2", (2400 * 4).to_bytes(2, "big")), 2400)
+        self.assertEqual(_number(b"sp78", bytes([64, 128])), 64.5)
+        self.assertIsNone(_number(b"flt ", b""))
+        self.assertIsNone(_number(b"flt ", struct.pack("<f", float("nan"))))
+        data = {"Tp01": 75.0, "Tp09": 80.5, "Tg0T": 84.25, "Tg05": 0,
+                "FNum": 2, "F0Ac": 3000, "F0Mx": 6000, "F1Ac": 2900, "F1Mx": 4000}
+        self.assertEqual(_sample(data.get, True), Thermals(80.5, 84.25, 72.5))
+        self.assertEqual(_sample(data.get, False), Thermals(fan_percent=72.5))
+        self.assertEqual(_sample({"FNum": 1, "F0Ac": 0, "F0Mx": 4000}.get, True), Thermals(fan_percent=0))
+        self.assertEqual(_sample({"FNum": 1, "F0Ac": 1700, "F0Mx": 0}.get, True), Thermals())
+        self.assertEqual(footer_labels(Thermals(), 38)[0], "▦ —  🎮 —  🌀 —")
+        self.assertEqual(footer_labels(Thermals(83, 90, 55), 14)[0], "▦ 83°C")
+
+    def test_slow_sensor_reader_leaves_the_viewer_responsive(self):
+        entered, release = threading.Event(), threading.Event()
+        measured = Thermals(83, 90, 55)
+        def slow_read():
+            entered.set()
+            release.wait(2)
+            return measured
+        sampler = HardwareSampler()
+        with patch("metal_tui.device_usage", return_value="75%"), \
+             patch("metal_tui.miner_cpu_usage", return_value="12%"), \
+             patch("metal_tui.read_thermals", side_effect=slow_read) as read:
+            try:
+                self.assertEqual(sampler.read(True, 17), ("—", "—", Thermals()))
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(sampler.read(True, 17), ("—", "—", Thermals()))
+            finally:
+                sampler.close()
+                release.set()
+                sampler._thread.join(1)
+            self.assertEqual(sampler.read(True, 17), ("75%", "12%", measured))
+            self.assertEqual(sampler.read(True, 18), ("75%", "—", measured))
+            self.assertEqual(sampler.read(False, None), ("—", "—", measured))
+            with patch("metal_tui.time.monotonic", return_value=sampler._sample[0] + 11):
+                self.assertEqual(sampler.read(True, 17), ("—", "—", Thermals()))
+            read.assert_called_once()
 
     def test_shows_selected_pool_transport(self):
         state = Session()
@@ -105,7 +149,10 @@ class Dashboard(unittest.TestCase):
         for size in ((12, 40), (24, 80), (40, 140)):
             with self.subTest(size=size):
                 screen = Screen(size)
-                draw(screen, state, "72%   1.00 GiB", (0, 0, 0), 0, "23.4%")
+                draw(screen, state, "72%   1.00 GiB", (0, 0, 0), 0, "23.4%", Thermals(83, 90, 55))
+                footer = [v for y, x, v in screen.writes if y == size[0] - 1]
+                self.assertEqual(footer[0], "▦ 83°C  🎮 90°C  🌀 55%")
+                self.assertTrue(footer[-1].startswith("q"))
                 content = "\n".join(screen.lines).upper()
                 gpu_y, gpu_x = next((y,x) for y,x,v in screen.writes if v.startswith("GPU"))
                 cpu_y, cpu_x = next((y,x) for y,x,v in screen.writes if v.startswith("CPU"))

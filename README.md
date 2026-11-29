@@ -78,6 +78,8 @@ After a disconnect the pool worker reconnects with a randomized delay. Repeated 
 
 The dashboard shows device-wide GPU load and miner-process CPU load below it (100% CPU is one core). Pool difficulty uses K, M, G and T, with G denoting one billion. Each model’s work time shows days, hours, minutes and seconds as needed.
 
+The bottom row updates every five seconds. On M1 Macs, ▦ and 🎮 show the hottest available CPU and GPU sensor readings in °C. 🌀 shows the highest fan speed percentage, calculated from each fan’s actual and maximum RPM. A dash indicates an unavailable reading.
+
 ## Optional TESS sky search
 
 The Metal miner includes the CPU sky-search client from NEB v1.0.11. On a fresh pool launch, pass the upstream server URL to enable it alongside mining:
