@@ -247,6 +247,9 @@ fn turnover_tables(
 
 struct Combos {
     split_diagonal: bool,
+    global_pair_rate: Option<f64>,
+    global_capacity_floor: u32,
+    global_qualified: bool,
     rank_buffers: [Option<Buffer>; 3],
     values: Buffer,
     args: [u32; 3], // ready pairs, ready triple prefix, allocated pairs
@@ -805,7 +808,7 @@ impl MetalScanner {
         arity: u8,
         check: bool,
     ) -> Result<ScreenResult, String> {
-        self.run_screen(header, start, count, bound, arity, check, false).map(ScreenResult::into_owned)
+        self.run_screen(header, start, count, bound, arity, check, false, false).map(ScreenResult::into_owned)
     }
 
     fn productive_range(
@@ -815,7 +818,7 @@ impl MetalScanner {
         count: u32,
         bound: &[u8; 32],
     ) -> Result<ScreenResult<&[u32]>, String> {
-        self.run_screen(header, start, count, bound, 2, false, self.recover_triples)
+        self.run_screen(header, start, count, bound, 2, false, self.recover_triples, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -828,6 +831,7 @@ impl MetalScanner {
         arity: u8,
         check: bool,
         recover: bool,
+        productive: bool,
     ) -> Result<ScreenResult<&[u32]>, String> {
         self.finish_preload();
         let screen = match &mut self.screen {
@@ -836,6 +840,11 @@ impl MetalScanner {
                 empty.insert(metal_screen::Screen::new(&self.device, self.compact_tickets, self.dataset.n())?)
             }
         };
+        #[cfg(feature = "metal-bench")]
+        let probe_path = metal_screen::ScreenPath::Benchmark;
+        #[cfg(not(feature = "metal-bench"))]
+        let probe_path = metal_screen::ScreenPath::Direct;
+        let path = if productive { metal_screen::ScreenPath::Productive } else { probe_path };
         screen.scan(
             &self.queue,
             self.rows.as_mut().ok_or("missing model")?,
@@ -847,6 +856,7 @@ impl MetalScanner {
             arity,
             check,
             recover,
+            path,
         )
     }
     pub fn combo_pipeline(&self, arity: u8) -> Result<(ComputePipelineState, u64), String> {
@@ -861,7 +871,8 @@ impl MetalScanner {
         self.finish_preload();
         let rows = self.rows.as_mut().ok_or("missing model rows")?;
         let n = rows.live.iter().filter(|&&live| live).count();
-        let mut pairs = n * (n + 1) / 2;
+        let complete_pairs = n * (n + 1) / 2;
+        let mut pairs = complete_pairs;
         if progressive {
             pairs = pairs.min((1024 * 1024 * 1024) / 32);
         }
@@ -904,9 +915,18 @@ impl MetalScanner {
         };
         let (active_outputs, support) =
             turnover_tables(&self.device, rows, ids, self.pair_style.uses_output_mask(), self.recover_triples)?;
+        let global_pair_rate = (n != 0 && pairs == complete_pairs).then(|| {
+            // The 16 samples are drawn with replacement. Sum the probabilities of zero, one and two live draws.
+            let live = n as f64 / rows.live.len() as f64;
+            let idle = 1.0 - live;
+            idle.powi(14) * (idle * idle + 16.0 * live * idle + 120.0 * live * live)
+        });
         rows.combos = Some(Combos {
             // The two-word exit won in this Kepler density band; denser models favored four-word checks.
             split_diagonal: !self.compact_tickets && 3 * n >= rows.live.len() && 8 * n <= 3 * rows.live.len(),
+            global_pair_rate,
+            global_capacity_floor: 0,
+            global_qualified: false,
             rank_buffers,
             values,
             ids: live_ids,
@@ -959,6 +979,23 @@ impl MetalScanner {
     }
     pub fn set_host_mask(&mut self, flags: u8) {
         self.host_mask = flags;
+    }
+    pub fn use_global_compaction(&mut self, capacity: Option<u32>) -> Result<(), String> {
+        self.finish_preload();
+        let screen = match &mut self.screen {
+            Some(screen) => screen,
+            empty @ None => {
+                empty.insert(metal_screen::Screen::new(&self.device, self.compact_tickets, self.dataset.n())?)
+            }
+        };
+        screen.use_global_compaction(&self.device, capacity)
+    }
+    pub fn compile_global_compaction() -> Result<(), String> {
+        let device = Device::system_default().ok_or("macOS did not expose a Metal device")?;
+        for (compact, rows) in [(false, 13_404), (true, 7_089)] {
+            metal_screen::Screen::new(&device, compact, rows)?.use_global_compaction(&device, Some(1))?;
+        }
+        Ok(())
     }
     pub fn compile_pair_screen(&self, mask: u8) -> Result<ComputePipelineState, String> {
         metal_screen::Screen::variant(&self.device, false, mask & 3)

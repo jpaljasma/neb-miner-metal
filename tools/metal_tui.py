@@ -128,6 +128,7 @@ class Session:
             self.sky_events = False
         elif name == "miner_reaped":
             self.pid = self.sky_activity = None
+            self.slot = None
         elif name == "sky_activity":
             self.sky_activity = r
         elif name in ("sky_batch_received", "sky_result"):
@@ -333,6 +334,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
 
     stale = s.status == "Mining" and now - s.last > 20
     status = "No recent data" if stale else s.status
+    active_slot = s.slot if status == "Mining" else None
     sky = None
     if s.sky_threads:
         unit = "thread" if s.sky_threads == 1 else "threads"
@@ -343,8 +345,11 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
     if width < 58 or height < 18:
         put(0, 0, f"NEB · {status}", alert if stale else green)
         for slot, model in enumerate(s.models):
-            active = "*" if slot == s.slot and status == "Mining" else " "
-            put(slot + 1, 0, f"{active}{SLOTS[slot]:6} {mh(model.last_rate):>12}  {model.accepted} ok  {model.rejected} rej")
+            active = slot == active_slot
+            marker = "*" if active else " "
+            title = f"{marker}{SLOTS[slot]:6}"
+            put(slot + 1, 0, title, green if active else dim)
+            put(slot + 1, len(title), f" {mh(model.last_rate):>12}  {model.accepted} ok  {model.rejected} rej")
         put(3, 0, f"GPU   {gpu}", dim)
         put(4, 0, f"CPU   {cpu}", dim)
         if sky:
@@ -365,8 +370,8 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
         stamp = datetime.fromtimestamp(s.last).strftime("%H:%M:%S")
         prefix = "Last event " if title_space >= 32 else ""
         put(4, 23, f"{prefix}{stamp} · {max(0, int(now-s.last))}s ago", dim, title_space)
-    def panel(x, w, title, rows):
-        put(5, x, "╭─ "+title+" "+"─"*max(0,w-len(title)-5)+"╮", green, w)
+    def panel(x, w, title, rows, *, active):
+        put(5, x, "╭─ "+title+" "+"─"*max(0,w-len(title)-5)+"╮", green if active else dim, w)
         for y, (k,v) in enumerate(rows, 6):
             put(y,x,"│",dim)
             put(y,x+2,k,dim,11)
@@ -394,7 +399,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
     panel_width = min(width - 2, 140)
     left = (panel_width - 1) // 2
     for i, model in enumerate(s.models):
-        active = s.slot == i and status == "Mining"
+        active = i == active_slot
         state = "ACTIVE" if active else "LAST" if model.height is not None else "WAITING"
         decided = model.accepted + model.rejected
         rejected = f"{model.rejected} ({100 * model.rejected / decided:.1f}%)" if decided else "0"
@@ -416,7 +421,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals()):
             ("UNCONFIRMED", model.unconfirmed),
         ][:height - 8]
         panel(0 if i == 0 else left + 1, left if i == 0 else panel_width - left - 1,
-              f"{SLOTS[i].upper()}  {state}", rows)
+              f"{SLOTS[i].upper()}  {state}", rows, active=active)
     activity=8+len(rows)
     if height>=activity+3:
         put(activity,2,"RECENT ACTIVITY",green)
