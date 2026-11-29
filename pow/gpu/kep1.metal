@@ -8,6 +8,10 @@ using namespace metal;
 #error Direct factors require a two-row builder; the input-first variant also requires its output mask.
 #endif
 
+#if DENSE_HALF && (!COMPACT_ROWS || !SHORT_DOT || !SHORT_MAC || GROUP_WIDTH != 256 || COMBO_BUILD || COMBO_READ || SINGLE_CACHE)
+#error FP16 hidden accumulation requires the compact 256-thread exhaustive pipeline.
+#endif
+
 // KEP1 rows from neb_engines::table, padded to a four-byte boundary by the host.
 // Conv layers have 40 int, 640 short, 40 short and 640 short entries.
 // The two dense layers store (32+768) and (2+32) signed byte factors.
@@ -254,12 +258,23 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
             #endif
         } else {
             for (uint q = tid; q < 768; q += width) {
+                #if DENSE_HALF
+                // The signed 4-bit factors give at most sixteen integer products
+                // of magnitude 64. Every partial sum is exact in binary16.
+                half4 products = 0;
+                for (uint w = 0; w < 4; w++) {
+                    if (4*w >= samples) continue;
+                    char4 input = FACTOR(32+q,w);
+                    products = fma(half4(err.v[w]), half4(input), products);
+                }
+                #else
                 Mac4 products = 0;
                 for (uint w = 0; w < 4; w++)
                     #if SHORT_DOT
                     if (4*w < samples)
                     #endif
                     products += Mac4(err.v[w]) * Mac4(FACTOR(32+q,w));
+                #endif
                 sum += fold(products.x + products.y + products.z + products.w, 5, o*768+q);
                 #if SALT_BASE
                 sum -= 7919u*5 + o*768 + q;

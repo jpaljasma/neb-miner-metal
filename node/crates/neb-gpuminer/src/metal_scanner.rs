@@ -48,15 +48,17 @@ fn pipeline(device: &Device, mask: u8) -> Result<(ComputePipelineState, u64), St
     table_pipeline(device, mask, 0, 0)
 }
 
-fn compact_exhaustive(device: &Device) -> Result<(ComputePipelineState, u64), String> {
-    table_pipeline_geometry(
+fn compact_exhaustive(device: &Device, wide: bool, half: bool) -> Result<Pipeline, String> {
+    let shader = if half { Cow::Owned(format!("#define DENSE_HALF 1\n{SHADER}")) } else { Cow::Borrowed(SHADER) };
+    table_pipeline_source(
         device,
         DEFAULT_VARIANT | 64 | 128,
         0,
         0,
         PairBuilder::General,
         256,
-        FactorAccess::VectorStaged,
+        if wide { FactorAccess::VectorStaged } else { FactorAccess::Staged },
+        &shader,
     )
 }
 
@@ -116,6 +118,19 @@ fn table_pipeline_geometry(
     width: u64,
     access: FactorAccess,
 ) -> Result<(ComputePipelineState, u64), String> {
+    table_pipeline_source(device, mask, build, read, pair_style, width, access, SHADER)
+}
+#[allow(clippy::too_many_arguments)]
+fn table_pipeline_source(
+    device: &Device,
+    mask: u8,
+    build: u8,
+    read: u8,
+    pair_style: PairBuilder,
+    width: u64,
+    access: FactorAccess,
+    shader: &str,
+) -> Result<(ComputePipelineState, u64), String> {
     let wide = u8::from(matches!(access, FactorAccess::VectorStaged));
     let access = match access {
         FactorAccess::Direct => 1,
@@ -124,7 +139,7 @@ fn table_pipeline_geometry(
         _ => 0,
     };
     let source = format!(
-        "#define WIDE_LOAD {wide}\n#define ROW_CACHE {}\n#define PLANAR {}\n#define SHORT_MAC {}\n#define SALT_BASE {}\n#define SINGLE_CACHE {}\n#define COMPACT_ROWS {}\n#define SHORT_DOT {}\n#define COMBO_BUILD {build}\n#define COMBO_READ {read}\n#define GROUP_WIDTH {width}\n{SHADER}",
+        "#define WIDE_LOAD {wide}\n#define ROW_CACHE {}\n#define PLANAR {}\n#define SHORT_MAC {}\n#define SALT_BASE {}\n#define SINGLE_CACHE {}\n#define COMPACT_ROWS {}\n#define SHORT_DOT {}\n#define COMBO_BUILD {build}\n#define COMBO_READ {read}\n#define GROUP_WIDTH {width}\n{shader}",
         mask & 1,
         (mask >> 1) & 1,
         (mask >> 2) & 1,
@@ -395,6 +410,8 @@ pub struct MetalScanner {
     dispatch_size: usize,
     host_mask: u8,
     wide_exhaustive: bool,
+    #[cfg(feature = "metal-bench")]
+    dense_half: bool,
     allow_screen: bool,
     compact_tickets: bool,
     settled_screen_cap: u32,
@@ -467,6 +484,8 @@ impl MetalScanner {
             dispatch_size: DISPATCH,
             host_mask: 0,
             wide_exhaustive: false,
+            #[cfg(feature = "metal-bench")]
+            dense_half: false,
             allow_screen: false,
             compact_tickets: false,
             settled_screen_cap: SETTLED_SCREEN_CAP,
@@ -1054,7 +1073,16 @@ impl MetalScanner {
         Ok(())
     }
     pub fn compile_compact_exhaustive(&self) -> Result<(ComputePipelineState, u64), String> {
-        compact_exhaustive(&self.device)
+        compact_exhaustive(&self.device, true, false)
+    }
+    pub fn compile_dense_exhaustive_pair(&mut self) -> Result<(&'static str, [Pipeline; 2]), String> {
+        self.finish_preload();
+        if !self.dense_half {
+            return Err("the production scanner did not configure a compact FP16 exhaustive pipeline".into());
+        }
+        let layout = if self.wide_exhaustive { "wide" } else { "compact" };
+        let integer = compact_exhaustive(&self.device, self.wide_exhaustive, false)?;
+        Ok((layout, [integer, (self.pipeline.clone(), self.width)]))
     }
     pub fn compile_variant(&self, mask: u8) -> Result<(ComputePipelineState, u64), String> {
         pipeline(&self.device, mask)
@@ -1212,10 +1240,25 @@ impl Scanner for MetalScanner {
             let wide = !sparse && idle * 4 >= n;
             let compact = sparse || wide;
             if compact != (self.host_mask & 8 != 0) || wide != self.wide_exhaustive {
-                (self.pipeline, self.width) = if wide {
-                    compact_exhaustive(&self.device)?
+                let half = if compact && self.allow_screen {
+                    match compact_exhaustive(&self.device, wide, true) {
+                        Ok(pipeline) => Some(pipeline),
+                        Err(e) => {
+                            eprintln!("using integer Metal exhaustive scanner: {e}");
+                            None
+                        }
+                    }
                 } else {
-                    pipeline(&self.device, DEFAULT_VARIANT | if compact { 64 | 128 } else { 0 })?
+                    None
+                };
+                #[cfg(feature = "metal-bench")]
+                {
+                    self.dense_half = half.is_some();
+                }
+                (self.pipeline, self.width) = match half {
+                    Some(pipeline) => pipeline,
+                    None if compact => compact_exhaustive(&self.device, wide, false)?,
+                    None => pipeline(&self.device, DEFAULT_VARIANT)?,
                 };
                 self.host_mask = if compact { 8 | 32 } else { 0 };
                 self.wide_exhaustive = wide;

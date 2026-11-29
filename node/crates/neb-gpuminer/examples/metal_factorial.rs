@@ -48,6 +48,9 @@ mod bench {
 
     pub fn run() -> Result<(), String> {
         let args: Vec<_> = std::env::args().skip(1).collect();
+        if args.get(2).is_some_and(|phase| phase == "exhaustive-dense") {
+            return exhaustive_dense(&args);
+        }
         if args.len() == 3 && args[2] == "row-delta" {
             return row_delta(&args[0], Path::new(&args[1]));
         }
@@ -205,6 +208,88 @@ mod bench {
                             job.scanner.allocated_bytes()
                         );
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exhaustive_dense(args: &[String]) -> Result<(), String> {
+        let [file, snapshot, _, slot, mask, blocks, first] = args else {
+            return Err("DATASET SNAPSHOT exhaustive-dense SLOT MASK BLOCKS START_NONCE".into());
+        };
+        let slot: usize = slot.parse().map_err(|_| "invalid slot")?;
+        let blocks: u32 = blocks.parse().map_err(|_| "invalid block count")?;
+        let first: u32 = first.parse().map_err(|_| "invalid nonce range")?;
+        if slot > 1 || !matches!(mask.as_str(), "0" | "1") || blocks < 2 || !blocks.is_multiple_of(2) {
+            return Err("use slot 0 or 1, mask 0 or 1, and an even number of blocks".into());
+        }
+        let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
+        let ds = load_datasets(Path::new(file), Some(pin.as_bytes()))?.into_iter().nth(slot).ok_or("missing slot")?;
+        let read =
+            |suffix| fs::read(Path::new(snapshot).join(format!("slot-{slot}.{suffix}"))).map_err(|e| e.to_string());
+        let model = Model::from_packed(Arch::Kep1, &read("bin")?)?;
+        if blake3::Hash::from(model.weights_hash()).to_hex().as_bytes() != read("hash")? {
+            return Err("model hash mismatch".into());
+        }
+        let header: [u8; 80] = read("header")?.try_into().map_err(|_| "the captured header must be 80 bytes")?;
+
+        let mut scanner = MetalScanner::for_slot(ds.clone(), slot)?;
+        scanner.enable_screen();
+        scanner.set_weights(&model)?;
+        let count = scanner.capacity();
+        if u64::from(first) + u64::from(blocks) * u64::from(count) > (1u64 << 32) {
+            return Err("measured nonce ranges exceed u32::MAX".into());
+        }
+        let selected = scanner.mining_mode().unwrap_or("unknown");
+        let (layout, pipes) = scanner.compile_dense_exhaustive_pair()?;
+
+        let mut scratch = ShareBuffers::new();
+        let mut check_cpu = |nonce: u32, got: &[u8; 32]| {
+            let mut h = header;
+            h[76..].copy_from_slice(&nonce.to_le_bytes());
+            let expected = scratch.ticket(&model, &*ds, blake3::hash(&h).as_bytes());
+            if *got == expected { Ok(()) } else { Err(format!("CPU ticket differs at nonce {nonce}")) }
+        };
+        for size in [1, 3, 33, 129] {
+            let start = u32::MAX - (size - 1);
+            scanner.use_variant(&pipes[0]);
+            let expected = scanner.tickets(&header, start, size)?.to_vec();
+            for (offset, ticket) in expected.iter().enumerate() {
+                check_cpu(start + offset as u32, ticket)?;
+            }
+            scanner.use_variant(&pipes[1]);
+            if scanner.tickets(&header, start, size)? != expected {
+                return Err(format!("FP16 tickets differ near u32::MAX, size {size}"));
+            }
+        }
+
+        println!("block,slot,layout,selected,position,mask,start_nonce,count,wall_ms,gpu_ms");
+        for block in 0..=blocks {
+            let start = first + block.saturating_sub(1) * count;
+            let first_arm = (block as usize + slot) % 2;
+            let mut expected = None;
+            let mut timings = [(0, 0., 0.); 2];
+            for (timing, arm) in timings.iter_mut().zip([first_arm, first_arm ^ 1]) {
+                scanner.use_variant(&pipes[arm]);
+                let gpu_before = scanner.gpu_seconds();
+                let t = Instant::now();
+                let tickets = scanner.tickets(&header, start, count)?;
+                let wall = t.elapsed().as_secs_f64() * 1000.;
+                match &mut expected {
+                    None => expected = Some(tickets.to_vec()),
+                    Some(data) if data.as_slice() == tickets => (),
+                    Some(_) => return Err(format!("mask {arm} ticket mismatch at start {start}")),
+                }
+                *timing = (arm, wall, (scanner.gpu_seconds() - gpu_before) * 1000.);
+            }
+            let tickets = expected.unwrap();
+            for i in [0, count / 3, count - 1] {
+                check_cpu(start + i, &tickets[i as usize])?;
+            }
+            if block > 0 {
+                for (position, (arm, wall, gpu)) in timings.into_iter().enumerate() {
+                    println!("{block},{slot},{layout},{selected},{position},{arm},{start},{count},{wall:.6},{gpu:.6}");
                 }
             }
         }
