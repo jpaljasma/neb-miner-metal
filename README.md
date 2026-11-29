@@ -4,6 +4,19 @@ If you have an Apple silicon Mac, its GPU can contribute to NEB’s Kepler and T
 
 We’d like to contribute this backend to NEB. A starting point for upstream review is the exhaustive scanner behind the optional `metal` Cargo feature. Run the offline benchmark below to compare every byte of 8,192 GPU tickets per model against the CPU on the same jobs. The selective pool scanner and terminal dashboard can be evaluated separately. [Metal scanner](node/crates/neb-gpuminer/src/metal_scanner.rs) · [CPU parity benchmark](docs/metal-benchmark.md)
 
+## Two-pass Metal benchmark on M1 Max
+
+The 32-core M1 Max crossed **100 MH/s on Kepler** and **500 MH/s on TESS** over complete nonce ranges. One GPU dispatch selects tickets and writes them into unified memory. A second dispatch hashes them together. The CPU still verifies every share.
+
+| Fresh trained job | Previous release | Two-pass average | Five-second peak | Measured time |
+| --- | ---: | ---: | ---: | ---: |
+| Kepler | 97.48 MH/s | **110.70 MH/s** | **113.24 MH/s** | 19.31 s |
+| TESS | 464.11 MH/s | **556.20 MH/s** | **559.53 MH/s** | 15.56 s |
+
+On a two-minute replay of the fresh Kepler model, the M1 Max sustained **108.49 MH/s**, up **15.67%** from **93.79 MH/s**. Every complete five-second sample exceeded 100 MH/s, with a peak of **113.70 MH/s**. The two-pass worker returned all 124 control shares plus 20 more.
+
+Each build received the same headers after warm-up. The new kernel improved all ten matched runs across four fixtures per model. Both builds evaluated identical ticket counts and returned the same 368 shares. [All runs, share-delivery latency and replay commands](pow/bench/results/2026-11-29-two-pass/README.md)
+
 ## Trained Kepler and TESS jobs on M1 Max
 
 On a 32-core M1 Max GPU with 64 GB of unified memory, we replayed the same trained jobs through our Metal miner and SilasEigen’s v1.0.11 CPU miner using its optimized table engine on all ten CPU cores. The rates count completed tickets per second after warm-up. Metal screens each nonce and counts a ticket only when it can finish the calculation from its lookup tables. [Upstream CPU release](https://github.com/SilasEigen/neb/releases/tag/v1.0.11)
@@ -50,6 +63,8 @@ The 32-core M1 Max GPU with 64 GB of unified memory reached **107.28 MH/s on Kep
 Active averages divide completed tickets by scanner work time. The session included benchmark pauses. The two peak readings came from partial intervals of 0.227 s of active Kepler work and 0.011 s of active TESS work. Kepler also delivered **106.14 MH/s** and **105.85 MH/s** over two consecutive full intervals measured by elapsed wall time. After the snapshot, TESS delivered **494.46 MH/s** over 5.080 s of elapsed wall time, or 494.51 MH/s over its scanner work time. [Dashboard counters](tools/metal_tui.py)
 
 At the snapshot, the dashboard showed 95% GPU usage, 1.10 GiB of GPU memory, an 89°C GPU and a 79°C CPU, with the fan readout at 55%. Miner CPU usage was 8.6% of one core. Sky search had ten threads enabled and was idle.
+
+Later in the same session, release `ca25ff3` completed 2,577,619,875 TESS tickets in 5.015 seconds of wall time, **513.98 MH/s**. This live reading predates the two-pass kernel.
 
 ### 30-minute pool benchmark on November 28, 2026
 
