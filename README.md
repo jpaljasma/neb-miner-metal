@@ -17,6 +17,8 @@ On a two-minute replay of the fresh Kepler model, the M1 Max sustained **108.49 
 
 Each build received the same headers after warm-up. The new kernel improved all ten matched runs across four fixtures per model. Both builds evaluated identical ticket counts and returned the same 368 shares. [All runs, share-delivery latency and replay commands](pow/bench/results/2026-11-29-two-pass/README.md)
 
+On a captured Kepler job where **2.40%** of nonces qualified, two-pass sustained **50.69 MH/s** versus **43.41 MH/s** for the direct kernel on the same held-out nonce range (+16.77%, 95% interval +16.67% to +16.88%). The CPU now uses the GPU’s shared rank map during verification and model turnover. This removed a duplicate allocation and cut rank-map preparation time by **42.5% on Kepler** and **33.6% on TESS** in confirmation runs. [Paired measurements and reproduction commands](pow/bench/results/2026-11-29-low-eligibility/README.md)
+
 ## Trained Kepler and TESS jobs on M1 Max
 
 On a 32-core M1 Max GPU with 64 GB of unified memory, we replayed the same trained jobs through our Metal miner and SilasEigen’s v1.0.11 CPU miner using its optimized table engine on all ten CPU cores. The rates count completed tickets per second after warm-up. Metal screens each nonce and counts a ticket only when it can finish the calculation from its lookup tables. [Upstream CPU release](https://github.com/SilasEigen/neb/releases/tag/v1.0.11)
@@ -112,7 +114,7 @@ The dashboard shows device-wide GPU load and miner-process CPU load below it (10
 
 The bottom-right readout updates every five seconds. On M1 Macs, ▦ pairs the hottest CPU sensor (°C) with miner CPU usage, and 🎮 pairs the hottest GPU sensor (°C) with device-wide GPU usage. 🌀 shows the highest fan speed percentage, calculated from each fan’s actual and maximum RPM. A dash indicates an unavailable reading.
 
-For an official Suprnova session launched here, the footer shows `Pool reports SOLO`, `Pool reports PPLNS`, or both when Suprnova explicitly reports activity for the payout address and exact worker. A current report requires a share timestamp less than five minutes old and on or after the current login. While confirmation is pending, the footer shows `Awaiting pool report` or labels a recent report for the same payout address and worker as `Last pool report` with the share's age.
+For an official Suprnova session launched here, the footer shows `Pool reports SOLO`, `Pool reports PPLNS`, or both when Suprnova explicitly reports activity for the payout address and exact worker. A current report requires a share timestamp less than five minutes old and on or after the current login. While confirmation is pending, the footer shows `Awaiting pool report` or labels a recent report for the same payout address and worker as `Last pool report` with the share's age. If you change the payout wallet, reopen the viewer after the supervisor reconnects with the new wallet.
 
 To enable reports when opening an existing live log manually, supply the supervisor’s actual Stratum URL and the same local payout file it used. The viewer sends the payout address only to Suprnova’s official HTTPS API, at most once a minute while there is fresh mining activity. [Suprnova NEB pool](https://neb.suprnova.cc/StartMining.html)
 

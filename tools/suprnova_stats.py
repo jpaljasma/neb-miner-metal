@@ -127,8 +127,8 @@ class PoolPoller:
         address = read_payout_address(self.address_file)
         if self._address is None:
             self._address = address
-        # The supervisor loads its address at startup. A changed file can no
-        # longer establish the identity behind this viewer's log.
+        # The supervisor reads the payout file per connection. The log omits
+        # the address, so this viewer keeps its original wallet binding.
         matches = address is not None and address == self._address
         if not matches:
             self._result = (generation, None)

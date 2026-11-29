@@ -1,0 +1,5 @@
+phase,model,blocks,median_old_us,median_shared_us,geomean_time_saved_pct,lower95,upper95,removed_payload_bytes
+discovery,Kepler,128,68.146,32.75,50.659,49.607,51.559,53616
+discovery,TESS,128,13.0,8.271,35.927,35.644,36.288,28356
+confirm,Kepler,128,68.708,39.333,42.503,41.757,43.204,53616
+confirm,TESS,128,13.125,8.625,33.606,30.772,35.887,28356

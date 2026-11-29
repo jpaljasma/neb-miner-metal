@@ -1,0 +1,13 @@
+slot,variant,blocks,change_pct,lower95,upper95
+kepler,planes,96,-0.04,-1.141,1.04
+kepler,planes-confirm,96,0.959,0.577,1.382
+kepler,compact,96,0.398,-0.285,1.101
+kepler,uniform-count,96,0.458,-0.033,0.997
+kepler,aligned48,96,0.308,-0.13,0.887
+kepler,aligned64,96,-0.006,-0.296,0.319
+tess,planes,96,-1.365,-3.373,0.678
+tess,planes-confirm,96,0.319,-2.33,3.086
+tess,compact,96,-3.272,-4.862,-1.509
+tess,uniform-count,96,1.132,0.083,2.162
+tess,aligned48,96,-0.411,-0.769,-0.075
+tess,aligned64,96,-0.257,-0.668,0.172
