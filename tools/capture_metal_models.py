@@ -73,6 +73,7 @@ async def capture(args):
     slots = (0, 1) if args.slot is None else (args.slot,)
     models, captured = {}, {slot: set() for slot in slots}
     subscribed, difficulty, authorized = None, None, False
+    pending = None
     try:
         request(writer, 1, "mining.subscribe", ["neb-miner-metal/replay"])
         login = (ROOT / ".neb-payout-address").read_text().strip() + "." + args.worker
@@ -108,19 +109,22 @@ async def capture(args):
                         models[slot] = (key, raw)
             if method == "mining.notify":
                 job = msg["params"]
-                height, key, slot = job[9:12]
+                _, key, slot = job[9:12]
                 if (slot in captured and len(captured[slot]) < args.per_slot and key not in captured[slot]
                         and models.get(slot, (None,))[0] == key):
-                    frame = None
-                    if args.with_job:
-                        if not authorized or subscribed is None or difficulty is None:
-                            continue
-                        frame = captured_job(job, subscribed, difficulty)
-                    # Keep the original single-pair replay filenames.
-                    dest = args.directory if args.per_slot == 1 else args.directory / str(len(captured[slot]))
-                    save_capture(dest, slot, models[slot], height, frame)
-                    captured[slot].add(key)
-                    print(f"captured slot {slot} at height {height}", flush=True)
+                    # Keep one eligible notification and its matching model until ready.
+                    pending = job, models[slot]
+            if pending is None or (args.with_job and (not authorized or subscribed is None or difficulty is None)):
+                continue
+            job, model = pending
+            pending = None
+            height, key, slot = job[9:12]
+            frame = captured_job(job, subscribed, difficulty) if args.with_job else None
+            # Keep the original single-pair replay filenames.
+            dest = args.directory if args.per_slot == 1 else args.directory / str(len(captured[slot]))
+            save_capture(dest, slot, model, height, frame)
+            captured[slot].add(key)
+            print(f"captured slot {slot} at height {height}", flush=True)
     finally:
         writer.close()
 

@@ -59,14 +59,19 @@ mod replay {
             if u64::from(first_start) + u64::from(blocks) * u64::from(count) > (1u64 << 32) {
                 return Err("captured replay nonce ranges cross u32::MAX".into());
             }
-            let header = match fs::read(dir.join(format!("slot-{slot}.header"))) {
-                Ok(bytes) => bytes.try_into().map_err(|_| "captured header must be exactly 80 bytes")?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    let frame = fs::read(dir.join(format!("slot-{slot}.job"))).map_err(|err| err.to_string())?;
-                    captured_job_header(&frame)?
-                }
-                Err(err) => return Err(err.to_string()),
+            let read_capture = |extension| match fs::read(dir.join(format!("slot-{slot}.{extension}"))) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.to_string()),
             };
+            let raw: Option<[u8; 80]> = read_capture("header")?
+                .map(|bytes| bytes.try_into().map_err(|_| "captured header must be exactly 80 bytes"))
+                .transpose()?;
+            let derived = read_capture("job")?.as_deref().map(captured_job_header).transpose()?;
+            if matches!((raw, derived), (Some(a), Some(b)) if a != b) {
+                return Err("captured job and raw header disagree".into());
+            }
+            let header = raw.or(derived).ok_or("captured replay needs slot-N.header or slot-N.job")?;
             Ok(Self { slot, blocks, first_start, header })
         }
     }
@@ -76,9 +81,8 @@ mod replay {
         use super::*;
         use neb_work::frames::MSG_MODEL;
 
-        #[test]
-        fn extracts_exactly_one_job_as_the_miner_header() {
-            let job = Job {
+        fn fixture_job() -> Job {
+            Job {
                 id: 1,
                 clean: true,
                 version: 1,
@@ -96,7 +100,12 @@ mod replay {
                 shares_root: [9; 32],
                 height: 10,
                 expiry: 1000,
-            };
+            }
+        }
+
+        #[test]
+        fn extracts_exactly_one_job_as_the_miner_header() {
+            let job = fixture_job();
             let mut bytes = job.encode();
             assert_eq!(captured_job_header(&bytes).unwrap(), job.header(&[0], 900, 0).encode());
             assert!(captured_job_header(&bytes[..bytes.len() - 1]).is_err());
@@ -105,6 +114,30 @@ mod replay {
             bytes.pop();
             bytes[4] = MSG_MODEL;
             assert!(captured_job_header(&bytes).is_err());
+        }
+
+        #[test]
+        fn rejects_conflicting_raw_header_and_job_for_the_same_slot() {
+            let dir = std::env::temp_dir().join(format!("neb-captured-header-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let job = fixture_job();
+            let args = [String::from("0")];
+            let frame_path = dir.join("slot-0.job");
+            let header_path = dir.join("slot-0.header");
+            let header = job.header(&[0], job.time_start, 0).encode();
+            fs::write(&frame_path, job.encode()).unwrap();
+            assert_eq!(CapturedReplay::load(&dir, &args).unwrap().header, header);
+            fs::write(&header_path, header).unwrap();
+            assert_eq!(CapturedReplay::load(&dir, &args).unwrap().header, header);
+            let mut stale = header;
+            stale[5] ^= 1;
+            fs::write(&header_path, stale).unwrap();
+            let conflict = CapturedReplay::load(&dir, &args);
+            fs::remove_file(frame_path).unwrap();
+            let raw_only = CapturedReplay::load(&dir, &args).unwrap().header;
+            fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(raw_only, stale);
+            assert!(conflict.is_err(), "conflicting replay header and job were accepted");
         }
 
         #[test]

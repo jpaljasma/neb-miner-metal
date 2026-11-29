@@ -99,4 +99,5 @@ must return identical evaluated counts and hit nonces. A production scratch
 overflow stops the replay. The capture tool creates the job and its matching
 weights in a fresh directory with owner-only access. For an existing
 80-byte header, put it in `slot-0.header` or `slot-1.header` beside the
-matching weights. The replay uses that header if present.
+matching weights. If both a raw header and a job file exist, their headers
+must match byte for byte.
