@@ -264,3 +264,14 @@ The second factorial tested native vector rotates, an earlier eligibility check 
 | C | 54.11 | 65.82 | 66.44 | 932,768,801 |
 
 The M1 Max replay drove the release binary from commit `787fba6` and the candidates through their normal work-service socket. Two headers warmed the progressive pair table. The following five headers contributed all 21,474,836,480 screened nonces in each scored run. The table divides completed tickets by elapsed wall time. The windows lasted 10–18 seconds. Per job, every binary returned identical counts and CPU-confirmed share nonces, with zero verifier mismatches or fallbacks. On a fourth model held out from kernel selection, the separate pipeline raised throughput from **65.97 to 66.57 MH/s** over the audit-only worker. These rates describe fixed-model replays. The 30-minute pool results in the README measure a different job mix.
+
+## Sustained same-job Kepler replay
+
+A longer, uninterrupted replay of Kepler job A compared the installed release with the candidate on a fresh header seed. After two warm-up headers, each binary screened 36 complete nonce ranges (154,618,822,656 nonces), counted **7,306,629,198 completed tickets**, and returned the same 88 CPU-verified share nonces. Both reported zero mismatches and zero fallbacks.
+
+| Kepler A, warmed | Wall time | Sustained MH/s | Best five-second MH/s | Final ~30 seconds MH/s |
+| --- | ---: | ---: | ---: | ---: |
+| Installed release | 123.87 s | 58.99 | 59.93 | 59.76 |
+| Parallel audit and model-selected kernel | 102.06 s | 71.59 | 72.01 | 71.58 |
+
+The candidate averaged **21.4% more completed tickets per second**. It ran first-half work 22.0% faster and second-half work 20.8% faster. The release ran first and the candidate second on one M1 Max. The final-window rates use the six most recent complete telemetry intervals in each run.
