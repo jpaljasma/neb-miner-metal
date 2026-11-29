@@ -4,7 +4,7 @@ import json
 import struct
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from test_metal_stratum import miner_log
@@ -181,6 +181,41 @@ class Dashboard(unittest.TestCase):
         draw(screen, state, "—", (0, 0, 0), 2)
         self.assertIn("Next poll 53s · last 2T/34ms", screen.lines)
         self.assertIn("SKY SEARCH  IDLE · 2 threads", screen.lines)
+
+    def test_only_the_active_model_header_is_green(self):
+        state = Session()
+
+        def event(name, **fields):
+            state.update(dict(event=name, utc="2026-11-27T12:00:00+00:00", connection=1, **fields))
+
+        def check(phase, states, active=None, elapsed=0):
+            green, neutral, alert = 1, 2, 3
+            for size in ((12, 40), (24, 80)):
+                with self.subTest(phase=phase, size=size):
+                    screen = Mock()
+                    screen.getmaxyx.return_value = size
+                    draw(screen, state, "—", (green, neutral, alert), state.last + elapsed)
+                    writes = [call.args for call in screen.addnstr.call_args_list]
+                    for slot, (name, label) in enumerate(zip(("Kepler", "TESS"), states)):
+                        marker = "*" if slot == active else " "
+                        prefix = f"{marker}{name}" if size[1] < 58 else f"╭─ {name.upper()}  {label} "
+                        styles = [style for _, _, value, _, style in writes if value.startswith(prefix)]
+                        self.assertEqual(styles, [green if slot == active else neutral])
+
+        check("waiting", ("WAITING", "WAITING"))
+        event("job", slot=0, height=10)
+        check("Kepler mining", ("ACTIVE", "WAITING"), active=0)
+        event("job", slot=1, height=11)
+        check("TESS mining", ("LAST", "ACTIVE"), active=1)
+        check("stale data", ("LAST", "LAST"), elapsed=21)
+        event("paused")
+        check("paused", ("LAST", "LAST"))
+        event("job", slot=0, height=12)
+        event("reconnect")
+        check("reconnecting", ("LAST", "LAST"))
+        event("job", slot=0, height=13)
+        event("miner_reaped")
+        check("worker exited", ("LAST", "LAST"))
 
     def test_short_sky_batches_reach_recent_activity_and_leave_room_for_pool_events(self):
         state = Session()
