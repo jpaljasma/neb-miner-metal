@@ -275,3 +275,19 @@ A longer, uninterrupted replay of Kepler job A compared the installed release wi
 | Parallel audit and model-selected kernel | 102.06 s | 71.59 | 72.01 | 71.58 |
 
 The candidate averaged **21.4% more completed tickets per second**. It ran first-half work 22.0% faster and second-half work 20.8% faster. The release ran first and the candidate second on one M1 Max. The final-window rates use the six most recent complete telemetry intervals in each run.
+
+## TESS share delivery at job changes
+
+On the M1 Max, TESS returns verified results every 8,388,608 screened nonces once its pair table is ready. The previous release used 16,777,216. TESS also computes its reference audit while the GPU scans. Each slot keeps its own auditor, dataset and batch counter. The worker still checks a periodic audit before it credits the batch and verifies each outgoing hit on the CPU.
+
+A six-way replay compared serial and parallel reference audits at settled batch sizes of 4, 8 and 16 Mi nonces. Among configurations within 3% of the fastest fixed-work rate, the 8 Mi parallel configuration delivered the first verified share soonest at the 95th percentile. Tests used the work-service socket, identical recorded model weights and identical headers and targets for both binaries. The first-share measurement covered 96 forced clean job changes per model at an easier target. The throughput measurement used four complete nonce ranges per arm after warming the tables.
+
+| TESS model | Installed → candidate MH/s | First verified share p95, installed → candidate | Fixed-work shares arriving earlier |
+| --- | ---: | ---: | ---: |
+| A | 224.21 → 271.56 | 60.86 → 40.38 ms | 65 of 65 |
+| B | 368.55 → 412.09 | 63.67 → 40.47 ms | 99 of 99 |
+| C | 234.94 → 254.48 | 57.22 → 41.96 ms | 56 of 61 |
+
+Every fixed-work pair returned identical completed-ticket counts and verified share nonces. B and C used fresh headers. A final build check repeated model A at 262.27 MH/s with a 40.95 ms first-share p95 and the same 65 share nonces. In a previous Suprnova session, all 38 stale TESS submissions preceded the adapter reading the next clean job by 73–1,626 ms (median 528 ms). The pool’s internal retirement time is unavailable. In a replay with a simulated 787 ms gap, the candidate delivered 571 shares before retirement versus 503 for the baseline, but submissions inside the gap also rose from 62 to 80. Pool acceptance therefore needs a separate live measurement.
+
+In a subsequent 30-minute credited trial, Suprnova assigned 13 TESS jobs for 169.2 seconds. It accepted 56 TESS shares, rejected 3 as stale and rejected 0 for other reasons. Kepler had 41 accepts and 0 rejections. The observed TESS stale rate was 5.08% (3/59, 95% Wilson interval 1.74–13.92%). The previous session had 7.85% (38/484). The samples had different jobs, and several rejections can occur at the same transition. Those differences limit how much of the observed rate change can be attributed to the miner.

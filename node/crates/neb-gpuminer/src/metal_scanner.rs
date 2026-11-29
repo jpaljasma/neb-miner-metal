@@ -393,6 +393,7 @@ pub struct MetalScanner {
     wide_exhaustive: bool,
     allow_screen: bool,
     compact_tickets: bool,
+    settled_screen_cap: u32,
     ahead: Option<TessAhead>,
     build_threads: Option<usize>,
     allow_reuse: bool,
@@ -420,6 +421,8 @@ impl MetalScanner {
         scanner.compact_tickets = slot == 1;
         if slot == 1 {
             scanner.pair_style = PairBuilder::TwoRows;
+            // Submit TESS hits sooner on short jobs while retaining audits per screened nonce.
+            scanner.settled_screen_cap = 2 * MINING_SCREEN_CAP;
         }
         Ok(scanner)
     }
@@ -462,6 +465,7 @@ impl MetalScanner {
             wide_exhaustive: false,
             allow_screen: false,
             compact_tickets: false,
+            settled_screen_cap: SETTLED_SCREEN_CAP,
             ahead: None,
             build_threads: None,
             allow_reuse: true,
@@ -1038,7 +1042,7 @@ impl Scanner for MetalScanner {
             return self.capacity();
         }
         let c = self.rows.as_ref().unwrap().combos.as_ref().unwrap();
-        if c.args[0] == c.args[2] { SETTLED_SCREEN_CAP } else { MINING_SCREEN_CAP }
+        if c.args[0] == c.args[2] { self.settled_screen_cap } else { MINING_SCREEN_CAP }
     }
     fn request_roll(&self) -> bool {
         self.allow_screen

@@ -34,7 +34,7 @@ enum Fault {
 
 impl Scanner for CpuScanner {
     fn parallel_reference_audit(&self) -> bool {
-        self.fault == Fault::AtAuditNonce
+        matches!(self.fault, Fault::None | Fault::AtAuditNonce)
     }
 
     fn audit_batches(&self) -> u64 {
@@ -186,10 +186,12 @@ fn the_gpu_worker_finds_blocks_and_the_next_block_lists_its_shares() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn easy_node(magic_last: u8, name: &str) -> (Node, std::path::PathBuf) {
+fn easy_node(magic_last: u8, name: &str, datasets: Vec<SharedDataset>) -> (Node, std::path::PathBuf) {
     let t0 = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
     let dir = std::env::temp_dir().join(format!("neb-gpuminer-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let mut chain = demo::easy_params(t0, demo::PROJECT_LOCK);
+    chain.datasets = datasets;
     let network = NetworkParams {
         name: "test",
         magic: [0xAB, 0xCD, 0xEF, magic_last],
@@ -202,7 +204,7 @@ fn easy_node(magic_last: u8, name: &str) -> (Node, std::path::PathBuf) {
         user_agent: "neb-test",
         dataset_names: &[],
         genesis: demo::easy_genesis(t0),
-        chain: demo::easy_params(t0, demo::PROJECT_LOCK),
+        chain,
     };
     (Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: true }).expect("node"), dir)
 }
@@ -210,12 +212,12 @@ fn easy_node(magic_last: u8, name: &str) -> (Node, std::path::PathBuf) {
 /// A device that returns a nonce the reference refuses is replaced by K0 (here a faithful scanner), the batch is
 /// scanned again, and the node never sees a wrong share: no solution is refused and the chain grows.
 fn a_faulty_kernel_is_replaced(fault: Fault, magic_last: u8, name: &str) {
-    let (node, dir) = easy_node(magic_last, name);
+    let dataset: SharedDataset = Arc::new(SyntheticDataset::new());
+    let (node, dir) = easy_node(magic_last, name, vec![dataset.clone()]);
     let live = Live::new();
     let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
     node.set_miner_lock(demo::MINER_LOCK);
     let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
-    let dataset: SharedDataset = Arc::new(SyntheticDataset::new());
     let uploads = Arc::new(Mutex::new(0));
     let (mismatches, fallbacks, device_attempts) =
         (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
@@ -270,4 +272,59 @@ fn a_kernel_that_returns_a_refused_nonce_in_a_batch_is_replaced_by_k0() {
 #[test]
 fn an_overlapped_audit_still_replays_the_faulty_range_on_the_fallback() {
     a_faulty_kernel_is_replaced(Fault::AtAuditNonce, 0x0a, "parallel-audit");
+}
+
+#[test]
+fn parallel_audits_use_the_assigned_slots_dataset() {
+    #[derive(Debug)]
+    struct SlotDataset {
+        samples: SyntheticDataset,
+        offset: u32,
+        audit_reads: AtomicU64,
+    }
+    impl Dataset for SlotDataset {
+        fn n(&self) -> u32 {
+            self.samples.n()
+        }
+        fn get(&self, index: u32) -> ([u8; NIN], u8) {
+            if std::thread::current().name() == Some("neb-reference-audit") {
+                self.audit_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.samples.get((index + self.offset) % self.n())
+        }
+    }
+    let slots = [0, 17].map(|offset| {
+        Arc::new(SlotDataset { samples: SyntheticDataset::new(), offset, audit_reads: AtomicU64::new(0) })
+    });
+    let datasets: Vec<SharedDataset> = slots.iter().map(|d| d.clone() as SharedDataset).collect();
+    let (node, dir) = easy_node(0x0b, "slot-audits", datasets.clone());
+    let live = Live::new();
+    let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).unwrap();
+    let lanes = datasets
+        .into_iter()
+        .map(|dataset| Lane {
+            scanner: Box::new(CpuScanner {
+                dataset: dataset.clone(),
+                model: None,
+                uploads: Arc::default(),
+                buffers: ShareBuffers::new(),
+                fault: Fault::None,
+            }),
+            dataset,
+            fallback: Some(Box::new(|| Err("unexpected audit failure".into()))),
+        })
+        .collect();
+    let miner = neb_cpuminer::start_with(work.addr, "test-slot-audits", move |session| {
+        vec![spawn_worker_with_fallback(session.clone(), lanes, Arc::default(), Arc::default(), Arc::default())]
+    })
+    .unwrap();
+    let progressed =
+        wait_for(|| node.height() >= 4 && slots.iter().all(|s| s.audit_reads.load(Ordering::Relaxed) > 0), 15);
+    miner.stop();
+    drop(work);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(progressed, "both slots must mine and run reference audits on their own dataset");
 }

@@ -290,6 +290,15 @@ pub struct Lane {
     pub fallback: Option<Fallback>,
 }
 
+// The reference auditor is bound to this slot's dataset. Its audit cadence
+// counts this lane's batches across job switches.
+struct WorkerLane {
+    device: Lane,
+    loaded: Option<Arc<Model>>,
+    auditor: OnceCell<Option<ReferenceAuditor>>,
+    batches: u64,
+}
+
 /// The scanning thread has at most one outstanding reference ticket. Both ends
 /// are owned by this worker; dropping it closes the request channel.
 struct ReferenceAuditor {
@@ -302,7 +311,7 @@ impl ReferenceAuditor {
         let (requests, input) = mpsc::sync_channel::<(Arc<Unit>, u32)>(1);
         let (output, results) = mpsc::sync_channel(1);
         thread::Builder::new()
-            .name("kepler-audit".into())
+            .name("neb-reference-audit".into())
             .spawn(move || {
                 let mut scratch = ShareBuffers::new();
                 while let Ok((unit, nonce)) = input.recv() {
@@ -360,10 +369,10 @@ pub fn spawn_worker_with_fallback(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buffers = ShareBuffers::new();
-        let auditor = OnceCell::new();
-        // the model loaded on each lane's scanner
-        let mut lanes: Vec<(Lane, Option<Arc<Model>>)> = lanes.into_iter().map(|l| (l, None)).collect();
-        let mut batches = 0u64;
+        let mut lanes: Vec<_> = lanes
+            .into_iter()
+            .map(|device| WorkerLane { device, loaded: None, auditor: OnceCell::new(), batches: 0 })
+            .collect();
         let mut requested_roll = None;
         let mut previous_mode = None;
         let mut confirmed = Vec::new();
@@ -396,8 +405,8 @@ pub fn spawn_worker_with_fallback(
             };
             // a job of a slot without a lane, or whose model is of another network than the lane's dataset (an old
             // dataset file after an upgrade), waits for the next job
-            let Some((Lane { dataset, scanner, fallback }, loaded)) =
-                lanes.get_mut(unit.slot as usize).filter(|(l, _)| l.dataset.arch() == unit.model.arch())
+            let Some(WorkerLane { device: Lane { dataset, scanner, fallback }, loaded, auditor, batches }) =
+                lanes.get_mut(unit.slot as usize).filter(|l| l.device.dataset.arch() == unit.model.arch())
             else {
                 session.wait_for_job_change(Some(unit), Duration::from_millis(200));
                 continue;
@@ -441,10 +450,9 @@ pub fn spawn_worker_with_fallback(
             };
             let evaluated = loop {
                 let audit_nonce = start + count / 2;
-                let overlap = unit.slot == 0
-                    && fallback.is_some()
+                let overlap = fallback.is_some()
                     && scanner.parallel_reference_audit()
-                    && (batches + 1).is_multiple_of(scanner.audit_batches());
+                    && (*batches + 1).is_multiple_of(scanner.audit_batches());
                 let pending = if overlap {
                     auditor
                         .get_or_init(|| ReferenceAuditor::start(Arc::clone(dataset)))
@@ -472,7 +480,7 @@ pub fn spawn_worker_with_fallback(
                     }
                 }
                 mismatches.fetch_add(refused, Ordering::Relaxed);
-                batches += 1;
+                *batches += 1;
                 let early_ticket = pending.and_then(|receiver| receiver.recv().ok());
                 let mut fault = refused > 0;
                 if fallback.is_some() && !fault && batches.is_multiple_of(scanner.audit_batches()) {
