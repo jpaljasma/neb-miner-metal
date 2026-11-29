@@ -1,0 +1,22 @@
+--- a/pow/ref/nebhash2.c
++++ b/pow/ref/nebhash2.c
+@@ -215,12 +215,13 @@
+   layer_buf *B = &W->b[i];
+   const int nc = conv_size(L), no = out_size(L), ni = in_size(L);
+   memset(B->d, 0, (size_t)nc * sizeof(int32_t));
+-  for (int j = 0; j < no; j++) B->d[B->arg[j]] = B->e[j];
+-  /* no gradient through a clipped activation, except on the output layer (as in spec/shares.md): with the mask there,
+-   * an output saturated on the wrong side would stop every gradient for good */
+-  if (i != A->nlayers - 1)
+-    for (int g = 0; g < nc; g++)
+-      if (B->y[g] < -8 || B->y[g] > 7) B->d[g] = 0;
++  /* Pooling windows are disjoint. Route the error only through an unclipped
++   * winner, except on the output layer where the mask does not apply. */
++  const int output = i == A->nlayers - 1;
++  for (int j = 0; j < no; j++) {
++    const int g = B->arg[j];
++    if (output || (B->y[g] >= -8 && B->y[g] <= 7)) B->d[g] = B->e[j];
++  }
+   const int8_t *in = B->in;
+   const int send = L->nsrc > 0;
+   if (send) memset(B->mm, 0, (size_t)ni * sizeof(int32_t));

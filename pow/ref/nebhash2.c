@@ -145,21 +145,26 @@ static void forward_layer(const neb2_arch *A, const int8_t *wl, work *W, int i) 
   }
   const int n = L->in_len, cl = L->conv_len, k = L->k, st = L->stride, pad = L->pad;
   if (L->kind == NEB2_CONV1D) {
-    for (int o = 0; o < L->cout; o++)
-      for (int p = 0; p < cl; p++) {
-        int32_t z = 0;
-        for (int c = 0; c < L->cin; c++) {
-          const int8_t *w = wl + ((size_t)o * L->cin + c) * k;
-          const int8_t *row = in + (size_t)c * n;
-          for (int t = 0; t < k; t++) {
-            const int q = p * st + t - pad;
-            if (q >= 0 && q < n) z += (int32_t)w[t] * row[q];
-          }
+    /* For a given tap the valid positions are contiguous. Accumulating across
+     * that range removes padding checks from the inner multiply-add loop. */
+    for (int o = 0; o < L->cout; o++) {
+      int32_t *sums = B->y + (size_t)o * cl;
+      memset(sums, 0, (size_t)cl * sizeof(*sums));
+      for (int c = 0; c < L->cin; c++) {
+        const int8_t *row = in + (size_t)c * n;
+        const int8_t *w = wl + ((size_t)o * L->cin + c) * k;
+        for (int t = 0; t < k; t++) {
+          const int offset = t - pad;
+          const int first = clipi((st - 1 - offset) / st, 0, cl);
+          const int end = clipi((n + st - 1 - offset) / st, 0, cl);
+          for (int p = first; p < end; p++) sums[p] += (int32_t)w[t] * row[p * st + offset];
         }
-        const int g = o * cl + p;
-        B->y[g] = rshift(z, L->s);
-        B->a[g] = (int8_t)clipi(B->y[g], -8, 7);
       }
+      for (int p = 0; p < cl; p++) {
+        sums[p] = rshift(sums[p], L->s);
+        B->a[o * cl + p] = (int8_t)clipi(sums[p], -8, 7);
+      }
+    }
     const int ol = L->out_len, pl = L->pool;
     for (int o = 0; o < L->cout; o++)
       for (int j = 0; j < ol; j++) {
@@ -283,6 +288,26 @@ static void backward_layer(const neb2_arch *A, const int8_t *wl, int32_t *gl, wo
   }
 }
 
+/* Accumulate one sample into g. A zero output error stays zero through every
+ * backward layer. The forward pass still supplies inputs for the linear factors. */
+static int accumulate_sample(const neb2_arch *A, const neb2_model *m, work *W, const uint8_t *x, int label, int32_t *g) {
+  for (int i = 0; i < A->nlayers; i++) {
+    gather_input(A, W, i, x);
+    forward_layer(A, m->w + A->l[i].w_off, W, i);
+  }
+  const int last = A->nlayers - 1;
+  int has_error = 0;
+  for (int o = 0; o < NEB2_NOUT; o++) {
+    const int target = (o == label) ? NEB_TPOS : NEB_TNEG;
+    W->b[last].e[o] = clipi(W->b[last].out[o] - target, -8, 7);
+    has_error |= W->b[last].e[o] != 0;
+  }
+  if (has_error) {
+    for (int i = last; i >= 0; i--) backward_layer(A, m->w + A->l[i].w_off, g + A->l[i].w_off, W, i);
+  }
+  return has_error;
+}
+
 int neb2_share_eval(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], int32_t *g, uint8_t digest[32],
                     uint8_t ticket[32], uint32_t idx_out[NEB_NB], uint32_t *nclip) {
   const neb2_arch *A = neb2_arch_get(m->arch);
@@ -295,19 +320,9 @@ int neb2_share_eval(const neb2_model *m, const neb2_dataset *ds, const uint8_t k
   neb_share_indices(key, ds->n, idx);
   if (idx_out) memcpy(idx_out, idx, sizeof idx);
   memset(g, 0, (size_t)A->nweights * sizeof(int32_t));
-  const int last = A->nlayers - 1;
   for (int b = 0; b < NEB_NB; b++) {
     const int label = ds->get(ds->ctx, idx[b], x);
-    for (int i = 0; i < A->nlayers; i++) {
-      gather_input(A, &W, i, x);
-      forward_layer(A, m->w + A->l[i].w_off, &W, i);
-    }
-    /* E[o] = clip(a[o] - T[o], -8, 7) on the output layer (spec/shares.md section 4 targets) */
-    for (int o = 0; o < NEB2_NOUT; o++) {
-      const int t = (o == label) ? NEB_TPOS : NEB_TNEG;
-      W.b[last].e[o] = clipi(W.b[last].out[o] - t, -8, 7);
-    }
-    for (int i = last; i >= 0; i--) backward_layer(A, m->w + A->l[i].w_off, g + A->l[i].w_off, &W, i);
+    accumulate_sample(A, m, &W, x, label, g);
   }
   free(x);
   free(W.mem);
@@ -338,21 +353,12 @@ int neb2_sample_grad(const neb2_model *m, const uint8_t *x, int label, int32_t *
   work W;
   if (work_alloc(A, &W) != 0) return -1;
   memset(g, 0, (size_t)A->nweights * sizeof(int32_t));
-  const int last = A->nlayers - 1;
-  for (int i = 0; i < A->nlayers; i++) {
-    gather_input(A, &W, i, x);
-    forward_layer(A, m->w + A->l[i].w_off, &W, i);
-  }
-  for (int o = 0; o < NEB2_NOUT; o++) {
-    const int t = (o == label) ? NEB_TPOS : NEB_TNEG;
-    W.b[last].e[o] = clipi(W.b[last].out[o] - t, -8, 7);
-  }
-  for (int i = last; i >= 0; i--) backward_layer(A, m->w + A->l[i].w_off, g + A->l[i].w_off, &W, i);
+  const int has_error = accumulate_sample(A, m, &W, x, label, g);
   if (fac)
     for (int i = 0; i < A->nlayers; i++) {
       const neb2_layer *L = &A->l[i];
       if (L->kind != NEB2_LINEAR) continue;
-      for (int o = 0; o < L->cout; o++) *fac++ = (int8_t)W.b[i].d[o];
+      for (int o = 0; o < L->cout; o++) *fac++ = has_error ? (int8_t)W.b[i].d[o] : 0;
       memcpy(fac, W.b[i].in, (size_t)L->cin);
       fac += L->cin;
     }

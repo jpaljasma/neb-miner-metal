@@ -1,0 +1,22 @@
+--- a/pow/ref/nebhash2.c
++++ b/pow/ref/nebhash2.c
+@@ -307,6 +307,7 @@
+       const int t = (o == label) ? NEB_TPOS : NEB_TNEG;
+       W.b[last].e[o] = clipi(W.b[last].out[o] - t, -8, 7);
+     }
++    if (W.b[last].e[0] == 0 && W.b[last].e[1] == 0) continue;
+     for (int i = last; i >= 0; i--) backward_layer(A, m->w + A->l[i].w_off, g + A->l[i].w_off, &W, i);
+   }
+   free(x);
+@@ -347,7 +348,10 @@
+     const int t = (o == label) ? NEB_TPOS : NEB_TNEG;
+     W.b[last].e[o] = clipi(W.b[last].out[o] - t, -8, 7);
+   }
+-  for (int i = last; i >= 0; i--) backward_layer(A, m->w + A->l[i].w_off, g + A->l[i].w_off, &W, i);
++  /* Zero output error gives a zero gradient in every layer. work_alloc
++   * zeroes d, so the linear factors below still contain every input and a zero error. */
++  if (W.b[last].e[0] != 0 || W.b[last].e[1] != 0)
++    for (int i = last; i >= 0; i--) backward_layer(A, m->w + A->l[i].w_off, g + A->l[i].w_off, &W, i);
+   if (fac)
+     for (int i = 0; i < A->nlayers; i++) {
+       const neb2_layer *L = &A->l[i];
