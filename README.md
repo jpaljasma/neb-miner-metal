@@ -38,6 +38,21 @@ On the 64 GB M1 Max, the miner preloads the Metal pipelines and prepares gradien
 
 ## Pool mining on M1 Max
 
+### Live milestone on November 29, 2026
+
+The 32-core M1 Max GPU with 64 GB of unified memory reached **107.28 MH/s on Kepler** and **478.78 MH/s on TESS** in the live Suprnova dashboard. This snapshot was taken at 15:21:58 UTC with both models at 8.00G share difficulty. [Miner revision `ca25ff3`](https://github.com/jpaljasma/neb-miner-metal/commit/ca25ff336a600d3931c9fb6955d1bddd51dd4dcf)
+
+| Model | Last rate | Active average | Peak | Completed tickets | Active work | Accepted | Stale | Last share ack |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kepler | 105.50 MH/s | 89.56 MH/s | 107.28 MH/s | 34,260,619,358 | 382.53 s | 30 | 1 (3.2%) | 140 ms |
+| TESS | 469.21 MH/s | 445.06 MH/s | 478.78 MH/s | 94,933,121,575 | 213.30 s | 55 | 1 (1.8%) | 141 ms |
+
+Active averages divide completed tickets by scanner work time. The session included benchmark pauses, and a dashboard peak can come from a partial interval. Kepler also delivered **106.14 MH/s** and **105.85 MH/s** over two consecutive full intervals, each measured over its elapsed wall time. [Dashboard counters](tools/metal_tui.py)
+
+At the snapshot, the dashboard showed 95% GPU usage, 1.10 GiB of GPU memory, an 89°C GPU and a 79°C CPU, with the fan readout at 55%. Miner CPU usage was 8.6% of one core. Sky search had ten threads enabled and was idle.
+
+### 30-minute pool benchmark on November 28, 2026
+
 During the first 30 min 02 s of a Suprnova session on November 28, 2026, the M1 Max averaged **56.31 MH/s on Kepler** and **343.67 MH/s on TESS** with ten CPU threads enabled for sky search. Each rate divides completed tickets by the time the pool assigned that model, including setup. [Session report calculator](tools/report_metal_session.py)
 
 | Model | Assigned time | Completed tickets | Accepted shares | Stale shares |
@@ -64,7 +79,7 @@ curl --fail --location --output build/neb-datasets.bin https://github.com/SilasE
 node/target/release/neb-miner-metal --dataset build/neb-datasets.bin --benchmark
 ```
 
-**Have an M2 Max, M3 Max, M4 Max or M5 Max?** Try the benchmark above and share your results. Include your chip, GPU core count, unified memory, macOS version, commit (`git rev-parse --short HEAD`) and the benchmark output for both slots. Slot 0 is Kepler and slot 1 is TESS. [Report a benchmark](https://github.com/jpaljasma/neb-miner-metal/issues/new)
+**Have a Max-series Mac?** Try the benchmark above and share what your GPU can do. Include your chip, GPU core count, unified memory, macOS version, commit (`git rev-parse --short HEAD`) and the benchmark output for both slots. Slot 0 is Kepler and slot 1 is TESS. If you also mine live, include each model’s completed tickets, active work time and active average so other Mac owners can compare runs. [Report a benchmark](https://github.com/jpaljasma/neb-miner-metal/issues/new)
 
 ## Mine with Suprnova
 
