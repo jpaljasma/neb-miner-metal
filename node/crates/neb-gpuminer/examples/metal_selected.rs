@@ -20,6 +20,91 @@ mod replay {
     use std::{fs, path::Path, time::Instant};
     const REPLAY_BATCH: u32 = SCREEN_CAP * 4;
 
+    fn global_compaction(
+        s: &mut MetalScanner,
+        model: &Model,
+        ds: &dyn neb_pow::shares::Dataset,
+        slot: usize,
+        confirmation: bool,
+    ) -> Result<(), String> {
+        let count = neb_gpuminer::metal_scanner::SETTLED_SCREEN_CAP / (slot as u32 + 1);
+        let blocks = if confirmation { 64 } else { 24 };
+        let seed = if confirmation { 199 } else { 79 };
+        let h = [seed; 80];
+        let mut bound = [0xff; 32];
+        bound[29..].fill(0);
+        let mut reference = ShareBuffers::new();
+
+        for size in [1, 31, 32, 33, 127, 128, 129, 4096, 1 << 18] {
+            let start = u32::MAX - (size - 1);
+            s.use_global_compaction(None)?;
+            let mut baseline = s.screen_range(&h, start, size, &[0xff; 32], 2, false)?;
+            // Force one work-list overflow while running the smaller probes through both dispatches.
+            s.use_global_compaction(Some(if size == 1 << 18 { 1 } else { size }))?;
+            let mut candidate = s.screen_range(&h, start, size, &[0xff; 32], 2, false)?;
+            baseline.hits.sort_unstable();
+            candidate.hits.sort_unstable();
+            if baseline.hits.len() != baseline.evaluated as usize
+                || baseline.evaluated != candidate.evaluated
+                || baseline.hits != candidate.hits
+            {
+                return Err("global compaction changed the maximum-target nonce set near u32::MAX".into());
+            }
+            for nonce in candidate.hits.into_iter().take(2) {
+                let mut oracle_header = h;
+                oracle_header[76..].copy_from_slice(&nonce.to_le_bytes());
+                let ticket = reference.ticket(model, ds, blake3::hash(&oracle_header).as_bytes());
+                if s.screen_range(&h, nonce, 1, &ticket, 2, false)?.hits != [nonce] {
+                    return Err("global compaction missed an exact-target ticket".into());
+                }
+                let mut below = ticket;
+                for byte in &mut below {
+                    let (v, borrow) = byte.overflowing_sub(1);
+                    *byte = v;
+                    if !borrow {
+                        break;
+                    }
+                }
+                if ticket != [0; 32] && !s.screen_range(&h, nonce, 1, &below, 2, false)?.hits.is_empty() {
+                    return Err("global compaction accepted a ticket above target".into());
+                }
+            }
+        }
+
+        s.use_global_compaction(None)?;
+        let warm = s.screen_range(&h, 0, count, &bound, 2, false)?;
+        let capacity = (warm.evaluated + warm.evaluated / 10 + 4096).min(count);
+        for block in 0u32..=blocks {
+            let mut h = [seed; 80];
+            h[..4].copy_from_slice(&block.to_le_bytes());
+            h[4] = slot as u8;
+            let start = if block == blocks { u32::MAX - (count - 1) } else { block * count };
+            let mut expected = None;
+            let first = (block as usize + slot).is_multiple_of(2);
+            for global in [first, !first] {
+                s.use_global_compaction(global.then_some(capacity))?;
+                let start_time = Instant::now();
+                let mut r = s.screen_range(&h, start, count, &bound, 2, false)?;
+                let wall_ms = start_time.elapsed().as_secs_f64() * 1000.;
+                r.hits.sort_unstable();
+                let result = (r.evaluated, r.hits);
+                if expected.as_ref().is_some_and(|prev| prev != &result) {
+                    return Err("global compaction changed the timed hit set or evaluated count".into());
+                }
+                expected = Some(result);
+                if block > 0 {
+                    println!(
+                        "{block},{slot},{},{count},{},{wall_ms:.6},{:.6}",
+                        u8::from(global),
+                        r.evaluated,
+                        r.gpu_s * 1000.
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn screen_variants(
         s: &mut MetalScanner,
         model: &Model,
@@ -200,10 +285,14 @@ mod replay {
 
     pub fn run() -> Result<(), String> {
         let args: Vec<_> = std::env::args().skip(1).collect();
+        if args == ["twopass-compile"] {
+            return MetalScanner::compile_global_compaction();
+        }
         let parallelism = args.len() == 3 && args[2] == "parallelism";
         let feed = parallelism || (args.len() == 3 && matches!(args[2].as_str(), "feed" | "feed-confirm"));
         let dispatch = feed || (args.len() == 3 && args[2] == "dispatch");
         let upload = args.len() == 3 && args[2] == "lookup-upload";
+        let global = args.len() == 3 && matches!(args[2].as_str(), "twopass" | "twopass-confirm");
         let variants = args.get(2).is_some_and(|m| m == "variants") && (3..=4).contains(&args.len());
         let hot = args.get(2).is_some_and(|m| {
             matches!(
@@ -227,16 +316,16 @@ mod replay {
         } else {
             None
         };
-        if args.len() != 2 && !dispatch && !variants && !upload && !hot {
+        if args.len() != 2 && !dispatch && !variants && !upload && !hot && !global {
             return Err(
-                "DATASET SNAPSHOT_DIR [dispatch | feed | feed-confirm | parallelism | variants [HOLDOUT_MASK] | lookup-upload | hot | hot-confirm | simd | simd-confirm | rank-tune | rank-confirm | selection | selection-confirm]".into(),
+                "DATASET SNAPSHOT_DIR [dispatch | feed | feed-confirm | parallelism | variants [HOLDOUT_MASK] | lookup-upload | hot | hot-confirm | simd | simd-confirm | rank-tune | rank-confirm | selection | selection-confirm | twopass | twopass-confirm]".into(),
             );
         }
         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
         let sets = load_datasets(Path::new(&args[0]), Some(pin.as_bytes()))?;
         if upload {
             println!("block,slot,mapped,table_bytes,wall_ms");
-        } else if variants || hot {
+        } else if variants || hot || global {
             println!("block,slot,mask,screened,evaluated,wall_ms,gpu_ms");
         } else if feed {
             println!("block,slot,mask,screened,evaluated,wall_ms,gpu_ms,slowest_dispatch_ms");
@@ -259,7 +348,11 @@ mod replay {
                 continue;
             }
             s.set_weights(&model)?;
-            s.build_combos(if dispatch || variants || hot { 0 } else { 128 })?;
+            s.build_combos(if dispatch || variants || hot || global { 0 } else { 128 })?;
+            if global {
+                global_compaction(&mut s, &model, &*ds, slot, args[2] == "twopass-confirm")?;
+                continue;
+            }
             if variants || hot {
                 screen_variants(&mut s, &model, &*ds, slot, &args[2], hold)?;
                 continue;

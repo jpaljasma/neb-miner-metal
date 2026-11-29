@@ -138,11 +138,47 @@ pub struct Screen {
     parameters: Buffer,
     #[cfg(feature = "metal-bench")]
     mode: u8,
+    global: Option<GlobalScreen>,
+    global_unavailable: bool,
+    #[cfg(feature = "metal-bench")]
+    benchmark_capacity: Option<u32>,
     prefix: Option<[u8; 76]>,
     counts: Buffer,
     hits: Buffer,
     records: Buffer,
 }
+
+struct GlobalScreen {
+    selector: ComputePipelineState,
+    split_selector: Option<ComputePipelineState>,
+    finish: ComputePipelineState,
+    tickets: Buffer,
+}
+
+const GLOBAL_TICKET_BYTES: usize = 40;
+// Covers an entire settled TESS batch, even if every nonce qualifies.
+// The Kepler path falls back if it would need more than 320 MiB of scratch.
+const MAX_GLOBAL_TICKETS: u32 = SETTLED_SCREEN_CAP / 2;
+
+#[derive(Clone, Copy)]
+pub(super) enum ScreenPath {
+    Direct,
+    Productive,
+    Qualification,
+    #[cfg(feature = "metal-bench")]
+    Benchmark,
+}
+
+fn ticket_headroom(expected: u32) -> u32 {
+    expected + expected / 10 + PROBE_CAP
+}
+
+fn productive_ticket_capacity(count: u32, rate: f64, floor: u32) -> u32 {
+    let expected = (rate * f64::from(count)).ceil() as u32;
+    let capacity = ticket_headroom(expected).max(floor).min(count);
+    if capacity <= MAX_GLOBAL_TICKETS { capacity } else { 0 }
+}
+
 pub struct ScreenResult<H = Vec<u32>> {
     #[cfg(feature = "metal-bench")]
     pub gpu_s: f64,
@@ -182,13 +218,28 @@ impl Screen {
         recover: bool,
         split: bool,
     ) -> Result<ComputePipelineState, String> {
+        let lib = Self::compile_library(device, check, mask, tuning, recover, split, false)?;
+        Self::checked_pipeline(device, &lib, "lookup_screen", tuning.threads)
+    }
+
+    fn compile_library(
+        device: &metal::DeviceRef,
+        check: bool,
+        mask: u8,
+        tuning: PairTuning,
+        recover: bool,
+        split: bool,
+        global: bool,
+    ) -> Result<metal::Library, String> {
         let src = format!(
             concat!(
-                "#define SPLIT_LAST {}\n#define DEFER_DIAGONALS {}\n#define CHECK_RECORDS {}\n#define SCALAR_CHACHA {}\n#define PAIRS_ONLY {}\n",
+                "#define GLOBAL_TICKETS {}\n#define SPLIT_LAST {}\n#define DEFER_DIAGONALS {}\n#define CHECK_RECORDS {}\n",
+                "#define SCALAR_CHACHA {}\n#define PAIRS_ONLY {}\n",
                 "#define HEADER_COLUMNS {}\n#define HIGH_WORD {}\n#define GROUP_ARGS {}\n",
                 "#define RANK_QUADS {}\n#define COMPACT_TICKETS {}\n#define SCREEN_GROUP_THREADS {}\n",
                 "#define RANK_LAYOUT {}\n#define RECOVER_THREE {}\n#define SUPPORT_WORDS {}\n{}",
             ),
+            u8::from(global),
             u8::from(split),
             u8::from(tuning.deferred_diagonals),
             u8::from(check),
@@ -205,19 +256,68 @@ impl Screen {
             SUPPORT_WORDS,
             include_str!("../../../../pow/gpu/kep1_screen.metal")
         );
-        let lib = device.new_library_with_source(&src, &CompileOptions::new())?;
-        let f = lib.get_function("lookup_screen", None)?;
+        device.new_library_with_source(&src, &CompileOptions::new())
+    }
+
+    fn checked_pipeline(
+        device: &metal::DeviceRef,
+        library: &metal::LibraryRef,
+        name: &str,
+        threads: u64,
+    ) -> Result<ComputePipelineState, String> {
+        let f = library.get_function(name, None)?;
         let pipeline = device.new_compute_pipeline_state_with_function(&f)?;
-        if pipeline.thread_execution_width() != 32 || pipeline.max_total_threads_per_threadgroup() < tuning.threads {
-            return Err(format!("screen requires 32-lane SIMD and {} threads per group", tuning.threads));
+        if pipeline.thread_execution_width() != 32 || pipeline.max_total_threads_per_threadgroup() < threads {
+            return Err(format!("{name} requires 32-lane SIMD and {threads} threads per group"));
         }
         Ok(pipeline)
+    }
+
+    fn prepare_global(&mut self, device: &metal::DeviceRef, capacity: u32) -> Result<(), String> {
+        let bytes = capacity as usize * GLOBAL_TICKET_BYTES;
+        if let Some(global) = &mut self.global {
+            if global.tickets.length() < bytes as u64 {
+                global.tickets = shared_buffer(device, bytes)?;
+            }
+        } else {
+            let mode = pair_mode(false);
+            let tuning = self.tuning;
+            let lib = Self::compile_library(device, false, mode, tuning, false, false, true)?;
+            let selector = Self::checked_pipeline(device, &lib, "lookup_screen", tuning.threads)?;
+            let finish = Self::checked_pipeline(device, &lib, "finish_tickets", tuning.threads)?;
+            let split_selector = if self.allow_early_pair {
+                let lib = Self::compile_library(device, false, mode, tuning, false, true, true)?;
+                Some(Self::checked_pipeline(device, &lib, "lookup_screen", tuning.threads)?)
+            } else {
+                None
+            };
+            self.global =
+                Some(GlobalScreen { selector, split_selector, finish, tickets: shared_buffer(device, bytes)? });
+        }
+        Ok(())
+    }
+    #[cfg(feature = "metal-bench")]
+    pub(super) fn use_global_compaction(
+        &mut self,
+        device: &metal::DeviceRef,
+        capacity: Option<u32>,
+    ) -> Result<(), String> {
+        if let Some(capacity) = capacity {
+            if !(1..=SETTLED_SCREEN_CAP).contains(&capacity) {
+                return Err("invalid global ticket capacity".into());
+            }
+            self.prepare_global(device, capacity)?;
+        }
+        self.benchmark_capacity = capacity;
+        Ok(())
     }
     #[cfg(feature = "metal-bench")]
     pub(super) fn set_pair_pipeline(&mut self, p: ComputePipelineState, mode: u8, tuning: PairTuning) {
         self.allow_early_pair = false;
         self.pair = p;
         self.recovered = None;
+        self.global = None;
+        self.benchmark_capacity = None;
         self.mode = mode;
         self.tuning = tuning;
     }
@@ -238,6 +338,10 @@ impl Screen {
             parameters: shared_buffer(device, size_of::<ScreenArgs>())?,
             #[cfg(feature = "metal-bench")]
             mode,
+            global: None,
+            global_unavailable: false,
+            #[cfg(feature = "metal-bench")]
+            benchmark_capacity: None,
             prefix: None,
             counts: shared_buffer(device, 8)?,
             hits: shared_buffer(device, PROBE_CAP as usize * size_of::<u32>())?,
@@ -258,6 +362,7 @@ impl Screen {
         arity: u8,
         check: bool,
         recover: bool,
+        path: ScreenPath,
     ) -> Result<ScreenResult<&[u32]>, String> {
         if count == 0
             || count > SETTLED_SCREEN_CAP
@@ -266,10 +371,134 @@ impl Screen {
         {
             return Err("invalid screen range".into());
         }
+        let tables = rows.combos.as_ref().ok_or("combination tables unavailable")?;
+        let mut ticket_capacity = 0;
+        if arity == 2 && !check && !recover && tables.args[0] == tables.args[2] {
+            ticket_capacity = match path {
+                ScreenPath::Productive if count >= MINING_SCREEN_CAP && !self.global_unavailable => tables
+                    .global_pair_rate
+                    .map_or(0, |rate| productive_ticket_capacity(count, rate, tables.global_capacity_floor)),
+                #[cfg(feature = "metal-bench")]
+                ScreenPath::Benchmark => self.benchmark_capacity.unwrap_or(0).min(count),
+                _ => 0,
+            };
+        }
+        if ticket_capacity != 0 && matches!(path, ScreenPath::Productive) && !tables.global_qualified {
+            match self.qualify_global(queue, rows, n, header, start) {
+                Ok(true) => {
+                    rows.combos.as_mut().unwrap().global_qualified = true;
+                    eprintln!("Metal two-pass pair scanner verified");
+                }
+                Ok(false) => {
+                    eprintln!("using direct pair scanner for this model: two-pass probes found no qualifying hit");
+                    rows.combos.as_mut().unwrap().global_pair_rate = None;
+                    self.global = None;
+                    ticket_capacity = 0;
+                }
+                Err(reason) => {
+                    eprintln!("disabling two-pass pair scanner: {reason}");
+                    self.global_unavailable = true;
+                    self.global = None;
+                    ticket_capacity = 0;
+                }
+            }
+        }
+        self.scan_batch(queue, rows, n, header, start, count, bound, arity, check, recover, path, ticket_capacity)
+    }
+
+    fn qualify_global(
+        &mut self,
+        queue: &CommandQueue,
+        rows: &mut ModelRows,
+        n: u32,
+        header: &[u8; 80],
+        start: u32,
+    ) -> Result<bool, String> {
+        let mut bound = [0xff; 32];
+        bound[31] = 0x7f;
+        // Both probes are contained in the validated productive range. The second is needed only on an empty hit set.
+        for probe_start in [start, start + PROBE_CAP] {
+            let mut direct = self
+                .scan_batch(
+                    queue,
+                    rows,
+                    n,
+                    header,
+                    probe_start,
+                    PROBE_CAP,
+                    &bound,
+                    2,
+                    false,
+                    false,
+                    ScreenPath::Direct,
+                    0,
+                )?
+                .into_owned();
+            let mut staged = self
+                .scan_batch(
+                    queue,
+                    rows,
+                    n,
+                    header,
+                    probe_start,
+                    PROBE_CAP,
+                    &bound,
+                    2,
+                    false,
+                    false,
+                    ScreenPath::Qualification,
+                    PROBE_CAP,
+                )?
+                .into_owned();
+            direct.hits.sort_unstable();
+            staged.hits.sort_unstable();
+            if staged.evaluated != direct.evaluated || staged.hits != direct.hits {
+                return Err(format!(
+                    "two-pass parity mismatch (evaluated {} vs {}, hits {} vs {}, staged vs direct)",
+                    staged.evaluated,
+                    direct.evaluated,
+                    staged.hits.len(),
+                    direct.hits.len()
+                ));
+            }
+            if !direct.hits.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_batch(
+        &mut self,
+        queue: &CommandQueue,
+        rows: &mut ModelRows,
+        n: u32,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+        bound: &[u8; 32],
+        arity: u8,
+        check: bool,
+        recover: bool,
+        path: ScreenPath,
+        mut ticket_capacity: u32,
+    ) -> Result<ScreenResult<&[u32]>, String> {
         let tables = rows.combos.as_mut().ok_or("combination tables unavailable")?;
         let single = rows.singles.as_ref().ok_or("single table unavailable")?;
         if recover && (check || arity != 2 || tables.support.is_none()) {
             return Err("missing exact three-row support".into());
+        }
+        if ticket_capacity != 0
+            && let Err(reason) = self.prepare_global(queue.device(), ticket_capacity)
+        {
+            if !matches!(path, ScreenPath::Productive) {
+                return Err(reason);
+            }
+            eprintln!("using direct pair scanner: {reason}");
+            self.global_unavailable = true;
+            self.global = None;
+            ticket_capacity = 0;
         }
         let pipeline = if recover {
             match &mut self.recovered {
@@ -305,6 +534,7 @@ impl Screen {
             }
         };
         let tuning = if check || arity > 2 { self.reference_tuning } else { self.tuning };
+        let global = self.global.as_ref().filter(|_| ticket_capacity != 0);
         let ranks = match &mut tables.rank_buffers[tuning.ranks as usize] {
             Some(table) => &*table,
             empty @ None => &*empty.insert(tuning.ranks.build(queue.device(), &tables.host_ranks)?),
@@ -346,9 +576,12 @@ impl Screen {
         }
         #[cfg(feature = "metal-bench")]
         let mut gpu_s = 0.0;
-        autoreleasepool(|| {
+        let dispatch = autoreleasepool(|| {
             let cmd = queue.new_command_buffer();
             let enc = cmd.new_compute_command_encoder();
+            let pipeline = global.map_or(pipeline, |g| {
+                if tables.split_diagonal { g.split_selector.as_ref().unwrap_or(&g.selector) } else { &g.selector }
+            });
             enc.set_compute_pipeline_state(pipeline);
             if recover {
                 enc.set_buffer(8, tables.support.as_deref(), 0);
@@ -365,8 +598,29 @@ impl Screen {
             if !check && arity <= 2 && !matches!(tuning.ranks, RankLayout::Plain) {
                 enc.set_buffer(7, Some(&tables.ids), 0);
             }
+            if let Some(global) = global {
+                enc.set_buffer(9, Some(&global.tickets), 0);
+                enc.set_bytes(10, size_of::<u32>() as u64, (&ticket_capacity as *const u32).cast());
+            }
             enc.dispatch_threads(MTLSize::new(count as u64, 1, 1), MTLSize::new(tuning.threads, 1, 1));
             enc.end_encoding();
+            if let Some(global) = global {
+                // The tracked buffers carry stage one's candidates and count into the second encoder.
+                let finish = cmd.new_compute_command_encoder();
+                finish.set_compute_pipeline_state(&global.finish);
+                if let Some(buffer) = mapped {
+                    finish.set_buffer(0, Some(buffer), 0);
+                } else {
+                    finish.set_bytes(0, size_of::<ScreenArgs>() as u64, inline_args.as_ptr().cast());
+                }
+                finish.set_buffer(2, Some(single), 0);
+                finish.set_buffer(3, Some(&tables.values), 0);
+                finish.set_buffer(4, Some(&self.counts), 0);
+                finish.set_buffer(5, Some(&self.hits), 0);
+                finish.set_buffer(9, Some(&global.tickets), 0);
+                finish.dispatch_threads(MTLSize::new(ticket_capacity as u64, 1, 1), MTLSize::new(tuning.threads, 1, 1));
+                finish.end_encoding();
+            }
             cmd.commit();
             cmd.wait_until_completed();
             if cmd.status() != MTLCommandBufferStatus::Completed {
@@ -380,16 +634,66 @@ impl Screen {
                 gpu_s = end - begin;
             }
             Ok(())
-        })?;
-        // SAFETY: the completed command wrote these two counters. Their values
-        // are bounded below before they can be used as output lengths.
-        let [evaluated, found] = unsafe { self.counts.contents().cast::<[u32; 2]>().read() };
-        if evaluated > count || found > evaluated {
-            return Err("invalid GPU screen count".into());
+        });
+        let counters = dispatch.and_then(|()| {
+            // SAFETY: the completed command wrote these two counters. Validate them before using them as lengths.
+            let [evaluated, found] = unsafe { self.counts.contents().cast::<[u32; 2]>().read() };
+            if evaluated > count || found > evaluated {
+                return Err("invalid GPU screen count".into());
+            }
+            Ok((evaluated, found))
+        });
+        let (evaluated, found) = match counters {
+            Ok(counters) => counters,
+            Err(reason) if global.is_some() && matches!(path, ScreenPath::Productive) => {
+                eprintln!("retrying with direct pair scanner: {reason}");
+                self.global_unavailable = true;
+                self.global = None;
+                return self.scan_batch(
+                    queue,
+                    rows,
+                    n,
+                    header,
+                    start,
+                    count,
+                    bound,
+                    arity,
+                    check,
+                    recover,
+                    ScreenPath::Direct,
+                    0,
+                );
+            }
+            Err(reason) => return Err(reason),
+        };
+        let hit_overflow = found > hit_capacity;
+        let ticket_overflow = global.is_some() && evaluated > ticket_capacity;
+        if (hit_overflow || ticket_overflow) && matches!(path, ScreenPath::Qualification) {
+            return Err("two-pass qualification exceeded its full-range output capacity".into());
         }
-        if found > hit_capacity {
+        if ticket_overflow {
+            // Stage one counted every candidate. Replay directly and reserve more room next time.
+            tables.global_capacity_floor = ticket_headroom(evaluated).min(count);
+        }
+        if hit_overflow {
+            self.global = None;
             self.hits = shared_buffer(queue.device(), count as usize * size_of::<u32>())?;
-            let retry = self.scan(queue, rows, n, header, start, count, bound, arity, check, recover)?;
+        }
+        if hit_overflow || ticket_overflow {
+            let retry = self.scan_batch(
+                queue,
+                rows,
+                n,
+                header,
+                start,
+                count,
+                bound,
+                arity,
+                check,
+                recover,
+                ScreenPath::Direct,
+                0,
+            )?;
             #[cfg(feature = "metal-bench")]
             let retry = ScreenResult { gpu_s: retry.gpu_s + gpu_s, ..retry };
             return Ok(retry);
@@ -410,5 +714,30 @@ impl Screen {
             #[cfg(feature = "metal-bench")]
             gpu_s,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_budget_covers_an_entire_tess_batch() {
+        let count = 2 * MINING_SCREEN_CAP;
+        assert_eq!(productive_ticket_capacity(count, 0.8, 0), ticket_headroom(6_710_887));
+        assert_eq!(productive_ticket_capacity(count, 1.0, 0), count);
+    }
+
+    #[test]
+    fn kepler_replay_floor_grows_scratch_or_selects_direct() {
+        let count = SETTLED_SCREEN_CAP;
+        let initial = productive_ticket_capacity(count, 0.05, 0);
+        assert!(initial > count / 20);
+        let observed = initial + 1;
+        let floor = ticket_headroom(observed).min(count);
+        assert_eq!(productive_ticket_capacity(count, 0.05, floor), floor);
+
+        let floor = ticket_headroom(MAX_GLOBAL_TICKETS + 1).min(count);
+        assert_eq!(productive_ticket_capacity(count, 0.05, floor), 0);
     }
 }

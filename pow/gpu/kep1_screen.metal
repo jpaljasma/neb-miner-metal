@@ -16,6 +16,10 @@ struct Hash { uint4 lo, hi; };
 #if COMPACT_TICKETS
 struct PendingTicket { Hash key; uint nonce, digest_word; };
 #endif
+#if GLOBAL_TICKETS
+struct GlobalTicket { packed_uint4 key_lo, key_hi; uint nonce, digest_word; };
+static_assert(sizeof(GlobalTicket) == 40, "global ticket stride");
+#endif
 inline uint4 rot(uint4 x, uint k) { return (x<<k) | (x>>(32-k)); }
 inline void mix(thread uint4 &a, thread uint4 &b, thread uint4 &c, thread uint4 &d, uint4 x, uint4 y) {
     a+=b+x; d=rot(d^a,16); c+=d; b=rot(b^c,20);
@@ -89,6 +93,10 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
                           #endif
                           #if RECOVER_THREE
                           device const uint *support [[buffer(8)]],
+                          #endif
+                          #if GLOBAL_TICKETS
+                          device GlobalTicket *tickets [[buffer(9)]],
+                          constant uint &ticket_capacity [[buffer(10)]],
                           #endif
                           uint i [[thread_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]],
@@ -275,6 +283,17 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
     #else
     uint evaluated=simd_sum(uint(eligible));
     #endif
+    #if GLOBAL_TICKETS
+    if(!evaluated) return;
+    uint base=0;
+    if(lane==0) base=atomic_fetch_add_explicit(counts,evaluated,memory_order_relaxed);
+    base=simd_broadcast_first(base);
+    uint index=base+popcount(vote & ((1u<<lane)-1u));
+    if(eligible && index<ticket_capacity) {
+        uint address=live<2 ? uint(digest-single) : (uint(digest-combos)|0x80000000u);
+        tickets[index]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,address};
+    }
+    #else
     #if COMPACT_TICKETS && !CHECK_RECORDS
     // The host dispatches 32-lane SIMD groups. Pack eligible tickets
     // together so the final hash runs on occupied lanes.
@@ -341,4 +360,29 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
         }
     }
     if(hit) record_hit(counts,hits,input_args[40],nonce);
+    #endif
 }
+
+#if GLOBAL_TICKETS
+kernel void finish_tickets(constant const uint *args [[buffer(0)]],
+                           device const uint *single [[buffer(2)]],
+                           device const uint *combos [[buffer(3)]],
+                           device atomic_uint *counts [[buffer(4)]],
+                           device uint *hits [[buffer(5)]],
+                           device const GlobalTicket *tickets [[buffer(9)]],
+                           uint i [[thread_position_in_grid]]) {
+    if(i>=atomic_load_explicit(counts,memory_order_relaxed)) return;
+    GlobalTicket item=tickets[i];
+    device const uint *digest=(item.digest_word>>31 ? combos : single)+(item.digest_word&0x7fffffffu);
+    uint block[16];
+    for(uint j=0;j<8;j++) block[j]=digest[j];
+    for(uint j=0;j<4;j++) {block[8+j]=item.key_lo[j];block[12+j]=item.key_hi[j];}
+    Hash ticket=compress({iv_lo,iv_hi},block,64,11,args);
+    for(int j=7;j>=0;j--) {
+        uint v=j>=4 ? ticket.hi[j-4] : ticket.lo[j];
+        if(v>args[16+j]) return;
+        if(v<args[16+j]) break;
+    }
+    record_hit(counts,hits,args[40],item.nonce);
+}
+#endif
