@@ -43,6 +43,10 @@ name = "metal_factorial"
 required-features = ["metal-bench"]
 
 [[example]]
+name = "metal_rank_source"
+required-features = ["metal-bench"]
+
+[[example]]
 name = "metal_refresh"
 required-features = ["metal"]
 
