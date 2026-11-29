@@ -1,0 +1,3 @@
+window,first_nonce,blocks,screened,evaluated,eligible_pct,direct_mtickets_s,twopass_mtickets_s,paired_gain_pct,lower95,upper95
+discovery,0,96,1610612736,38643985,2.399334,43.379,50.647,16.756,16.688,16.827
+confirmation,2147483648,96,1610612736,38638298,2.398981,43.407,50.686,16.771,16.671,16.875

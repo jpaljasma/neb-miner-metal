@@ -2,6 +2,8 @@ node/target/
 build/
 /.neb-payout-address
 /.neb-pool-url
+slot-[01].job
+slot-[01].header
 __pycache__/
 *.o
 *.obj

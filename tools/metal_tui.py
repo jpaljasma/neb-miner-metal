@@ -311,7 +311,18 @@ def cell_width(text):
     return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text)
 
 
-def footer_labels(thermals, gpu, cpu, available, pool_report=None):
+def pool_labels(pool_status):
+    if pool_status.scheme is None:
+        return ("Awaiting pool report", "Pool report pending", "Pool pending")
+    scheme = pool_status.scheme
+    if pool_status.historical_age is None:
+        return (f"Pool reports {scheme}", f"Pool: {scheme}")
+    age = pool_status.historical_age
+    return (f"Last pool report {scheme} · share {age}s ago", f"Last pool: {scheme} ({age}s)",
+            f"Last pool: {scheme}", f"Last: {scheme}", "Last pool report")
+
+
+def footer_labels(thermals, gpu, cpu, available, pool_status=None):
     def value(number, unit):
         return "—" if number is None else f"{number:.0f}{unit}"
 
@@ -323,10 +334,8 @@ def footer_labels(thermals, gpu, cpu, available, pool_report=None):
               f"🌀 {value(thermals.fan_percent, '%')}"]
     hints = ("q  close viewer   ·   miner runs independently", "q close viewer", "q")
     status = ""
-    if pool_report is not None:
-        labels = ((f"Pool reports {pool_report}", f"Pool: {pool_report}") if pool_report
-                  else ("Pool mode unknown", "Pool: unknown"))
-        status = next((label for label in labels if len(label) <= available), "")
+    if pool_status is not None:
+        status = next((label for label in pool_labels(pool_status) if len(label) <= available), "")
         if status:
             hints = tuple(f"{status}   ·   {h}" for h in hints) + (status,)
     reserved = len(status) + 2 if status else 0
@@ -342,7 +351,7 @@ def footer_labels(thermals, gpu, cpu, available, pool_report=None):
     return next((h for h in hints if len(h) <= available), ""), ""
 
 
-def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_report=None):
+def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_status=None):
     height, width = screen.getmaxyx()
     screen.erase()
     def put(y, x, value, style=0, length=None, *, footer_row=False):
@@ -352,7 +361,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_repor
             screen.addnstr(y, x, text, max(0, min(width-x-1, length if length is not None else width)), style)
     green, dim, alert = colors
     def footer():
-        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2, pool_report)
+        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2, pool_status)
         if hint:
             put(height - 1, 1, hint, dim, footer_row=True)
         if metrics:
@@ -481,8 +490,8 @@ def watch(screen, stream, pool_stats=None):
             active = state.status == "Mining" and now - state.last < 20
             gpu, cpu, thermals = sampler.read(active, state.pid)
             login = state.pool_login(now, opened_at) if at_tail else None
-            pool_report = pool_stats.read(login, now) if pool_stats else None
-            draw(screen, state, gpu, colors, now, cpu, thermals, pool_report or "")
+            pool_status = pool_stats.read(login, now) if pool_stats else None
+            draw(screen, state, gpu, colors, now, cpu, thermals, pool_status)
             if screen.getch() in (ord("q"), ord("Q"), 27):
                 return
     finally:

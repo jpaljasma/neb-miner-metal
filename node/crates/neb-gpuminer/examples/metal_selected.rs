@@ -14,11 +14,140 @@ mod replay {
     use neb_engines::table::Table;
     use neb_gpuminer::{
         Scanner,
-        metal_scanner::{MetalScanner, SCREEN_CAP},
+        metal_scanner::{MetalScanner, SCREEN_CAP, SETTLED_SCREEN_CAP},
     };
     use neb_pow::shares::{Arch, Model, ShareBuffers, load_datasets, share_indices};
+    use neb_work::frames::{FrameOut, Job, MSG_JOB, parse_frame};
     use std::{fs, path::Path, time::Instant};
     const REPLAY_BATCH: u32 = SCREEN_CAP * 4;
+
+    struct CapturedReplay {
+        slot: usize,
+        blocks: u32,
+        first_start: u32,
+        header: [u8; 80],
+    }
+
+    fn captured_job_header(bytes: &[u8]) -> Result<[u8; 80], String> {
+        let Ok(FrameOut::Message { msg_type: MSG_JOB, payload, consumed }) = parse_frame(bytes) else {
+            return Err("invalid captured job frame".into());
+        };
+        if consumed != bytes.len() {
+            return Err("expected exactly one captured job frame".into());
+        }
+        let job = Job::decode(payload).map_err(|_| "invalid captured job payload")?;
+        let extranonce = vec![0; job.extranonce_size as usize];
+        Ok(job.header(&extranonce, job.time_start, 0).encode())
+    }
+
+    impl CapturedReplay {
+        fn load(dir: &Path, args: &[String]) -> Result<Self, String> {
+            let slot = match args.first().map(String::as_str) {
+                Some("0") => 0,
+                Some("1") => 1,
+                _ => return Err("twopass-captured requires slot 0 or 1".into()),
+            };
+            if args.len() > 3 {
+                return Err("expected SLOT [BLOCKS [START_NONCE]]".into());
+            }
+            let blocks = args.get(1).map_or(Ok(24), |s| s.parse::<u32>()).map_err(|_| "invalid block count")?;
+            let first_start = args.get(2).map_or(Ok(0), |s| s.parse::<u32>()).map_err(|_| "invalid start nonce")?;
+            let count = SETTLED_SCREEN_CAP / (slot as u32 + 1);
+            if blocks < 2 || !blocks.is_multiple_of(2) {
+                return Err("block count must be even and at least two".into());
+            }
+            if u64::from(first_start) + u64::from(blocks) * u64::from(count) > (1u64 << 32) {
+                return Err("captured replay nonce ranges cross u32::MAX".into());
+            }
+            let read_capture = |extension| match fs::read(dir.join(format!("slot-{slot}.{extension}"))) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.to_string()),
+            };
+            let raw: Option<[u8; 80]> = read_capture("header")?
+                .map(|bytes| bytes.try_into().map_err(|_| "captured header must be exactly 80 bytes"))
+                .transpose()?;
+            let derived = read_capture("job")?.as_deref().map(captured_job_header).transpose()?;
+            if matches!((raw, derived), (Some(a), Some(b)) if a != b) {
+                return Err("captured job and raw header disagree".into());
+            }
+            let header = raw.or(derived).ok_or("captured replay needs slot-N.header or slot-N.job")?;
+            Ok(Self { slot, blocks, first_start, header })
+        }
+    }
+
+    #[cfg(test)]
+    mod captured_tests {
+        use super::*;
+        use neb_work::frames::MSG_MODEL;
+
+        fn fixture_job() -> Job {
+            Job {
+                id: 1,
+                clean: true,
+                version: 1,
+                parent: [3; 32],
+                time_start: 900,
+                time_window: 100,
+                bits: 0x1000_0001,
+                target: [4; 32],
+                share_target: [5; 32],
+                coinbase_prefix: vec![6; 15],
+                coinbase_suffix: vec![7; 10],
+                extranonce_size: 1,
+                branch: vec![[8; 32]],
+                tx_count: 2,
+                shares_root: [9; 32],
+                height: 10,
+                expiry: 1000,
+            }
+        }
+
+        #[test]
+        fn extracts_exactly_one_job_as_the_miner_header() {
+            let job = fixture_job();
+            let mut bytes = job.encode();
+            assert_eq!(captured_job_header(&bytes).unwrap(), job.header(&[0], 900, 0).encode());
+            assert!(captured_job_header(&bytes[..bytes.len() - 1]).is_err());
+            bytes.push(0);
+            assert!(captured_job_header(&bytes).is_err());
+            bytes.pop();
+            bytes[4] = MSG_MODEL;
+            assert!(captured_job_header(&bytes).is_err());
+        }
+
+        #[test]
+        fn rejects_conflicting_raw_header_and_job_for_the_same_slot() {
+            let dir = std::env::temp_dir().join(format!("neb-captured-header-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let job = fixture_job();
+            let args = [String::from("0")];
+            let frame_path = dir.join("slot-0.job");
+            let header_path = dir.join("slot-0.header");
+            let header = job.header(&[0], job.time_start, 0).encode();
+            fs::write(&frame_path, job.encode()).unwrap();
+            assert_eq!(CapturedReplay::load(&dir, &args).unwrap().header, header);
+            fs::write(&header_path, header).unwrap();
+            assert_eq!(CapturedReplay::load(&dir, &args).unwrap().header, header);
+            let mut stale = header;
+            stale[5] ^= 1;
+            fs::write(&header_path, stale).unwrap();
+            let conflict = CapturedReplay::load(&dir, &args);
+            fs::remove_file(frame_path).unwrap();
+            let raw_only = CapturedReplay::load(&dir, &args).unwrap().header;
+            fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(raw_only, stale);
+            assert!(conflict.is_err(), "conflicting replay header and job were accepted");
+        }
+
+        #[test]
+        fn refuses_incomplete_pairs_or_wrapping_ranges_before_reading_header() {
+            let dir = Path::new(".");
+            for args in [["0", "3", "0"], ["1", "2", "4294967295"], ["2", "2", "0"]] {
+                assert!(CapturedReplay::load(dir, &args.map(String::from)).is_err());
+            }
+        }
+    }
 
     fn global_compaction(
         s: &mut MetalScanner,
@@ -26,11 +155,12 @@ mod replay {
         ds: &dyn neb_pow::shares::Dataset,
         slot: usize,
         confirmation: bool,
+        captured: Option<&CapturedReplay>,
     ) -> Result<(), String> {
-        let count = neb_gpuminer::metal_scanner::SETTLED_SCREEN_CAP / (slot as u32 + 1);
-        let blocks = if confirmation { 64 } else { 24 };
+        let count = SETTLED_SCREEN_CAP / (slot as u32 + 1);
+        let blocks = captured.map_or(if confirmation { 64 } else { 24 }, |r| r.blocks);
         let seed = if confirmation { 199 } else { 79 };
-        let h = [seed; 80];
+        let h = captured.map_or([seed; 80], |r| r.header);
         let mut bound = [0xff; 32];
         bound[29..].fill(0);
         let mut reference = ShareBuffers::new();
@@ -40,7 +170,11 @@ mod replay {
             s.use_global_compaction(None)?;
             let mut baseline = s.screen_range(&h, start, size, &[0xff; 32], 2, false)?;
             // Force one work-list overflow while running the smaller probes through both dispatches.
-            s.use_global_compaction(Some(if size == 1 << 18 { 1 } else { size }))?;
+            let overflow = size == 1 << 18;
+            if captured.is_some() && overflow && baseline.evaluated <= 1 {
+                return Err("captured overflow probe needs at least two eligible nonces".into());
+            }
+            s.use_global_compaction(Some(if overflow { 1 } else { size }))?;
             let mut candidate = s.screen_range(&h, start, size, &[0xff; 32], 2, false)?;
             baseline.hits.sort_unstable();
             candidate.hits.sort_unstable();
@@ -50,7 +184,7 @@ mod replay {
             {
                 return Err("global compaction changed the maximum-target nonce set near u32::MAX".into());
             }
-            for nonce in candidate.hits.into_iter().take(2) {
+            for nonce in candidate.hits.into_iter().take(if overflow && captured.is_some() { 0 } else { 2 }) {
                 let mut oracle_header = h;
                 oracle_header[76..].copy_from_slice(&nonce.to_le_bytes());
                 let ticket = reference.ticket(model, ds, blake3::hash(&oracle_header).as_bytes());
@@ -71,34 +205,52 @@ mod replay {
             }
         }
 
-        s.use_global_compaction(None)?;
-        let warm = s.screen_range(&h, 0, count, &bound, 2, false)?;
-        let capacity = (warm.evaluated + warm.evaluated / 10 + 4096).min(count);
+        let capacity = if let Some(replay) = captured {
+            s.qualify_global_replay(model, &h, replay.first_start, count)?
+        } else {
+            s.use_global_compaction(None)?;
+            let warm = s.screen_range(&h, 0, count, &bound, 2, false)?;
+            (warm.evaluated + warm.evaluated / 10 + 4096).min(count)
+        };
         for block in 0u32..=blocks {
-            let mut h = [seed; 80];
-            h[..4].copy_from_slice(&block.to_le_bytes());
-            h[4] = slot as u8;
-            let start = if block == blocks { u32::MAX - (count - 1) } else { block * count };
-            let mut expected = None;
+            let mut h = h;
+            let start = if let Some(replay) = captured {
+                replay.first_start + block.saturating_sub(1) * count
+            } else {
+                h[..4].copy_from_slice(&block.to_le_bytes());
+                h[4] = slot as u8;
+                if block == blocks { u32::MAX - (count - 1) } else { block * count }
+            };
             let first = (block as usize + slot).is_multiple_of(2);
+            let mut pair = Vec::with_capacity(2);
             for global in [first, !first] {
                 s.use_global_compaction(global.then_some(capacity))?;
                 let start_time = Instant::now();
                 let mut r = s.screen_range(&h, start, count, &bound, 2, false)?;
                 let wall_ms = start_time.elapsed().as_secs_f64() * 1000.;
-                r.hits.sort_unstable();
-                let result = (r.evaluated, r.hits);
-                if expected.as_ref().is_some_and(|prev| prev != &result) {
-                    return Err("global compaction changed the timed hit set or evaluated count".into());
+                if captured.is_some() && global && r.evaluated > capacity {
+                    return Err(format!("production scratch capacity overflow at block {block}"));
                 }
-                expected = Some(result);
-                if block > 0 {
-                    println!(
-                        "{block},{slot},{},{count},{},{wall_ms:.6},{:.6}",
-                        u8::from(global),
-                        r.evaluated,
-                        r.gpu_s * 1000.
-                    );
+                r.hits.sort_unstable();
+                pair.push((global, r.evaluated, r.hits, wall_ms, r.gpu_s * 1000.));
+            }
+            let (_, evaluated, hits, _, _) = &pair[0];
+            if (*evaluated, hits) != (pair[1].1, &pair[1].2) {
+                return Err("global compaction changed the timed hit set or evaluated count".into());
+            }
+            if captured.is_some() {
+                for &nonce in hits.iter().take(8) {
+                    let mut oracle_header = h;
+                    oracle_header[76..].copy_from_slice(&nonce.to_le_bytes());
+                    let ticket = reference.ticket(model, ds, blake3::hash(&oracle_header).as_bytes());
+                    if !Target(bound).admits(&ticket) {
+                        return Err("CPU rejected a captured replay hit".into());
+                    }
+                }
+            }
+            if block > 0 {
+                for (global, evaluated, _, wall_ms, gpu_ms) in pair {
+                    println!("{block},{slot},{},{count},{evaluated},{wall_ms:.6},{gpu_ms:.6}", u8::from(global));
                 }
             }
         }
@@ -292,7 +444,13 @@ mod replay {
         let feed = parallelism || (args.len() == 3 && matches!(args[2].as_str(), "feed" | "feed-confirm"));
         let dispatch = feed || (args.len() == 3 && args[2] == "dispatch");
         let upload = args.len() == 3 && args[2] == "lookup-upload";
-        let global = args.len() == 3 && matches!(args[2].as_str(), "twopass" | "twopass-confirm");
+        let captured = if args.get(2).is_some_and(|mode| mode == "twopass-captured") {
+            Some(CapturedReplay::load(Path::new(&args[1]), &args[3..])?)
+        } else {
+            None
+        };
+        let global =
+            captured.is_some() || (args.len() == 3 && matches!(args[2].as_str(), "twopass" | "twopass-confirm"));
         let variants = args.get(2).is_some_and(|m| m == "variants") && (3..=4).contains(&args.len());
         let hot = args.get(2).is_some_and(|m| {
             matches!(
@@ -318,7 +476,7 @@ mod replay {
         };
         if args.len() != 2 && !dispatch && !variants && !upload && !hot && !global {
             return Err(
-                "DATASET SNAPSHOT_DIR [dispatch | feed | feed-confirm | parallelism | variants [HOLDOUT_MASK] | lookup-upload | hot | hot-confirm | simd | simd-confirm | rank-tune | rank-confirm | selection | selection-confirm | twopass | twopass-confirm]".into(),
+                "DATASET SNAPSHOT_DIR [dispatch | feed | feed-confirm | parallelism | variants [HOLDOUT_MASK] | lookup-upload | hot | hot-confirm | simd | simd-confirm | rank-tune | rank-confirm | selection | selection-confirm | twopass | twopass-confirm | twopass-captured SLOT [BLOCKS [START_NONCE]]]".into(),
             );
         }
         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
@@ -335,6 +493,9 @@ mod replay {
             println!("block,slot,arity,screened,evaluated,wall_ms");
         }
         for (slot, ds) in sets.into_iter().enumerate() {
+            if captured.as_ref().is_some_and(|r| r.slot != slot) {
+                continue;
+            }
             let dir = Path::new(&args[1]);
             let packed = fs::read(dir.join(format!("slot-{slot}.bin"))).map_err(|e| e.to_string())?;
             let model = Model::from_packed(Arch::Kep1, &packed)?;
@@ -350,7 +511,7 @@ mod replay {
             s.set_weights(&model)?;
             s.build_combos(if dispatch || variants || hot || global { 0 } else { 128 })?;
             if global {
-                global_compaction(&mut s, &model, &*ds, slot, args[2] == "twopass-confirm")?;
+                global_compaction(&mut s, &model, &*ds, slot, args[2] == "twopass-confirm", captured.as_ref())?;
                 continue;
             }
             if variants || hot {

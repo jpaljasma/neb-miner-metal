@@ -53,39 +53,149 @@ impl PairTuning {
         Self { ranks, threads: SCREEN_GROUP_THREADS, deferred_diagonals: true }
     }
 }
+const TAG32: u32 = 1 << 27;
+const TAG16: u16 = 1 << 15;
+
+pub(super) enum RankView<'a> {
+    Plain(&'a [u32]),
+    Tagged32(&'a [u32]),
+    Tagged16(&'a [u16]),
+}
+
+impl RankView<'_> {
+    pub(super) fn get(&self, sample: usize) -> u32 {
+        match self {
+            Self::Plain(ranks) => ranks[sample],
+            Self::Tagged32(ranks) => {
+                let encoded = ranks[sample];
+                if encoded == 0 { u32::MAX } else { encoded ^ TAG32 }
+            }
+            Self::Tagged16(ranks) => {
+                let encoded = ranks[sample];
+                if encoded == 0 { u32::MAX } else { u32::from(encoded ^ TAG16) }
+            }
+        }
+    }
+}
+
 impl RankLayout {
-    pub(super) fn build(self, device: &metal::DeviceRef, ranks: &[u32]) -> Result<Buffer, String> {
-        fn fill<T>(device: &metal::DeviceRef, ranks: &[u32], tag: u32) -> Result<Buffer, String>
-        where
-            T: TryFrom<u32> + Copy,
-        {
-            let storage = shared_buffer(device, size_of::<T>() * ranks.len())?;
-            // SAFETY: this fresh Metal allocation holds ranks.len() aligned u16 or u32 entries.
-            // Only live rows need writes. Metal zeroes idle rows and no command has the buffer yet.
-            let out = unsafe {
-                std::slice::from_raw_parts_mut(storage.contents().cast::<std::mem::MaybeUninit<T>>(), ranks.len())
-            };
-            for (&rank, entry) in ranks.iter().zip(out) {
-                if rank != u32::MAX {
-                    // The sum of two live ranks must fit below one count bit.
-                    if rank >= tag / 2 {
-                        return Err("rank sum exceeds the packed lookup domain".into());
-                    }
-                    entry.write(T::try_from(tag | rank).map_err(|_| "tagged rank overflow")?);
-                }
+    fn build(
+        self,
+        device: &metal::DeviceRef,
+        rows: usize,
+        count: usize,
+        samples: impl Iterator<Item = u32>,
+    ) -> Result<Buffer, String> {
+        fn fill<T: Copy>(
+            device: &metal::DeviceRef,
+            rows: usize,
+            samples: impl Iterator<Item = u32>,
+            idle: Option<T>,
+            encode: impl Fn(usize) -> T,
+        ) -> Result<Buffer, String> {
+            let storage = shared_buffer(device, size_of::<T>() * rows.max(1))?;
+            // SAFETY: this fresh aligned Metal allocation holds one entry per sample.
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(storage.contents().cast::<std::mem::MaybeUninit<T>>(), rows) };
+            if let Some(idle) = idle {
+                out.fill(std::mem::MaybeUninit::new(idle));
+            }
+            // Metal zeroes shared buffers, which supplies the tagged idle entries.
+            for (rank, sample) in samples.enumerate() {
+                out[sample as usize].write(encode(rank));
             }
             Ok(storage)
         }
+
         match self {
-            Self::Tagged32 => fill::<u32>(device, ranks, 1 << 27),
-            Self::Tagged16 => fill::<u16>(device, ranks, 1 << 15),
-            Self::Plain => {
-                let storage = shared_buffer(device, std::mem::size_of_val(ranks))?;
-                // SAFETY: fresh, aligned storage exactly fits the source ranks.
-                unsafe { std::ptr::copy_nonoverlapping(ranks.as_ptr(), storage.contents().cast(), ranks.len()) };
-                Ok(storage)
+            Self::Plain => fill(device, rows, samples, Some(u32::MAX), |rank| rank as u32),
+            Self::Tagged32 if count <= TAG32 as usize / 2 => {
+                fill(device, rows, samples, None, |rank| TAG32 | rank as u32)
+            }
+            Self::Tagged16 if count <= TAG16 as usize / 2 => {
+                fill(device, rows, samples, None, |rank| TAG16 | rank as u16)
+            }
+            _ => Err("rank sum exceeds the packed lookup domain".into()),
+        }
+    }
+
+    fn view(self, buffer: &Buffer, rows: usize) -> RankView<'_> {
+        // SAFETY: build initializes the aligned mapping for this layout, with at
+        // least one entry per row. Subsequent CPU and GPU readers cannot write it.
+        unsafe {
+            match self {
+                Self::Plain => RankView::Plain(std::slice::from_raw_parts(buffer.contents().cast(), rows)),
+                Self::Tagged32 => RankView::Tagged32(std::slice::from_raw_parts(buffer.contents().cast(), rows)),
+                Self::Tagged16 => RankView::Tagged16(std::slice::from_raw_parts(buffer.contents().cast(), rows)),
             }
         }
+    }
+}
+
+pub(super) struct ComboRanks {
+    ids: Buffer,
+    primary: RankLayout,
+    buffers: [Option<Buffer>; 3],
+    row_count: usize,
+    live_count: usize,
+}
+
+impl ComboRanks {
+    pub(super) fn prepare(
+        device: &metal::DeviceRef,
+        live: &[bool],
+        count: usize,
+        layout: RankLayout,
+    ) -> Result<Self, String> {
+        let ids = shared_buffer(device, count.max(1) * size_of::<u32>())?;
+        // SAFETY: this unpublished shared mapping has room for every live sample ID.
+        let out = unsafe { std::slice::from_raw_parts_mut(ids.contents().cast::<u32>(), count) };
+        let samples = live.iter().enumerate().filter_map(|(sample, &live)| live.then_some(sample as u32));
+        let ranks = layout.build(
+            device,
+            live.len(),
+            count,
+            samples.zip(out).map(|(sample, id)| {
+                *id = sample;
+                sample
+            }),
+        )?;
+        let mut buffers = [None, None, None];
+        buffers[layout as usize] = Some(ranks);
+        Ok(Self { ids, primary: layout, buffers, row_count: live.len(), live_count: count })
+    }
+
+    pub(super) fn ids_buffer(&self) -> &Buffer {
+        &self.ids
+    }
+
+    pub(super) fn live_ids(&self) -> &[u32] {
+        Self::mapped_ids(&self.ids, self.live_count)
+    }
+
+    fn mapped_ids(ids: &Buffer, live_count: usize) -> &[u32] {
+        // SAFETY: preparation initialized these IDs for read-only CPU and GPU access.
+        unsafe { std::slice::from_raw_parts(ids.contents().cast::<u32>(), live_count) }
+    }
+
+    pub(super) fn bindings<'a>(
+        &mut self,
+        device: impl FnOnce() -> &'a metal::DeviceRef,
+        layout: RankLayout,
+    ) -> Result<(&Buffer, &Buffer), String> {
+        let ranks = match &mut self.buffers[layout as usize] {
+            Some(ranks) => ranks,
+            vacant @ None => {
+                let samples = Self::mapped_ids(&self.ids, self.live_count).iter().copied();
+                vacant.insert(layout.build(device(), self.row_count, self.live_count, samples)?)
+            }
+        };
+        Ok((&self.ids, ranks))
+    }
+
+    pub(super) fn view(&self) -> RankView<'_> {
+        let primary = self.buffers[self.primary as usize].as_ref().expect("production ranks");
+        self.primary.view(primary, self.row_count)
     }
 }
 
@@ -406,6 +516,30 @@ impl Screen {
         self.scan_batch(queue, rows, n, header, start, count, bound, arity, check, recover, path, ticket_capacity)
     }
 
+    #[cfg(feature = "metal-bench")]
+    pub(super) fn qualify_global_replay(
+        &mut self,
+        queue: &CommandQueue,
+        rows: &mut ModelRows,
+        n: u32,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+    ) -> Result<u32, String> {
+        let capacity = rows
+            .combos
+            .as_ref()
+            .and_then(|tables| tables.global_pair_rate)
+            .map_or(0, |rate| productive_ticket_capacity(count, rate, 0));
+        if count < MINING_SCREEN_CAP || start.checked_add(count - 1).is_none() || capacity == 0 {
+            return Err("production would use direct screening for this model and range".into());
+        }
+        if !self.qualify_global(queue, rows, n, header, start)? {
+            return Err("two-pass qualification found no hits".into());
+        }
+        Ok(capacity)
+    }
+
     fn qualify_global(
         &mut self,
         queue: &CommandQueue,
@@ -535,10 +669,7 @@ impl Screen {
         };
         let tuning = if check || arity > 2 { self.reference_tuning } else { self.tuning };
         let global = self.global.as_ref().filter(|_| ticket_capacity != 0);
-        let ranks = match &mut tables.rank_buffers[tuning.ranks as usize] {
-            Some(table) => &*table,
-            empty @ None => &*empty.insert(tuning.ranks.build(queue.device(), &tables.host_ranks)?),
-        };
+        let (ids, ranks) = tables.ranks.bindings(|| queue.device(), tuning.ranks)?;
         let mut inline_args = [0u32; 41];
         #[cfg(feature = "metal-bench")]
         let mode = self.mode;
@@ -596,7 +727,7 @@ impl Screen {
                 enc.set_buffer((i + 1) as u64, Some(buf), 0);
             }
             if !check && arity <= 2 && !matches!(tuning.ranks, RankLayout::Plain) {
-                enc.set_buffer(7, Some(&tables.ids), 0);
+                enc.set_buffer(7, Some(ids), 0);
             }
             if let Some(global) = global {
                 enc.set_buffer(9, Some(&global.tickets), 0);
@@ -741,3 +872,7 @@ mod tests {
         assert_eq!(productive_ticket_capacity(count, 0.05, floor), 0);
     }
 }
+
+#[cfg(feature = "metal-bench")]
+#[path = "metal_rank_replay.rs"]
+mod metal_rank_replay;

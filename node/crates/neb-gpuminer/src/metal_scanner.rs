@@ -20,6 +20,9 @@ pub use metal_ahead::TessAhead;
 #[path = "metal_screen.rs"]
 mod metal_screen;
 #[cfg(feature = "metal-bench")]
+use metal_screen::RankLayout;
+use metal_screen::{ComboRanks, PairTuning};
+#[cfg(feature = "metal-bench")]
 #[path = "metal_turnover_bench.rs"]
 mod metal_turnover_bench;
 pub use metal_screen::{MINING_SCREEN_CAP, PROBE_CAP, SCREEN_CAP, SETTLED_SCREEN_CAP, ScreenResult};
@@ -250,14 +253,12 @@ struct Combos {
     global_pair_rate: Option<f64>,
     global_capacity_floor: u32,
     global_qualified: bool,
-    rank_buffers: [Option<Buffer>; 3],
+    ranks: ComboRanks,
     values: Buffer,
     args: [u32; 3], // ready pairs, ready triple prefix, allocated pairs
-    ids: Buffer,
     pair_builder: (ComputePipelineState, u64),
     active_outputs: Option<Buffer>,
     support: Option<Buffer>,
-    host_ranks: Vec<u32>,
     last_slice: std::time::Instant,
     slice_delay: std::time::Duration,
     reuse: Option<PairReuse>,
@@ -299,7 +300,7 @@ impl Combos {
                 e.set_buffer(10, Some(active), 0);
             }
             e.set_buffer(0, Some(rows), 0);
-            e.set_buffer(1, Some(&self.ids), 0);
+            e.set_buffer(1, Some(self.ranks.ids_buffer()), 0);
             e.set_buffer(2, Some(&self.values), ((offset + first) * 32) as u64);
             e.set_bytes(6, 12, args.as_ptr().cast());
             if let Some(hint) = self.reuse.as_ref().filter(|_| offset == 0) {
@@ -503,7 +504,15 @@ impl MetalScanner {
         if count == 0 {
             return Ok(&[]);
         }
-        let rows = self.rows.as_ref().ok_or("upload a model before scanning")?;
+        let rows = self.rows.as_mut().ok_or("upload a model before scanning")?;
+        #[cfg(feature = "metal-bench")]
+        let combo_replay = if self.host_mask & 64 != 0 {
+            let combos = rows.combos.as_mut().ok_or("combination replay not prepared")?;
+            let (_, ranks) = combos.ranks.bindings(|| &self.device, RankLayout::Plain)?;
+            Some((ranks, &combos.values, &combos.args))
+        } else {
+            None
+        };
         let keys = &mut self.keys[..count as usize];
         let mut h = *header;
         let platform = blake3::platform::Platform::detect();
@@ -568,11 +577,10 @@ impl MetalScanner {
                     enc.set_buffer(3, rows.singles.as_deref(), 0);
                 }
                 #[cfg(feature = "metal-bench")]
-                if self.host_mask & 64 != 0 {
-                    let c = rows.combos.as_ref().expect("combination replay prepared");
-                    enc.set_buffer(4, c.rank_buffers[metal_screen::RankLayout::Plain as usize].as_deref(), 0);
-                    enc.set_buffer(5, Some(&c.values), 0);
-                    enc.set_bytes(6, 12, c.args.as_ptr().cast());
+                if let Some((ranks, values, args)) = combo_replay {
+                    enc.set_buffer(4, Some(ranks), 0);
+                    enc.set_buffer(5, Some(values), 0);
+                    enc.set_bytes(6, 12, args.as_ptr().cast());
                 }
                 enc.dispatch_thread_groups(MTLSize::new(chunk.len() as u64, 1, 1), MTLSize::new(self.width, 1, 1));
                 enc.end_encoding();
@@ -659,7 +667,9 @@ impl MetalScanner {
         bound[31] = 0x3f;
         let got = self.screen_range(header, start, count, &bound, 2, true)?;
         let fast = self.screen_range(header, start, count, &bound, 2, false)?;
-        let combos = self.rows.as_ref().unwrap().combos.as_ref().unwrap();
+        let rows = self.rows.as_ref().unwrap();
+        let combos = rows.combos.as_ref().unwrap();
+        let ranks = combos.ranks.view();
         let mut scratch = neb_pow::shares::ShareBuffers::new();
         let mut eligible = 0;
         let mut want = vec![];
@@ -670,7 +680,7 @@ impl MetalScanner {
             let key = blake3::hash(&h);
             let mut live = share_indices(key.as_bytes(), self.dataset.n())
                 .into_iter()
-                .map(|id| combos.host_ranks[id as usize])
+                .map(|id| ranks.get(id as usize))
                 .filter(|r| *r != u32::MAX);
             let selected = match (live.next(), live.next(), live.next()) {
                 (_, _, Some(_)) => false,
@@ -883,23 +893,8 @@ impl MetalScanner {
         if (!progressive && n == 0) || bytes > 4usize << 30 || bytes as u64 > self.device.max_buffer_length() {
             return Err("combination table exceeds the replay budget or is empty".into());
         }
-        let live_ids = shared_buffer(&self.device, n.max(1) * size_of::<u32>())?;
-        // SAFETY: this unpublished mapping has space for every live row, including the empty case.
-        let ids = unsafe { std::slice::from_raw_parts_mut(live_ids.contents().cast::<u32>(), n) };
-        let mut rank = vec![u32::MAX; rows.live.len()];
-        let live_samples = rows.live.iter().enumerate().filter_map(|(sample, &live)| live.then_some(sample));
-        for (r, sample) in live_samples.enumerate() {
-            ids[r] = sample as u32;
-            rank[sample] = r as u32;
-        }
-        let layout = metal_screen::PairTuning::production(self.compact_tickets, self.dataset.n()).ranks;
-        let mut rank_buffers = [None, None, None];
-        rank_buffers[layout as usize] = Some(layout.build(&self.device, &rank)?);
-        // The exhaustive combo-read benchmark uses the upstream 32-bit sentinel representation.
-        #[cfg(feature = "metal-bench")]
-        {
-            rank_buffers[0] = Some(metal_screen::RankLayout::Plain.build(&self.device, &rank)?);
-        }
+        let layout = PairTuning::production(self.compact_tickets, self.dataset.n()).ranks;
+        let ranks = ComboRanks::prepare(&self.device, &rows.live, n, layout)?;
         let values = shared_buffer(&self.device, bytes.max(32))?;
         let reuse = self.reuse_hint.take();
         let build_kind = if reuse.is_some() { 4 } else { 2 };
@@ -913,8 +908,13 @@ impl MetalScanner {
                 p
             }
         };
-        let (active_outputs, support) =
-            turnover_tables(&self.device, rows, ids, self.pair_style.uses_output_mask(), self.recover_triples)?;
+        let (active_outputs, support) = turnover_tables(
+            &self.device,
+            rows,
+            ranks.live_ids(),
+            self.pair_style.uses_output_mask(),
+            self.recover_triples,
+        )?;
         let global_pair_rate = (n != 0 && pairs == complete_pairs).then(|| {
             // The 16 samples are drawn with replacement. Sum the probabilities of zero, one and two live draws.
             let live = n as f64 / rows.live.len() as f64;
@@ -927,13 +927,11 @@ impl MetalScanner {
             global_pair_rate,
             global_capacity_floor: 0,
             global_qualified: false,
-            rank_buffers,
+            ranks,
             values,
-            ids: live_ids,
             pair_builder,
             active_outputs,
             support,
-            host_ranks: rank,
             args: [0, 0, pairs as u32],
             last_slice: std::time::Instant::now(),
             slice_delay: std::time::Duration::ZERO,
@@ -990,6 +988,27 @@ impl MetalScanner {
         };
         screen.use_global_compaction(&self.device, capacity)
     }
+    pub fn qualify_global_replay(
+        &mut self,
+        model: &Model,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+    ) -> Result<u32, String> {
+        self.use_global_compaction(None)?;
+        let capacity = self.screen.as_mut().unwrap().qualify_global_replay(
+            &self.queue,
+            self.rows.as_mut().ok_or("missing model")?,
+            self.dataset.n(),
+            header,
+            start,
+            count,
+        )?;
+        self.audit_screen(model, header, start, PROBE_CAP)?;
+        self.use_global_compaction(Some(PROBE_CAP))?;
+        self.audit_screen(model, header, start, PROBE_CAP)?;
+        Ok(capacity)
+    }
     pub fn compile_global_compaction() -> Result<(), String> {
         let device = Device::system_default().ok_or("macOS did not expose a Metal device")?;
         for (compact, rows) in [(false, 13_404), (true, 7_089)] {
@@ -1018,7 +1037,7 @@ impl MetalScanner {
         Ok(PairScreenVariant { pipeline, mode, tuning })
     }
     pub fn compile_rank_tuning(&self, id: u8) -> Result<PairScreenVariant, String> {
-        use metal_screen::{PairTuning, RankLayout, Screen};
+        use metal_screen::Screen;
         let threads = *[128, 64, 256].get((id / 3) as usize).ok_or("invalid tuning id")?;
         let ranks = [RankLayout::Plain, RankLayout::Tagged32, RankLayout::Tagged16][(id % 3) as usize];
         let tuning = PairTuning { ranks, threads, deferred_diagonals: true };
@@ -1221,12 +1240,13 @@ impl Scanner for MetalScanner {
         {
             // SAFETY: the previous shared mapping is immutable until the old row buffer is replaced below.
             let previous_data = unsafe { std::slice::from_raw_parts(previous.buffer.contents().cast::<u8>(), len) };
+            let old_ranks = old.ranks.view();
             let mut same = 0;
             for (i, (dst, src)) in
                 previous_data.as_chunks::<STRIDE>().0.iter().zip(data.chunks_exact(stride)).enumerate()
             {
                 if live.get(i) == Some(&true) {
-                    let rank = old.host_ranks[i];
+                    let rank = old_ranks.get(i);
                     let unchanged = rank != u32::MAX && dst[..ROW] == src[..ROW];
                     same += usize::from(unchanged);
                     remap.push(if unchanged { rank } else { u32::MAX });

@@ -482,6 +482,7 @@ dependencies = [
  "neb-pow",
  "neb-sky",
  "neb-wallet",
+ "neb-work",
  "objc",
 ]
 
