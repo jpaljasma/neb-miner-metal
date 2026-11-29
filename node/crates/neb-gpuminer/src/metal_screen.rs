@@ -516,6 +516,30 @@ impl Screen {
         self.scan_batch(queue, rows, n, header, start, count, bound, arity, check, recover, path, ticket_capacity)
     }
 
+    #[cfg(feature = "metal-bench")]
+    pub(super) fn qualify_global_replay(
+        &mut self,
+        queue: &CommandQueue,
+        rows: &mut ModelRows,
+        n: u32,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+    ) -> Result<u32, String> {
+        let capacity = rows
+            .combos
+            .as_ref()
+            .and_then(|tables| tables.global_pair_rate)
+            .map_or(0, |rate| productive_ticket_capacity(count, rate, 0));
+        if count < MINING_SCREEN_CAP || start.checked_add(count - 1).is_none() || capacity == 0 {
+            return Err("production would use direct screening for this model and range".into());
+        }
+        if !self.qualify_global(queue, rows, n, header, start)? {
+            return Err("two-pass qualification found no hits".into());
+        }
+        Ok(capacity)
+    }
+
     fn qualify_global(
         &mut self,
         queue: &CommandQueue,

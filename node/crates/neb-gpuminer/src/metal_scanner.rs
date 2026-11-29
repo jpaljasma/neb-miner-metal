@@ -988,6 +988,27 @@ impl MetalScanner {
         };
         screen.use_global_compaction(&self.device, capacity)
     }
+    pub fn qualify_global_replay(
+        &mut self,
+        model: &Model,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+    ) -> Result<u32, String> {
+        self.use_global_compaction(None)?;
+        let capacity = self.screen.as_mut().unwrap().qualify_global_replay(
+            &self.queue,
+            self.rows.as_mut().ok_or("missing model")?,
+            self.dataset.n(),
+            header,
+            start,
+            count,
+        )?;
+        self.audit_screen(model, header, start, PROBE_CAP)?;
+        self.use_global_compaction(Some(PROBE_CAP))?;
+        self.audit_screen(model, header, start, PROBE_CAP)?;
+        Ok(capacity)
+    }
     pub fn compile_global_compaction() -> Result<(), String> {
         let device = Device::system_default().ok_or("macOS did not expose a Metal device")?;
         for (compact, rows) in [(false, 13_404), (true, 7_089)] {

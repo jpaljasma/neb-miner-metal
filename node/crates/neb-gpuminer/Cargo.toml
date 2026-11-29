@@ -65,6 +65,7 @@ blake3 = "1"
 cc = "1"
 
 [dev-dependencies]
+neb-work = { path = "../neb-work" }
 neb-wallet = { path = "../neb-wallet" }
 neb-chain = { path = "../neb-chain" }
 neb-node = { path = "../neb-node" }

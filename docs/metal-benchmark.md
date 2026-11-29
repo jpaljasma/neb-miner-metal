@@ -78,3 +78,25 @@ The comparison above was repeated with the newer miner. Both release builds ran 
 | TESS | 676,496 | 4,989 | 135.6× | 164.195 ms | 0.003 ms |
 
 Model setup times the first call to `set_weights` after engine construction. The speedup compares subsequent exhaustive scans. The live pool measurements in the README use selective mining on trained models and include job turnover.
+
+## Replay a captured pool job
+
+Build the `metal_selected` release example with the `metal-bench` feature.
+The optional job export contains private pool material. Keep it under an
+ignored directory such as `build/` and share the resulting timing CSV only.
+
+```sh
+python3 tools/capture_metal_models.py --pool "$POOL_URL" --worker replay --slot 0 --with-job build/replay
+node/target/release/examples/metal_selected build/neb-datasets.bin build/replay twopass-captured 0 96 0
+node/target/release/examples/metal_selected build/neb-datasets.bin build/replay twopass-captured 0 96 2147483648
+```
+
+Use slot 0 for Kepler or slot 1 for TESS. The last two arguments set an even
+number of measured blocks and the first nonce. Each block uses a separate
+range on the same header and alternates which scanner runs first. Mask 0 is
+direct and mask 1 is two-pass. Both use the same sparse replay target and
+must return identical evaluated counts and hit nonces. A production scratch
+overflow stops the replay. The capture tool creates the job and its matching
+weights in a fresh directory with owner-only access. For an existing
+80-byte header, put it in `slot-0.header` or `slot-1.header` beside the
+matching weights. The replay uses that header if present.
