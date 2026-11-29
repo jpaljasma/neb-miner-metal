@@ -246,6 +246,7 @@ fn turnover_tables(
 }
 
 struct Combos {
+    split_diagonal: bool,
     rank_buffers: [Option<Buffer>; 3],
     values: Buffer,
     args: [u32; 3], // ready pairs, ready triple prefix, allocated pairs
@@ -900,6 +901,8 @@ impl MetalScanner {
         let (active_outputs, support) =
             turnover_tables(&self.device, rows, ids, self.pair_style.uses_output_mask(), self.recover_triples)?;
         rows.combos = Some(Combos {
+            // The two-word exit won in this Kepler density band; denser models favored four-word checks.
+            split_diagonal: !self.compact_tickets && 3 * n >= rows.live.len() && 8 * n <= 3 * rows.live.len(),
             rank_buffers,
             values,
             ids: live_ids,
@@ -1081,6 +1084,10 @@ impl Scanner for MetalScanner {
     fn capacity(&self) -> u32 {
         self.keys.len() as u32
     }
+    fn parallel_reference_audit(&self) -> bool {
+        self.use_screen
+    }
+
     fn audit_batches(&self) -> u64 {
         if self.use_screen {
             crate::AUDIT_BATCHES / u64::from(self.mining_capacity() / SCREEN_CAP)

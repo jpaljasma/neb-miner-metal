@@ -248,3 +248,30 @@ Exhaustive mining evaluates every nonce. On one recorded Kepler job with 8,977 l
 The 37-arm sweep tested group width, scalar/vector factor loads, compile-time loop width and Rust host preparation. A follow-up covered an all-live control, 12% and 25% idle mixtures, and the recorded job. In three matched replays through the production work-service binary on that job, throughput rose from 0.910–0.916 to 1.049–1.061 MH/s (+15.26–15.89%). Exact ticket checks include repeated samples and the end of the nonce space.
 
 Build the `metal_selected` and `metal_factorial` release examples with the `metal-bench` feature. Run `metal_selected DATASET MODEL_DIR parallelism` for matched dispatch size, evaluated tickets, GPU time and latency. Run `metal_factorial DATASET MODEL_DIR exhaustive` for the full and vector-loaded exhaustive comparison, or `exhaustive-confirm 1` on a fresh capture. Use the same models, headers and nonce ranges for each arm.
+
+## Kepler audits and final ChaCha8 diagonals
+
+The selective Kepler worker can compute the next midpoint audit ticket on a CPU thread while Metal scans the same batch. The scanner still checks the exact ticket before it counts the batch. It uses the synchronous reference calculation if the helper is unavailable or the audit cadence changes during the scan. Each outgoing share also receives its usual CPU verification.
+
+Two separate eight-arm factorials tested six ideas on three recorded Kepler models. Each model supplied 48 matched 16,777,216-nonce blocks per grid, with the execution order rotated and reversed. Every combination produced the same completed-ticket count and share set as its control. Further precomputing the BLAKE3 header, grouping two final ChaCha diagonals before checking eligibility, and replacing the rank array with a bitmap and prefix counts yielded no winning combination on all three models. The changes were local adaptations of the [BLAKE3 specification](https://raw.githubusercontent.com/BLAKE3-team/BLAKE3-specs/master/blake3.pdf), [Bernstein’s ChaCha paper](https://cr.yp.to/chacha/chacha-20080128.pdf) and [Vigna’s work on rank queries](https://vigna.di.unimi.it/ftp/papers/Broadword.pdf).
+
+The second factorial tested native vector rotates, an earlier eligibility check within each final diagonal, and a compiler limit of 128 threads per group. The early check can read two final sample indices before calculating the other two. By itself it changed kernel throughput by **+1.59%, −0.92%, and +1.10%** on A, B, and C. This build selects a separately compiled kernel for Kepler models with one-third to three-eighths of rows live, the band tested on A and C. B keeps the standard kernel. Checking the model’s density inside the shader cost roughly 4% in the worker replays. [Apple’s Metal compiler tuning guidance](https://developer.apple.com/videos/play/wwdc2023/10127/)
+
+| Kepler job | Installed release MH/s | Parallel audit MH/s | Parallel audit with model-selected kernel MH/s | Completed tickets per run |
+| --- | ---: | ---: | ---: | ---: |
+| A | 58.33 | 70.51 | 71.29 | 1,014,754,369 |
+| B | 11.32 | 14.79 | 14.78 | 153,767,104 |
+| C | 54.11 | 65.82 | 66.44 | 932,768,801 |
+
+The M1 Max replay drove the release binary from commit `787fba6` and the candidates through their normal work-service socket. Two headers warmed the progressive pair table. The following five headers contributed all 21,474,836,480 screened nonces in each scored run. The table divides completed tickets by elapsed wall time. The windows lasted 10–18 seconds. Per job, every binary returned identical counts and CPU-confirmed share nonces, with zero verifier mismatches or fallbacks. On a fourth model held out from kernel selection, the separate pipeline raised throughput from **65.97 to 66.57 MH/s** over the audit-only worker. These rates describe fixed-model replays. The 30-minute pool results in the README measure a different job mix.
+
+## Sustained same-job Kepler replay
+
+A longer, uninterrupted replay of Kepler job A compared the installed release with the candidate on a fresh header seed. After two warm-up headers, each binary screened 36 complete nonce ranges (154,618,822,656 nonces), counted **7,306,629,198 completed tickets**, and returned the same 88 CPU-verified share nonces. Both reported zero mismatches and zero fallbacks.
+
+| Kepler A, warmed | Wall time | Sustained MH/s | Best five-second MH/s | Final ~30 seconds MH/s |
+| --- | ---: | ---: | ---: | ---: |
+| Installed release | 123.87 s | 58.99 | 59.93 | 59.76 |
+| Parallel audit and model-selected kernel | 102.06 s | 71.59 | 72.01 | 71.58 |
+
+The candidate averaged **21.4% more completed tickets per second**. It ran first-half work 22.0% faster and second-half work 20.8% faster. The release ran first and the candidate second on one M1 Max. The final-window rates use the six most recent complete telemetry intervals in each run.
