@@ -129,6 +129,15 @@ pub fn sample_grad(model: &Model, x: &[u8], label: u8, g: &mut [i32], fac: Optio
     }
 }
 
+/// Write linear factors directly into a packed row and fill convolution gradients in model order.
+/// When the output error is zero, return false and leave the convolution scratch unchanged.
+pub fn sample_grad_packed(model: &Model, x: &[u8], label: u8, g: &mut [i32], factors: &mut [u8]) -> bool {
+    match &model.inner {
+        Inner::V1(_) => panic!("sample_grad_packed takes a v2 model"),
+        Inner::V2(arch, m) => v2::sample_grad_packed(m, *arch, x, label, g, factors),
+    }
+}
+
 /// Why a model step is refused. The C step is exact only while `|R + GS|` fits in an int32 without the value
 /// `-2^31` (its `tdiv` negates the sum); the consensus never leaves that domain (a block lists at most 256
 /// shares, so `|GS| <= 65536`), but the type makes the limit explicit instead of leaving it to the C code.
