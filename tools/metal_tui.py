@@ -18,6 +18,7 @@ import time
 import unicodedata
 
 from mac_thermals import Thermals, read_thermals
+from neb_price import PricePoller
 from solo_odds import chance_of_block, decode_target
 from suprnova_stats import PoolLogin, PoolPoller, official_pool
 
@@ -386,7 +387,24 @@ def footer_labels(thermals, gpu, cpu, available, pool_status=None):
     return next((h for h in hints if len(h) <= available), ""), ""
 
 
-def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_status=None):
+def price_label(quote, width, now):
+    if quote is None:
+        labels = ("NEB/USDT —",)
+    else:
+        amount = f"{quote.price:.4f}" if quote.price >= 0.001 else f"{quote.price:.4g}"
+        pair = f"NEB/USDT {amount}"
+        if quote.stale:
+            minutes = max(0, int((now - quote.fetched_at.timestamp()) / 60))
+            age = f" {minutes}m" if minutes else ""
+            labels = (f"{pair} · stale{age}", f"{amount} USDT · stale", "Quote stale")
+        elif quote.change is not None:
+            labels = (f"{pair}  {quote.change:+.2f}% 24h", pair, f"{amount} USDT")
+        else:
+            labels = (pair, f"{amount} USDT")
+    return next((label for label in labels if len(label) <= width), "")
+
+
+def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_status=None, quote=None):
     height, width = screen.getmaxyx()
     screen.erase()
     def put(y, x, value, style=0, length=None, *, footer_row=False):
@@ -413,7 +431,11 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     elif s.sky_threads == 0:
         sky = "SKY SEARCH  OFF"
     if width < 58 or height < 18:
-        put(0, 0, f"NEB · {status}", alert if stale else green)
+        status_text = f"NEB · {status}"
+        put(0, 0, status_text, alert if stale else green)
+        label = price_label(quote, width - len(status_text) - 3, now)
+        if label:
+            put(0, width - 1 - len(label), label, alert if quote and quote.stale else dim)
         for slot, model in enumerate(s.models):
             active = slot == active_slot
             marker = "*" if active else " "
@@ -433,6 +455,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         put(y, 1, line, green)
     telemetry_x = max(38, width-32)
     title_space = telemetry_x-23-1
+    put(0, telemetry_x, price_label(quote, width - telemetry_x - 1, now), alert if quote and quote.stale else dim)
     put(1, 23, "METAL  /  NEB", curses.A_BOLD, title_space)
     put(2, 23, s.worker, dim, title_space)
     put(3, 23, f"● {status}  ·  {s.transport}", alert if stale else green, title_space)
@@ -454,7 +477,9 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         detail = f"Next poll {remaining}s"
         if s.sky_activity["last_threads"]:
             detail += f" · last {s.sky_activity['last_threads']}T/{s.sky_activity['search_ms']}ms"
-        put(0, telemetry_x, detail, dim)
+        if len(detail) > title_space:
+            detail = f"Next poll {remaining}s"
+        put(0, 23, detail, dim, title_space)
     put(1, telemetry_x, f"GPU   {gpu}", dim)
     put(2, telemetry_x, f"CPU   {cpu}", dim)
     if sky:
@@ -518,6 +543,7 @@ def watch(screen, stream, pool_stats=None):
         colors=(curses.color_pair(1)|curses.A_BOLD,curses.color_pair(3),curses.color_pair(2))
     state=Session()
     sampler = HardwareSampler()
+    prices = PricePoller()
     opened_at = time.time()
     try:
         while True:
@@ -527,10 +553,11 @@ def watch(screen, stream, pool_stats=None):
             gpu, cpu, thermals = sampler.read(active, state.pid)
             login = state.pool_login(now, opened_at) if at_tail else None
             pool_status = pool_stats.read(login, now) if pool_stats else None
-            draw(screen, state, gpu, colors, now, cpu, thermals, pool_status)
+            draw(screen, state, gpu, colors, now, cpu, thermals, pool_status, prices.read())
             if screen.getch() in (ord("q"), ord("Q"), 27):
                 return
     finally:
+        prices.close()
         sampler.close()
 
 

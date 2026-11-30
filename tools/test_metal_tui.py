@@ -16,6 +16,30 @@ from suprnova_stats import PoolStatus
 
 
 class Dashboard(unittest.TestCase):
+    def test_quote_shares_the_header_with_status_and_sky_poll(self):
+        quote = SimpleNamespace(price=0.375, change=-12.5, stale=False, fetched_at=datetime.fromtimestamp(0, timezone.utc))
+        state = Session()
+        state.pid, state.status, state.last = 123, "Mining", 60
+        state.sky_activity = dict(phase="idle", wait_s=55, last_threads=1, search_ms=25,
+                                  utc="1970-01-01T00:01:00+00:00")
+        for width, height in ((140, 40), (80, 24), (58, 24), (40, 12)):
+            screen = Mock()
+            screen.getmaxyx.return_value = (height, width)
+            draw(screen, state, "80%", (1, 2, 3), 60, quote=quote)
+            top = sorted((x, val[:size]) for y, x, val, size, _ in
+                         (call.args for call in screen.addnstr.call_args_list) if y == 0 and val)
+            self.assertTrue(any("0.3750" in value for _, value in top))
+            for (left, val), (right, _) in zip(top, top[1:]):
+                self.assertLessEqual(left + cell_width(val), right)
+            if width >= 80:
+                self.assertTrue(any("-12.50% 24h" in value for _, value in top))
+                self.assertTrue(any("Next poll 55s" in value for _, value in top))
+        quote.stale = True
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        draw(screen, state, "80%", (1, 2, 3), 1200, quote=quote)
+        self.assertTrue(any("stale 20m" in c.args[2] and c.args[-1] == 3 for c in screen.addnstr.call_args_list))
+
     def test_display_units(self):
         self.assertEqual(compact_difficulty("2340000000"), "2.34G")
         self.assertEqual(compact_difficulty("1234567"), "1.23M")
