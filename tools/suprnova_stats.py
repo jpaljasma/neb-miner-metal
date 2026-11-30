@@ -15,7 +15,18 @@ from urllib.parse import urlsplit
 
 
 API_HOST = "neb.suprnova.cc"
-STRATUM_HOSTS = {API_HOST, *(f"stratum-{region}.suprnova.cc" for region in ("ca", "us", "uk", "apac", "eu2", "pl", "ru"))}
+# Region labels from Suprnova's NEB StartMining server list.
+STRATUM_REGIONS = {
+    API_HOST: "Germany",
+    "stratum-apac.suprnova.cc": "Singapore",
+    "stratum-ca.suprnova.cc": "Canada",
+    "stratum-us.suprnova.cc": "US-East / Florida",
+    "stratum-uk.suprnova.cc": "London",
+    "stratum-eu2.suprnova.cc": "Ukraine",
+    "stratum-pl.suprnova.cc": "Poland",
+    "stratum-ru.suprnova.cc": "Russia",
+}
+STRATUM_HOSTS = STRATUM_REGIONS.keys()
 POLL_SECONDS = 60
 SHARE_MAX_AGE = 300
 FUTURE_GRACE = 30
