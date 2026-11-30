@@ -232,6 +232,56 @@ class Dashboard(unittest.TestCase):
             state.update(dict(event=event, utc="2026-11-27T12:00:00+00:00", **details))
             self.assertEqual(state.transport, expected)
 
+    def test_header_follows_connected_socket_across_reconnects(self):
+        state = Session()
+        def event(name, conn=1, **fields):
+            state.update(dict(utc="2026-11-27T12:00:00+00:00", connection=conn, event=name, **fields))
+
+        def visible(size, now=None):
+            screen = Mock()
+            screen.getmaxyx.return_value = size
+            draw(screen, state, "80%", (1, 2, 3), state.last if now is None else now)
+            return "\n".join(c.args[2][:c.args[3]] for c in screen.addnstr.call_args_list)
+
+        primary = "stratum+tcp://primary.example:7804"
+        event("start", pool_endpoints=[primary])
+        event("pool_probe", endpoint=primary)
+        event("pool_connect_failed", endpoint=primary)
+        self.assertIsNone(state.pool_server)
+        event("pool_selected", endpoint=primary)
+        event("tcp_connected")
+        event("job", slot=1, height=11)
+        for size in ((40, 140), (24, 80), (18, 58), (12, 40)):
+            with self.subTest(size=size):
+                self.assertIn("primary.example:7804", visible(size))
+        self.assertNotIn("primary.example", visible((24, 80), state.last + 21))
+        event("reconnect")
+        self.assertIsNone(state.pool_server)
+        event("pool_probe", 2, endpoint=primary)
+        self.assertIsNone(state.pool_server)
+        event("pool_selected", 2, endpoint="stratum+ssl://[2001:db8::1]:7806")
+        event("tls_connected", 2, tls="TLSv1.3")
+        self.assertIn("[2001:db8::1]:7806", visible((24, 80)))
+        self.assertNotIn("primary.example", visible((24, 80)))
+        event("summary", 2)
+        self.assertIsNone(state.pool_server)
+        event("pool_selected", 3, endpoint="stratum+tcp://neb.suprnova.cc:7804")
+        event("tcp_connected", 3)
+        self.assertIn("neb.suprnova.cc:7804 (Germany)", visible((24, 80)))
+
+    def test_malformed_endpoint_is_hidden_and_long_host_keeps_port(self):
+        state = Session()
+        def select(endpoint):
+            state.update(dict(utc="2026-11-27T12:00:00+00:00", event="pool_selected", endpoint=endpoint))
+        for invalid in (None, "stratum+tcp://user:secret@example.net:7804", "garbage"):
+            select(invalid)
+            self.assertIsNone(state.pool_server)
+        select("stratum+tcp://" + "a"*40 + ".example:7804")
+        screen = Mock()
+        screen.getmaxyx.return_value = (12, 40)
+        draw(screen, state, "80%", (1, 2, 3), state.last)
+        self.assertTrue(any(c.args[2][:c.args[3]].endswith("…:7804") for c in screen.addnstr.call_args_list))
+
     def test_slot_rate_peak_and_replies_stay_with_original_model(self):
         s=Session()
         def add(event,**kw):

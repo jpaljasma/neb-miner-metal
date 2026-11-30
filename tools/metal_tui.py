@@ -18,9 +18,10 @@ import time
 import unicodedata
 
 from mac_thermals import Thermals, read_thermals
+from metal_pool_endpoints import endpoint_url
 from neb_price import PricePoller
 from solo_odds import chance_of_block, decode_target
-from suprnova_stats import PoolLogin, PoolPoller, official_pool
+from suprnova_stats import PoolLogin, PoolPoller, STRATUM_REGIONS, official_pool
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGO = ("            █", "            █", "█▀▀▄ ▄▀▀█▀▀ █▀▀█", "█  █ █▀▀▀▀▀ █  █", "▀  ▀ ▀▀▀▀▀▀ ▀▀▀▀")
@@ -97,6 +98,7 @@ class Session:
     def __init__(self):
         self.status = "Waiting"
         self.worker = self.transport = self.difficulty = "—"
+        self.pool_server = None
         self.slot = None
         self.last = 0
         self.models = [ModelStats() for _ in SLOTS]
@@ -116,6 +118,8 @@ class Session:
         conn = r.get("connection", 0)
         if conn != self.conn:
             self.authorized_at = self.last_work = None
+            self.pool_server = None
+            self.transport = "—"
             self.slot = None
             self.previous.clear()
             self.sent_at.clear()
@@ -129,15 +133,26 @@ class Session:
         label = SLOTS[slot] if model else "Unknown model"
         message = None
         if name == "start":
+            self.pool_server = None
             self.pool_worker = r.get("worker")
             self.authorized_at = self.last_work = None
             self.worker = self.pool_worker or "unnamed"
             self.sky_threads = r.get("sky_threads", 0)
+        elif name == "pool_selected":
+            # The adapter emits this only after opening the mining socket.
+            endpoint = r.get("endpoint")
+            try:
+                self.pool_server = endpoint_url(endpoint).netloc if isinstance(endpoint, str) else None
+            except ValueError:
+                self.pool_server = None
+        elif name in ("pool_authorization_refused", "pool_selection_failed"):
+            self.pool_server = None
         elif name == "miner_started":
             self.pid = r.get("pid")
             self.sky_sample = self.sky_activity = None
             self.sky_events = False
         elif name == "miner_reaped":
+            self.pool_server = None
             self.pid = self.sky_activity = None
             self.slot = None
             self.authorized_at = self.last_work = None
@@ -219,6 +234,7 @@ class Session:
                     self.models[int(fields[3])].engine = fields[4]
                     message = f"{SLOTS[int(fields[3])]} · {fields[4]}"
         elif name in ("paused", "reconnect", "error", "mining_deadline", "summary"):
+            self.pool_server = None
             self.authorized_at = self.last_work = None
             self.status = str(r.get("outcome", name)).capitalize()
             message = self.status
@@ -404,6 +420,20 @@ def price_label(quote, width, now):
     return next((label for label in labels if len(label) <= width), "")
 
 
+def server_label(server, width):
+    host, _, port = server.rpartition(":")
+    region = STRATUM_REGIONS.get(host)
+    if region and len(server) + len(region) + 3 <= width:
+        return f"{server} ({region})"
+    if len(server) <= width:
+        return server
+    # Preserve the port at the right edge even for long DNS names or IPv6.
+    keep = width - len(port) - 2
+    if keep < 1:
+        return ""
+    return f"{host[:keep]}…:{port}"
+
+
 def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_status=None, quote=None):
     height, width = screen.getmaxyx()
     screen.erase()
@@ -423,6 +453,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     stale = s.status == "Mining" and now - s.last > 20
     status = "No recent data" if stale else s.status
     active_slot = s.slot if status == "Mining" else None
+    server = s.pool_server if not stale else None
     sky = None
     if s.sky_threads:
         unit = "thread" if s.sky_threads == 1 else "threads"
@@ -442,12 +473,15 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             title = f"{marker}{SLOTS[slot]:6}"
             put(slot + 1, 0, title, green if active else dim)
             put(slot + 1, len(title), f" {mh(model.last_rate):>12}  {model.accepted} ok  {model.rejected} rej")
-        put(3, 0, f"GPU   {gpu}", dim)
-        put(4, 0, f"CPU   {cpu}", dim)
+        hardware_y = 3
+        if server:
+            put(3, 0, server_label(server, width-1), dim)
+            hardware_y += 1
+        put(hardware_y, 0, f"GPU   {gpu}", dim)
+        put(hardware_y+1, 0, f"CPU   {cpu}", dim)
         if sky:
-            put(5, 0, sky, green if s.sky_threads else dim)
-        if height > 7:
-            put(6, 0, s.solo_advisory(now, width - 1), dim)
+            put(hardware_y+2, 0, sky, green if s.sky_threads else dim)
+        put(hardware_y+3, 0, s.solo_advisory(now, width - 1), dim)
         footer()
         screen.refresh()
         return
@@ -458,19 +492,28 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     put(0, telemetry_x, price_label(quote, width - telemetry_x - 1, now), alert if quote and quote.stale else dim)
     put(1, 23, "METAL  /  NEB", curses.A_BOLD, title_space)
     put(2, 23, s.worker, dim, title_space)
-    put(3, 23, f"● {status}  ·  {s.transport}", alert if stale else green, title_space)
+    connection = f"● {status}  ·  {s.transport}"
+    panel_y = 5
+    if server:
+        remaining = title_space - cell_width(connection) - 3
+        if cell_width(server) <= remaining:
+            connection += " · " + server_label(server, remaining)
+        else:
+            put(panel_y, 2, "Server  " + server_label(server, width-11), dim)
+            panel_y += 1
+    put(3, 23, connection, alert if stale else green, title_space)
     if s.last:
         stamp = datetime.fromtimestamp(s.last).strftime("%H:%M:%S")
         prefix = "Last event " if title_space >= 32 else ""
         put(4, 23, f"{prefix}{stamp} · {max(0, int(now-s.last))}s ago", dim, title_space)
     def panel(x, w, title, rows, *, active):
-        put(5, x, "╭─ "+title+" "+"─"*max(0,w-len(title)-5)+"╮", green if active else dim, w)
-        for y, (k,v) in enumerate(rows, 6):
+        put(panel_y, x, "╭─ "+title+" "+"─"*max(0,w-len(title)-5)+"╮", green if active else dim, w)
+        for y, (k,v) in enumerate(rows, panel_y + 1):
             put(y,x,"│",dim)
             put(y,x+2,k,dim,11)
             put(y,x+14,v,curses.A_BOLD,w-16)
             put(y,x+w-1,"│",dim)
-        put(6+len(rows), x, "╰"+"─"*(w-2)+"╯", dim,w)
+        put(panel_y+1+len(rows), x, "╰"+"─"*(w-2)+"╯", dim,w)
     if s.sky_activity and s.sky_activity["phase"] in ("idle", "backoff") and s.pid and status == "Mining":
         elapsed = max(0, now - datetime.fromisoformat(s.sky_activity["utc"]).timestamp())
         remaining = max(0, s.sky_activity["wait_s"] - int(elapsed))
@@ -514,11 +557,11 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             ("LAST ENGINE", model.engine),
             ("CANDIDATES", model.candidates),
             ("UNCONFIRMED", model.unconfirmed),
-        ][:height - 9]
+        ][:height - panel_y - 4]
         panel(0 if i == 0 else left + 1, left if i == 0 else panel_width - left - 1,
               f"{SLOTS[i].upper()}  {state}", rows, active=active)
-    put(7 + len(rows), 2, s.solo_advisory(now, width - 3), dim)
-    activity=9+len(rows)
+    put(panel_y + 2 + len(rows), 2, s.solo_advisory(now, width - 3), dim)
+    activity=panel_y+4+len(rows)
     if height>=activity+3:
         put(activity,2,"RECENT ACTIVITY",green)
         for j,(ts,name,msg) in enumerate(reversed(s.recent)):
