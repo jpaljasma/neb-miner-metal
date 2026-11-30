@@ -106,13 +106,31 @@ node/target/release/neb-miner-metal --dataset build/neb-datasets.bin --benchmark
 
 ## Mine with Suprnova
 
-With Python 3 installed, save your NEB payout address in `.neb-payout-address` and your Suprnova pool URL in `.neb-pool-url`, each on one line in the repository root. Use `stratum+tcp://` for plain TCP or `stratum+ssl://` for TLS, with the corresponding port from the pool guide. Git ignores both files. [Suprnova pool setup](https://neb.suprnova.cc/StartMining.html)
+Save your NEB payout address in `.neb-payout-address` in the repository root. The Python 3 launcher defaults to Suprnova’s eight PPLNS regions on TCP port 7804. It probes the candidates when connecting and keeps the selected connection until it ends. [Suprnova pool setup](https://neb.suprnova.cc/StartMining.html)
 
 ```sh
 ./start-neb.command
 ```
 
 The launcher opens a 24-hour pool worker and its dashboard in separate Terminal windows. Press **q** to close the dashboard. Press **Control-C** in the worker window to stop mining.
+
+Use one `--pool URL` to pin a region, or repeat it to supply the candidates in tie-break order. For persistent settings, put one URL per line in the ignored `.neb-pool-url` file. A single official URL in that file selects all regions on its transport and port. Several URLs select just those servers. PPLNS uses 7804 (TCP) or 7806 (TLS). SOLO uses 7805 (TCP) or 7807 (TLS). A candidate list must use one transport and a consistent Suprnova payout mode.
+
+| `--pool-strategy` | How the adapter ranks reachable candidates |
+|---|---|
+| `LowestTCPLatency` (default) | Time to open a TCP connection. |
+| `LowestStratumLatency` | Time for an established connection to return a valid NEB subscription response. |
+| `LeastBusy` | Recent connection failures, then subscription response time above the measured TCP connection time. This estimates responsiveness. Suprnova does not publish a load counter for each region. |
+
+```sh
+./start-neb.command --pool-strategy LowestStratumLatency \
+  --pool stratum+tcp://stratum-ca.suprnova.cc:7804 \
+  --pool stratum+tcp://stratum-us.suprnova.cc:7804
+```
+
+The dashboard estimates the chance of finding at least one solo block over 24 hours at the current **network** target and the worker’s observed tickets per wall-clock second. It waits for two minutes of history and ten active seconds on each model. Below a 50% chance it advises PPLNS. At or above 50% it labels SOLO a viable lottery. This display never changes the payout mode. [NEB block targets](spec/node.md#41-header-80-bytes-fixed-by-the-proof-of-work)
+
+To trace TESS share delivery on a new session, pass `--trace-tess-shares`. The session report shows how much time verified hits spend on the Mac before the adapter queues them to the pool. [Timing definitions and replay](docs/metal-pool-tuning.md#tess-share-verification-and-delivery)
 
 After a disconnect the pool worker reconnects with a randomized delay. Repeated failures increase the delay from 1–2 seconds to at most 32 seconds. An accepted share resets it. Shares whose replies were lost are logged as unconfirmed.
 

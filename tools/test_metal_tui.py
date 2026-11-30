@@ -134,6 +134,48 @@ class Dashboard(unittest.TestCase):
         self.assertIsNone(state.pool_login(1002, 983))
 
 
+    def test_solo_advice_uses_wall_rate_and_latest_target_across_reconnects(self):
+        state = Session()
+
+        def event(name, at, conn=1, **fields):
+            stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+            state.update(dict(event=name, utc=stamp, connection=conn, **fields))
+
+        event("job", 1001, slot=0, height=100, nbits="bc800000", difficulty="100")
+        event("slot_sample", 1012, slot=0, evaluated=3_000_000_000, work_ns=10_000_000_000)
+        event("job", 1013, slot=1, height=101, nbits="bc800000", difficulty="1")
+        event("slot_sample", 1020, slot=1, evaluated=2_000_000_000, work_ns=5_000_000_000)
+        event("slot_sample", 1100, slot=1, evaluated=4_000_000_000, work_ns=10_000_000_000)
+        self.assertIn("collecting", state.solo_advisory(1100))
+        event("slot_sample", 1121, slot=1, evaluated=9_000_000_000, work_ns=20_000_000_000)
+        self.assertEqual(state.solo_advisory(1121), "Solo 24h est. 21.8% · PPLNS advised")
+
+        for width in (22, 58, 100):
+            with self.subTest(width=width):
+                screen = Mock()
+                screen.getmaxyx.return_value = (18, width)
+                draw(screen, state, "—", (1, 2, 3), 1121, pool_status=PoolStatus("PPLNS"))
+                writes = [(y, x, text[:n]) for y, x, text, n, _ in
+                          (call.args for call in screen.addnstr.call_args_list)]
+                self.assertTrue(any(y < 17 and "21.8%" in text and "PPLNS" in text for y, _, text in writes))
+                self.assertTrue(any(y == 17 and "PPLNS" in text and "21.8%" not in text for y, _, text in writes))
+        self.assertIn("awaiting live job", state.solo_advisory(1141))
+        event("slot_final", 1121, slot=1, evaluated=9_000_000_000, work_ns=20_000_000_000)
+        event("reconnect", 1122)
+        self.assertIn("awaiting live job", state.solo_advisory(1122))
+
+        event("job", 1150, conn=2, slot=1, height=103, nbits="bc800000")
+        self.assertIn("collecting", state.solo_advisory(1150))
+        event("slot_sample", 1240, conn=2, slot=1, evaluated="bad", work_ns=1)
+        event("slot_sample", 1241, conn=2, slot=1, evaluated=12_000_000_000, work_ns=20_000_000_000)
+        self.assertEqual(state.solo_advisory(1241), "Solo 24h est. 21.8% · PPLNS advised")
+        event("slot_sample", 1241, conn=2, slot=1, evaluated=12, work_ns=1)
+        self.assertEqual(state.solo_advisory(1241), "Solo 24h est. 21.8% · PPLNS advised")
+        event("job", 1242, conn=2, slot=0, height=104, nbits="bad")
+        self.assertIn("awaiting block target", state.solo_advisory(1242))
+        event("job", 1243, conn=2, slot=0, height=104, nbits="be800000")
+        self.assertEqual(state.solo_advisory(1243), "Solo 24h est. 62.6% · solo lottery viable")
+
     def test_slow_sensor_reader_leaves_the_viewer_responsive(self):
         entered, release = threading.Event(), threading.Event()
         measured = Thermals(83, 90, 55)

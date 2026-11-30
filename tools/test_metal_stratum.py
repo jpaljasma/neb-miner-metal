@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -16,7 +17,9 @@ import ssl
 import struct
 import sys
 import time
-from urllib.parse import urlsplit
+
+from metal_pool_endpoints import (DEFAULT_STRATEGY, MINER_AGENT, STRATEGIES, PoolSelector,
+                                  open_pool, pool_endpoints, subscription_extranonce, write_request as request)
 
 ROOT = Path(__file__).resolve().parents[1]
 U256_MAX = (1 << 256) - 1
@@ -28,6 +31,14 @@ JOB_TIMEOUT_S = 95
 
 class Reconnect(ConnectionError):
     """Transport or stale-work condition requiring a fresh subscription."""
+
+
+class LocalReconnect(Reconnect):
+    """A worker-side interruption or an intentionally exercised reconnect."""
+
+
+class AuthorizationRefused(RuntimeError):
+    """The selected endpoint refused the payout login."""
 
 
 class Pause(Exception):
@@ -45,6 +56,9 @@ class Monitor:
         self.counts = Counter()
         self.slots = Counter()
         self.attempts = {}
+        self.pool_selector = PoolSelector(pool_endpoints(getattr(args, "pool", None), getattr(args, "pool_template", None)),
+                                          getattr(args, "pool_strategy", DEFAULT_STRATEGY))
+        self.trace_tess_shares = getattr(args, "trace_tess_shares", False) and args.log is not None
         self.log = args.log.open("x", buffering=1) if args.log else None
 
     def event(self, event, **fields):
@@ -54,7 +68,8 @@ class Monitor:
         if self.log:
             self.log.write(json.dumps(record, allow_nan=False) + "\n")
         if event in {"authorized", "reconnect", "error", "summary", "first_job",
-                     "rejected", "unconfirmed", "unknown_method", "unexpected_response"}:
+                     "pool_selected", "pool_selection_failed", "rejected", "unconfirmed",
+                     "unknown_method", "unexpected_response"}:
             print(json.dumps(record), flush=True)
 
     def remaining(self):
@@ -73,6 +88,13 @@ class Monitor:
 async def miner_log(proc, monitor):
     while line := await proc.stderr.readline():
         msg = line.decode(errors="replace").strip()
+        if msg.startswith("tess share timing "):
+            timing = re.fullmatch(r"tess share timing ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)", msg)
+            if timing and getattr(monitor, "trace_tess_shares", False):
+                sequence, nonce, ready, verify_begin, verified = map(int, timing.groups())
+                monitor.event("tess_share_timing", sequence=sequence, nonce=nonce,
+                              ready_epoch_us=ready, verify_begin_us=verify_begin, verified_us=verified)
+            continue
         sample = re.fullmatch(r"(\d+) attempts/s, shares (\d+), accepted blocks (\d+), mismatches (\d+), fallbacks (\d+), attempts (\d+)", msg)
         final = re.fullmatch(r"final attempts (\d+), mismatches (\d+), fallbacks (\d+)", msg)
         slot = re.fullmatch(r"slot (sample|final) (\d+) evaluated (\d+) screened (\d+) work_ns (\d+)", msg)
@@ -168,33 +190,40 @@ def job_frame(serial, job, extranonce1, size, difficulty):
     return frame(2, payload)
 
 
-def request(writer, number, method, params):
-    writer.write((json.dumps(dict(id=number, method=method, params=params)) + "\n").encode())
-
-
 async def flush(writer, peer):
     try:
         await asyncio.wait_for(writer.drain(), WRITE_TIMEOUT_S)
     except asyncio.TimeoutError as error:
-        raise Reconnect(f"{peer} write timeout") from error
+        reconnect_error = Reconnect if peer == "pool" else LocalReconnect
+        raise reconnect_error(f"{peer} write timeout") from error
+    except OSError as error:
+        if peer == "pool":
+            raise
+        raise LocalReconnect("local miner write failed") from error
 
 
 async def read_miner(reader):
-    size, = struct.unpack("<I", await reader.readexactly(4))
-    if not 1 <= size <= 4096:
-        raise ValueError("invalid miner message size")
-    message = await reader.readexactly(size)
+    try:
+        size, = struct.unpack("<I", await reader.readexactly(4))
+        if not 1 <= size <= 4096:
+            raise ValueError("invalid miner message size")
+        message = await reader.readexactly(size)
+    except (OSError, asyncio.IncompleteReadError, ValueError) as error:
+        raise LocalReconnect("local miner read failed") from error
     return message[0], message[1:]
 
 
-async def session(pool, worker, login, monitor, hint_sink=None):
+async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=False):
     reader, writer = pool
     miner_in, miner_out = worker
-    kind, hello = await asyncio.wait_for(read_miner(miner_in), timeout=10)
+    try:
+        kind, hello = await asyncio.wait_for(read_miner(miner_in), timeout=10)
+    except asyncio.TimeoutError as error:
+        raise LocalReconnect("local miner greeting timed out") from error
     name = b"neb-miner-metal"
     if kind != 1 or hello != struct.pack("<HB", 1, len(name)) + name:
         raise RuntimeError("expected neb-miner-metal work-service greeting")
-    request(writer, 1, "mining.subscribe", ["neb-miner-metal/1.0.9"])
+    request(writer, 1, "mining.subscribe", [MINER_AGENT])
     pool_flush = asyncio.create_task(flush(writer, "pool"))
     miner_flush = None
     roll_id = None
@@ -258,7 +287,7 @@ async def session(pool, worker, login, monitor, hint_sink=None):
             monitor.started = time.monotonic()
             monitor.event("first_job")
         job_deadline = time.monotonic() + JOB_TIMEOUT_S
-        monitor.event("job", slot=job[11], height=job[9], clean=bool(job[8]) and not rolled,
+        monitor.event("job", slot=job[11], height=job[9], nbits=job[6], clean=bool(job[8]) and not rolled,
                       sequence=serial, rolled=rolled, difficulty=str(target_diff), notify_read_utc=received_utc)
 
     try:
@@ -321,17 +350,14 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                 method, params, number = msg.get("method"), msg.get("params"), msg.get("id")
                 if number == 1 and not method:
                     if msg.get("error"):
-                        raise RuntimeError("pool refused subscription")
-                    _, en1_text, en2_size = msg["result"]
-                    en1 = bytes.fromhex(en1_text)
-                    if len(en1) != 8 or en2_size != 8:
-                        raise ValueError("unexpected NEB extranonce size")
+                        raise Reconnect("pool refused subscription")
+                    en1, en2_size = subscription_extranonce(msg)
                     request(writer, 2, "mining.authorize", [login, "x"])
                     if pool_flush is None:
                         pool_flush = asyncio.create_task(flush(writer, "pool"))
                 elif number == 2 and not method:
                     if msg.get("result") is not True or msg.get("error"):
-                        raise RuntimeError("pool refused payout address")
+                        raise AuthorizationRefused("pool refused payout address")
                     authorized = True
                     monitor.event("authorized")
                 elif number in pending and not method:
@@ -345,7 +371,7 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                             return
                         if monitor.reconnect_test and not pending and time.monotonic()-monitor.started >= 60:
                             monitor.reconnect_test = False
-                            raise Reconnect("controlled disconnect after accepted share")
+                            raise LocalReconnect("controlled disconnect after accepted share")
                     else:
                         error = msg.get("error")
                         code = error[0] if isinstance(error, list) and error and type(error[0]) is int else None
@@ -422,9 +448,11 @@ async def session(pool, worker, login, monitor, hint_sink=None):
                         sent = time.monotonic()
                         request(writer, next_id, "mining.submit",
                                 [login, job_id, en2_hex, timestamp, f"{nonce:08x}"])
+                        timing = (dict(nonce=nonce, queued_epoch_us=time.time_ns() // 1000)
+                                  if share_timing and slot == 1 else {})
                         pending[next_id] = (slot, sent, job_id, job_diff)
                         monitor.event("submitted", slot=slot, request=next_id, sequence=local_id,
-                                      difficulty=str(job_diff), in_flight=len(pending))
+                                      difficulty=str(job_diff), in_flight=len(pending), **timing)
                         next_id += 1
                         pool_flush = asyncio.create_task(flush(writer, "pool"))
                     else:
@@ -452,20 +480,6 @@ async def session(pool, worker, login, monitor, hint_sink=None):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def open_pool(endpoint):
-    url = urlsplit(endpoint)
-    if (url.scheme not in ("stratum+ssl", "stratum+tcp") or not url.hostname or not url.port
-            or url.username is not None or url.password is not None or url.path or url.query or url.fragment):
-        raise ValueError("expected stratum+tcp://host:port or stratum+ssl://host:port")
-    options = {}
-    if url.scheme == "stratum+ssl":
-        ctx = ssl.create_default_context()
-        if not ctx.get_ca_certs() and Path("/etc/ssl/cert.pem").is_file():
-            ctx.load_verify_locations("/etc/ssl/cert.pem")
-        options = dict(ssl=ctx, server_hostname=url.hostname)
-    return await asyncio.wait_for(asyncio.open_connection(url.hostname, url.port, limit=262144, **options), 12)
-
-
 def sky_flags(args):
     flags = []
     for key in ("sky", "sky_threads", "sky_address", "sky_device"):
@@ -481,12 +495,7 @@ async def run(args, monitor):
         raise RuntimeError("invalid NEB address in local file")
     if args.worker:
         login += "." + args.worker
-    pool = await open_pool(args.pool)
-    tls = pool[1].get_extra_info("ssl_object")
-    if tls is None:
-        monitor.event("tcp_connected")
-    else:
-        monitor.event("tls_connected", tls=tls.version())
+    pool = await monitor.pool_selector.connect(monitor.event, dial=open_pool)
     connected = asyncio.get_running_loop().create_future()
 
     def connect(reader, writer):
@@ -498,12 +507,23 @@ async def run(args, monitor):
     proc = None
     log_reader = None
     try:
+        tls = pool[1].get_extra_info("ssl_object")
+        if tls is None:
+            monitor.event("tcp_connected")
+        else:
+            monitor.event("tls_connected", tls=tls.version())
         async with await asyncio.start_server(connect, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
+            share_timing = monitor.trace_tess_shares
+            env = os.environ.copy()
+            if share_timing:
+                env["NEB_TESS_SHARE_TIMING"] = "1"
+            else:
+                env.pop("NEB_TESS_SHARE_TIMING", None)
             proc = await asyncio.create_subprocess_exec(str(args.miner), "--dataset", str(args.dataset),
                 *(["--stratum-adapter"] if args.selective else []), *(["--tess-ahead"] if args.tess_ahead else []),
                 *sky_flags(args), "--node", f"127.0.0.1:{port}", stderr=asyncio.subprocess.PIPE,
-                stdin=asyncio.subprocess.PIPE if args.tess_ahead else None)
+                stdin=asyncio.subprocess.PIPE if args.tess_ahead else None, env=env)
             monitor.event("miner_started", pid=proc.pid)
             log_reader = asyncio.create_task(miner_log(proc, monitor))
             exited = asyncio.create_task(proc.wait())
@@ -512,19 +532,19 @@ async def run(args, monitor):
                 if exited.done():
                     raise RuntimeError(f"Metal miner exited before connecting (status {exited.result()})")
                 if not connected.done():
-                    raise TimeoutError("Metal miner did not connect")
+                    raise LocalReconnect("Metal miner did not connect")
                 worker = connected.result()
             finally:
                 exited.cancel()
                 await asyncio.gather(exited, return_exceptions=True)
         try:
-            active = asyncio.create_task(session(pool, worker, login, monitor, proc.stdin))
+            active = asyncio.create_task(session(pool, worker, login, monitor, proc.stdin, share_timing=share_timing))
             try:
                 done, _ = await asyncio.wait([log_reader, active], return_when=asyncio.FIRST_COMPLETED)
                 if log_reader in done and not active.done():
                     await log_reader
                     if monitor.remaining() > 0:
-                        raise ConnectionError("local miner ended")
+                        raise LocalReconnect("local miner ended")
                 await active
             finally:
                 active.cancel()
@@ -568,6 +588,8 @@ async def supervise(args, monitor):
             await run(args, monitor)
             return
         except Pause:
+            if monitor.counts["accepted"] > accepted:
+                monitor.pool_selector.accepted()
             start = time.monotonic()
             monitor.event("paused")
             try:
@@ -578,10 +600,20 @@ async def supervise(args, monitor):
             monitor.event("resuming", paused_s=round(monitor.paused_s, 2))
         except ssl.SSLCertVerificationError:
             raise
-        except (OSError, asyncio.IncompleteReadError) as error:
-            if not args.duration or isinstance(error, FileNotFoundError):
+        except AuthorizationRefused:
+            retry = monitor.pool_selector.authorization_refused()
+            monitor.event("pool_authorization_refused", endpoint=monitor.pool_selector.selected, retry=retry)
+            if not retry:
                 raise
-            failures = 1 if monitor.counts["accepted"] > accepted else min(failures + 1, 5)
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
+            if isinstance(error, FileNotFoundError) or (not args.duration and not monitor.pool_selector.can_failover):
+                raise
+            accepted_here = monitor.counts["accepted"] > accepted
+            if not isinstance(error, LocalReconnect):
+                monitor.pool_selector.failed(accepted=accepted_here)
+            elif accepted_here:
+                monitor.pool_selector.accepted()
+            failures = 1 if accepted_here else min(failures + 1, 5)
             available = monitor.remaining()
             if monitor.started is None:
                 available = min(available, max(0, startup_deadline - time.monotonic()))
@@ -596,13 +628,18 @@ def safe_error(error):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pool", required=True)
+    pools = parser.add_mutually_exclusive_group()
+    pools.add_argument("--pool", action="append", metavar="URL", help="explicit pool URL (repeat to enable selection)")
+    pools.add_argument("--pool-template", metavar="URL", help="expand an official Suprnova URL to every region")
+    parser.add_argument("--pool-strategy", choices=STRATEGIES, default=DEFAULT_STRATEGY,
+                        help="endpoint ranking (default: %(default)s; LeastBusy uses a responsiveness proxy)")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--duration", type=float, help="mine for this many seconds from first dispatched job")
     parser.add_argument("--selective", action="store_true", help="validate and select GPU sparse screening per model")
     parser.add_argument("--tess-ahead", action="store_true", help="prepare early TESS weights while Kepler is active")
     parser.add_argument("--worker", help="Suprnova worker suffix")
     parser.add_argument("--log", type=Path, help="new JSONL event log")
+    parser.add_argument("--trace-tess-shares", action="store_true", help="record local TESS share timings in --log")
     parser.add_argument("--test-reconnect", action="store_true", help="exercise one reconnect after a confirmed share")
     parser.add_argument("--pause-file", type=Path, help="disconnect and stop the GPU while this file exists")
     parser.add_argument("--address-file", type=Path, default=ROOT / ".neb-payout-address")
@@ -619,13 +656,20 @@ if __name__ == "__main__":
         parser.error("--sky requires an http:// URL")
     if args.tess_ahead and not args.selective:
         parser.error("--tess-ahead requires --selective")
+    if args.trace_tess_shares and args.log is None:
+        parser.error("--trace-tess-shares requires --log")
     if args.worker and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", args.worker):
         parser.error("invalid worker name")
     if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
         parser.error("duration must be positive")
-    monitor = Monitor(args)
+    try:
+        monitor = Monitor(args)
+    except ValueError as error:
+        parser.error(str(error))
     monitor.event("start", worker=args.worker, duration_s=args.duration,
-                  sky_threads=(args.sky_threads or 1) if args.sky else 0)
+                  sky_threads=(args.sky_threads or 1) if args.sky else 0,
+                  pool_endpoints=monitor.pool_selector.endpoints, pool_strategy=monitor.pool_selector.strategy,
+                  trace_tess_shares=monitor.trace_tess_shares)
     outcome = "failed"
     try:
         watchdog = args.timeout if not args.duration else args.duration + 60 + (3600 if args.pause_file else 0)

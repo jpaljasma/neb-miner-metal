@@ -376,6 +376,8 @@ pub fn spawn_worker_with_fallback(
         let mut requested_roll = None;
         let mut previous_mode = None;
         let mut confirmed = Vec::new();
+        let trace_tess = std::env::var_os("NEB_TESS_SHARE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let mut verify_offsets = Vec::new();
         // Replaces the scanner by the fallback and uploads `model` to it; false when that is impossible.
         let switch =
             |scanner: &mut Box<dyn Scanner>, fallback: &mut Option<Fallback>, model: &Model, why: &str| -> bool {
@@ -448,7 +450,7 @@ pub fn spawn_worker_with_fallback(
                 session.wait_for_job_change(Some(unit), Duration::from_millis(20));
                 continue;
             };
-            let evaluated = loop {
+            let (evaluated, ready_epoch_us) = loop {
                 let audit_nonce = start + count / 2;
                 let overlap = fallback.is_some()
                     && scanner.parallel_reference_audit()
@@ -469,11 +471,21 @@ pub fn spawn_worker_with_fallback(
                         return;
                     }
                 };
+                // Host observation of a completed scan. Pay timestamp costs only for TESS hits under tracing.
+                let timing = (trace_tess && unit.slot == 1 && !hits.is_empty()).then(|| {
+                    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                    (epoch.as_micros(), std::time::Instant::now())
+                });
                 confirmed.clear();
+                verify_offsets.clear();
                 let mut refused = 0u64;
                 for &nonce in hits.iter() {
+                    let begin_us = timing.map(|(_, ready)| ready.elapsed().as_micros());
                     let ticket = reference_ticket(&mut buffers, unit, &**dataset, nonce);
                     if unit.share_target.admits(&ticket) {
+                        if let (Some(begin), Some((_, ready))) = (begin_us, timing) {
+                            verify_offsets.push((begin, ready.elapsed().as_micros()));
+                        }
                         confirmed.push((nonce, ticket));
                     } else {
                         refused += 1;
@@ -497,7 +509,7 @@ pub fn spawn_worker_with_fallback(
                     }
                     continue; // scan the batch again with K0
                 }
-                break evaluated;
+                break (evaluated, timing.map(|(epoch, _)| epoch));
             };
             let mode = scanner.mining_mode().map(|m| (unit.slot, m));
             if previous_mode != mode {
@@ -520,6 +532,11 @@ pub fn spawn_worker_with_fallback(
                 reports.share(unit, nonce);
                 if unit.target.admits(&ticket) {
                     reports.solution(unit, nonce);
+                }
+            }
+            if let Some(epoch) = ready_epoch_us {
+                for ((nonce, _), (begin, end)) in confirmed.iter().zip(&verify_offsets) {
+                    eprintln!("tess share timing {} {nonce} {epoch} {begin} {end}", unit.job.id);
                 }
             }
         }
