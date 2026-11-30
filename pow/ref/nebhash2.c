@@ -233,9 +233,11 @@ static void backward_layer(const neb2_arch *A, const int8_t *wl, int32_t *gl, wo
     for (int o = 0; o < L->cout; o++) {
       const int32_t d = B->d[o];
       if (d == 0) continue;
-      int32_t *g = gl + (size_t)o * L->cin;
       const int8_t *w = wl + (size_t)o * L->cin;
-      for (int j = 0; j < L->cin; j++) g[j] += d * in[j];
+      if (gl) {
+        int32_t *g = gl + (size_t)o * L->cin;
+        for (int j = 0; j < L->cin; j++) g[j] += d * in[j];
+      }
       if (send)
         for (int j = 0; j < L->cin; j++) B->mm[j] += d * w[j];
     }
@@ -288,9 +290,19 @@ static void backward_layer(const neb2_arch *A, const int8_t *wl, int32_t *gl, wo
   }
 }
 
+enum gradient_mode { ADD_FULL, WRITE_FULL, WRITE_PACKED };
+
+static int convolution_weights(const neb2_arch *A) {
+  int end = 0;
+  for (int i = 0; i < A->nlayers; i++)
+    if (A->l[i].kind != NEB2_LINEAR) end = A->l[i].w_off + A->l[i].nw;
+  return end;
+}
+
 /* Accumulate one sample into g. A zero output error stays zero through every
  * backward layer. The forward pass still supplies inputs for the linear factors. */
-static int accumulate_sample(const neb2_arch *A, const neb2_model *m, work *W, const uint8_t *x, int label, int32_t *g) {
+static int accumulate_sample(const neb2_arch *A, const neb2_model *m, work *W, const uint8_t *x, int label, int32_t *g,
+                             enum gradient_mode mode) {
   for (int i = 0; i < A->nlayers; i++) {
     gather_input(A, W, i, x);
     forward_layer(A, m->w + A->l[i].w_off, W, i);
@@ -303,7 +315,16 @@ static int accumulate_sample(const neb2_arch *A, const neb2_model *m, work *W, c
     has_error |= W->b[last].e[o] != 0;
   }
   if (has_error) {
-    for (int i = last; i >= 0; i--) backward_layer(A, m->w + A->l[i].w_off, g + A->l[i].w_off, W, i);
+    if (mode != ADD_FULL) {
+      const int weights = mode == WRITE_PACKED ? convolution_weights(A) : A->nweights;
+      memset(g, 0, (size_t)weights * sizeof(int32_t));
+    }
+    for (int i = last; i >= 0; i--) {
+      const neb2_layer *L = &A->l[i];
+      /* Linear backward passes still send W^T d to their input layers. */
+      int32_t *gradient = mode == WRITE_PACKED && L->kind == NEB2_LINEAR ? NULL : g + L->w_off;
+      backward_layer(A, m->w + L->w_off, gradient, W, i);
+    }
   }
   return has_error;
 }
@@ -322,7 +343,7 @@ int neb2_share_eval(const neb2_model *m, const neb2_dataset *ds, const uint8_t k
   memset(g, 0, (size_t)A->nweights * sizeof(int32_t));
   for (int b = 0; b < NEB_NB; b++) {
     const int label = ds->get(ds->ctx, idx[b], x);
-    accumulate_sample(A, m, &W, x, label, g);
+    accumulate_sample(A, m, &W, x, label, g, ADD_FULL);
   }
   free(x);
   free(W.mem);
@@ -347,13 +368,14 @@ int neb2_share_eval(const neb2_model *m, const neb2_dataset *ds, const uint8_t k
   return 0;
 }
 
-int neb2_sample_grad(const neb2_model *m, const uint8_t *x, int label, int32_t *g, int8_t *fac) {
+static int sample_grad(const neb2_model *m, const uint8_t *x, int label, int32_t *g, int8_t *fac,
+                       enum gradient_mode mode) {
   const neb2_arch *A = neb2_arch_get(m->arch);
   if (!A) return -1;
   work W;
   if (work_alloc(A, &W) != 0) return -1;
-  memset(g, 0, (size_t)A->nweights * sizeof(int32_t));
-  const int has_error = accumulate_sample(A, m, &W, x, label, g);
+  const int has_error = accumulate_sample(A, m, &W, x, label, g, mode);
+  if (mode == WRITE_FULL && !has_error) memset(g, 0, (size_t)A->nweights * sizeof(int32_t));
   if (fac)
     for (int i = 0; i < A->nlayers; i++) {
       const neb2_layer *L = &A->l[i];
@@ -363,7 +385,15 @@ int neb2_sample_grad(const neb2_model *m, const uint8_t *x, int label, int32_t *
       fac += L->cin;
     }
   free(W.mem);
-  return 0;
+  return has_error;
+}
+
+int neb2_sample_grad(const neb2_model *m, const uint8_t *x, int label, int32_t *g, int8_t *fac) {
+  return sample_grad(m, x, label, g, fac, WRITE_FULL) < 0 ? -1 : 0;
+}
+
+int neb2_sample_grad_packed(const neb2_model *m, const uint8_t *x, int label, int32_t *g, int8_t *fac) {
+  return sample_grad(m, x, label, g, fac, WRITE_PACKED);
 }
 
 void neb2_model_apply(neb2_model *m, const int32_t *gs) {

@@ -1,0 +1,9 @@
+phase,slot,control,blocks,tickets_per_arm,baseline_mhs,slab_mhs,gain_pct,lower95,upper95
+selection,Kepler,integer,48,786432,1.08343,2.07168,91.25,89.49,93.12
+selection,Kepler,scalar FP16,48,786432,1.26384,2.07168,63.93,61.65,66.1
+selection,TESS,integer,48,786432,1.41267,2.3983,69.82,68.92,70.76
+selection,TESS,scalar FP16,48,786432,1.56685,2.3983,53.09,51.76,54.56
+confirmation,Kepler,integer,96,1572864,1.28183,2.14319,67.24,65.75,68.62
+confirmation,Kepler,scalar FP16,96,1572864,1.4831,2.14319,44.55,43.69,45.33
+confirmation,TESS,integer,96,1572864,1.4338,2.43076,69.57,69.09,70.04
+confirmation,TESS,scalar FP16,96,1572864,1.59103,2.43076,52.8,52.48,53.14

@@ -81,6 +81,11 @@ int neb2_share_eval(const neb2_model *m, const neb2_dataset *ds, const uint8_t k
  * memory runs out. */
 int neb2_sample_grad(const neb2_model *m, const uint8_t *x, int label, int32_t *g, int8_t *fac);
 
+/* For a packed table row, write the linear factors to fac. Return 0 for a zero output error and leave g untouched,
+ * or 1 after writing just the convolution gradients. g spans the weights through the last convolution layer.
+ * Return -1 on error. */
+int neb2_sample_grad_packed(const neb2_model *m, const uint8_t *x, int label, int32_t *g, int8_t *fac);
+
 /* The model step (section 5): gs holds the entry-wise sums of the clipped gradients of 1 .. NEB_MAX_SHARES shares. */
 void neb2_model_apply(neb2_model *m, const int32_t *gs);
 

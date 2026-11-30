@@ -1,0 +1,9 @@
+replay,slot,blocks,gain_pct,lo95,hi95
+matrix-k-confirm,0,96,-4.02,-4.9,-3.15
+matrix-k,0,32,-0.88,-2.76,1.03
+matrix-t-confirm,1,96,16.29,11.48,20.23
+matrix-t,1,32,19.85,18.32,21.63
+smallslab-confirm-0,0,64,45.23,43.72,46.84
+smallslab-confirm-1,1,64,51.48,49.55,53.29
+smallslab-select-0,0,64,60.5,59.52,61.53
+smallslab-select-1,1,64,52.37,50.61,54.2

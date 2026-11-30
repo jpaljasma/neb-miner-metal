@@ -7,7 +7,8 @@ use neb_block::Target;
 use neb_engines::table::Table;
 use neb_engines::{AUDIT_INTERVAL, Engine, EngineKind, test_models_v2};
 use neb_pow::shares::{
-    Arch, Dataset, Model, SharedDataset, SyntheticDataset, SyntheticDataset2, sample_grad, share_eval,
+    Arch, Dataset, Model, SharedDataset, SyntheticDataset, SyntheticDataset2, sample_grad, sample_grad_packed,
+    share_eval,
 };
 
 const ARCHS: [Arch; 2] = [Arch::Kep1, Arch::Ret2];
@@ -251,5 +252,37 @@ fn mapped_rows_preserve_padding_and_match_the_owned_table_and_single_digests() {
         }
         assert!(Table::build_into(&model, &ds, 1, logical - 1, &mut storage, None).is_err());
         assert!(Table::build_into(&model, &ds, 1, stride, &mut storage, Some(&mut singles[1..])).is_err());
+    }
+}
+
+#[test]
+fn packed_backward_writes_only_the_convolution_gradient_and_keeps_the_exact_dense_factors() {
+    const MARKER: i32 = 0x5aa5_5aa5;
+    for arch in ARCHS {
+        let ds = SyntheticDataset2::new(arch);
+        let model = initial(arch);
+        let count = arch.convolution_weights();
+        let mut pixels = vec![0; arch.nin()];
+        let mut gradient = vec![0; arch.weights()];
+        let mut packed = vec![MARKER; count + 1];
+        let mut factors = vec![0; arch.factor_bytes()];
+        let mut direct = vec![0; factors.len() + 1];
+        for i in 0..16 {
+            let label = ds.sample(i, &mut pixels);
+            sample_grad(&model, &pixels, label, &mut gradient, Some(&mut factors));
+            packed.fill(MARKER);
+            direct.fill(0xc7);
+            let end = factors.len();
+            let has_error = sample_grad_packed(&model, &pixels, label, &mut packed[..count], &mut direct[..end]);
+            if has_error {
+                assert_eq!(packed[..count], gradient[..count]);
+            } else {
+                assert!(gradient.iter().all(|&v| v == 0));
+                assert!(packed[..count].iter().all(|&v| v == MARKER));
+            }
+            assert_eq!(packed[count], MARKER);
+            assert!(direct[..end].iter().zip(&factors).all(|(&got, &want)| got == want as u8));
+            assert_eq!(direct[end], 0xc7);
+        }
     }
 }

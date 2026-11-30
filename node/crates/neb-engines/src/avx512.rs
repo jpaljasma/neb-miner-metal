@@ -245,7 +245,7 @@ impl Scratch {
         self.run(weights, dataset, key, sparse, Some((g1, g2)))
     }
 
-    #[cfg_attr(not(neb_avx512), allow(unused_variables))]
+    #[cfg_attr(not(neb_avx512), allow(unused_variables, unused_mut))]
     fn run(
         &mut self,
         weights: &PreparedWeights,

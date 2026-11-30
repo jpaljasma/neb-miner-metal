@@ -14,7 +14,7 @@
 //! The table follows the model: it is built again for every model state, which costs one sample evaluation per
 //! sample of the dataset, spread over the threads of the machine.
 
-use neb_pow::shares::{Arch, CLIP, Dataset, Layer, Model, NB, sample_grad, share_indices};
+use neb_pow::shares::{Arch, CLIP, Dataset, Layer, Model, NB, sample_grad_packed, share_indices};
 
 /// How the entries of one layer are kept in a row.
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +261,61 @@ fn clip_digest(parts: &[Part], acc: &mut [i32]) -> [u32; 8] {
     lanes
 }
 
+fn zero_digest(parts: &[Part], first_layer: usize) -> [u32; 8] {
+    std::array::from_fn(|lane| {
+        parts
+            .iter()
+            .enumerate()
+            .map(|(l, p)| {
+                // One lane sums every eighth salt of the layer.
+                let terms = p.layer.weights.saturating_sub(lane).div_ceil(8) as u64;
+                let first = (7919 * (first_layer + l + 1) + lane) as u64;
+                (terms * first + 4 * terms * terms.saturating_sub(1)) as u32
+            })
+            .fold(0u32, u32::wrapping_add)
+    })
+}
+
+fn linear_factors<'a>(part: &Part, row: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    let layer = &part.layer;
+    row[part.at..][..layer.cout + layer.cin].split_at(layer.cout)
+}
+
+fn packed_single_digest(
+    conv_parts: &[Part],
+    linear_parts: &[Part],
+    conv_gradient: &mut [i32],
+    row: &[u8],
+    zero_linear: [u32; 8],
+) -> [u32; 8] {
+    let mut lanes = clip_digest(conv_parts, conv_gradient);
+    for (lane, zero) in lanes.iter_mut().zip(zero_linear) {
+        *lane = lane.wrapping_add(zero);
+    }
+    for (l, part) in linear_parts.iter().enumerate() {
+        let (errors, inputs) = linear_factors(part, row);
+        let inputs = inputs.as_chunks::<8>().0;
+        let base = 7919 * (conv_parts.len() + l + 1);
+        for (output, &error) in errors.iter().enumerate() {
+            let error = i32::from(error as i8);
+            if error == 0 {
+                continue;
+            }
+            let first = base + output * part.layer.cin;
+            for (group, inputs) in inputs.iter().enumerate() {
+                for (k, (&input, lane)) in inputs.iter().zip(&mut lanes).enumerate() {
+                    let salt = (first + 8 * group + k) as u32;
+                    // A single product of signed 4-bit factors is within the clip range.
+                    let product = error * i32::from(input as i8);
+                    let delta = ((product as u32) ^ salt).wrapping_sub(salt);
+                    *lane = lane.wrapping_add(delta);
+                }
+            }
+        }
+    }
+    lanes
+}
+
 fn fill_rows(
     model: &Model,
     dataset: &dyn Dataset,
@@ -278,17 +333,7 @@ fn fill_rows(
             return Err("invalid single-row lookup length".into());
         }
         entries[0][0] = 0;
-        // With a zero gradient, each lane sums its arithmetic progression of salts.
-        for (k, lane) in entries[0][1..].iter_mut().enumerate() {
-            *lane = parts
-                .iter()
-                .enumerate()
-                .map(|(l, p)| {
-                    let terms = p.layer.weights.saturating_sub(k).div_ceil(8) as u64;
-                    (terms * (7919 * (l + 1) + k) as u64 + 4 * terms * terms.saturating_sub(1)) as u32
-                })
-                .fold(0u32, u32::wrapping_add);
-        }
+        entries[0][1..].copy_from_slice(&zero_digest(parts, 0));
         Some(entries[1..].chunks_mut(chunk))
     } else {
         None
@@ -321,42 +366,57 @@ fn fill(
 ) -> Result<(), String> {
     let arch = model.arch();
     let mut x = vec![0u8; arch.nin()];
-    let mut g = vec![0i32; arch.weights()];
-    let mut fac = vec![0i8; arch.factor_bytes()];
+    let mut g = vec![0i32; arch.convolution_weights()];
+    // Both v2 architectures store all linear layers at the end of each row.
+    let (conv_parts, linear_parts) = parts.split_at(parts.partition_point(|p| !p.layer.linear));
+    assert!(linear_parts.iter().all(|p| p.layer.linear && p.layer.cin.is_multiple_of(8)));
+    let start = conv_parts.iter().map(|p| part_bytes(p.kind, &p.layer)).sum();
+    let end = start + linear_parts.iter().map(|p| part_bytes(p.kind, &p.layer)).sum::<usize>();
+    let zero_linear = zero_digest(linear_parts, conv_parts.len());
     for (i, (out, live)) in rows.chunks_exact_mut(row).zip(live.iter_mut()).enumerate() {
         let label = dataset.sample(first + i as u32, &mut x);
-        sample_grad(model, &x, label, &mut g, Some(&mut fac));
-        *live = g.iter().any(|&v| v != 0);
-        let mut f = 0;
-        for p in parts {
-            let values = &g[p.layer.offset..][..p.layer.weights];
-            let bytes = &mut out[p.at..][..part_bytes(p.kind, &p.layer)];
-            match p.kind {
-                Kind::Wide => {
-                    for (b, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-                        *b = v.to_le_bytes();
+        let (conv, factors) = out[..end].split_at_mut(start);
+        let has_error = sample_grad_packed(model, &x, label, &mut g, factors);
+        if has_error {
+            for p in conv_parts {
+                let values = &g[p.layer.offset..][..p.layer.weights];
+                let bytes = &mut conv[p.at..][..part_bytes(p.kind, &p.layer)];
+                match p.kind {
+                    Kind::Wide => {
+                        for (b, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                            *b = v.to_le_bytes();
+                        }
                     }
-                }
-                Kind::Narrow => {
-                    for (b, &v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(values) {
-                        let v = i16::try_from(v).map_err(|_| "a gradient entry does not fit 16 bits".to_string())?;
-                        *b = v.to_le_bytes();
+                    Kind::Narrow => {
+                        for (b, &v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(values) {
+                            let v =
+                                i16::try_from(v).map_err(|_| "a gradient entry does not fit 16 bits".to_string())?;
+                            *b = v.to_le_bytes();
+                        }
                     }
-                }
-                Kind::Linear => {
-                    let len = p.layer.cout + p.layer.cin;
-                    for (b, &v) in bytes.iter_mut().zip(&fac[f..f + len]) {
-                        *b = v as u8;
-                    }
-                    f += len;
+                    Kind::Linear => unreachable!("linear factors follow convolution gradients"),
                 }
             }
+        } else {
+            conv.fill(0);
         }
+        *live = has_error
+            && (g.iter().any(|&v| v != 0)
+                || linear_parts.iter().any(|p| {
+                    let (errors, inputs) = linear_factors(p, out);
+                    errors.iter().any(|&v| v != 0) && inputs.iter().any(|&v| v != 0)
+                }));
         if let Some(entries) = singles.as_deref_mut() {
             entries[i] = [0; 9];
             if *live {
                 entries[i][0] = 1;
-                entries[i][1..].copy_from_slice(&clip_digest(parts, &mut g));
+                entries[i][1..].copy_from_slice(&packed_single_digest(
+                    conv_parts,
+                    linear_parts,
+                    &mut g,
+                    out,
+                    zero_linear,
+                ));
             }
         }
     }

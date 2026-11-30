@@ -1,0 +1,12 @@
+fixture,slot,start,mode,screened,evaluated,elapsed_s,hits
+dense-e,0,0,exhaustive,4194304,4194304,3.802862,54
+dense-e,0,0,direct,4194304,44,0.001766,0
+live-a,0,0,exhaustive,4194304,4194304,3.289435,69
+live-a,0,0,direct,4194304,5162,0.001835,0
+live-a,0,0,two-pass,4194304,5162,0.001827,0
+live-b,0,2147483648,two-pass,4194304,5089,0.001797,0
+live-b,0,2147483648,direct,4194304,5089,0.001834,0
+live-b,0,2147483648,exhaustive,4194304,4194304,3.200949,59
+public-b,0,0,exhaustive,4194304,4194304,3.022007,54
+public-b,0,0,direct,4194304,29824,0.002163,1
+public-b,0,0,two-pass,4194304,29824,0.001961,1

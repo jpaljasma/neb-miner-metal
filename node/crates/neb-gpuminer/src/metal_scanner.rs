@@ -2,8 +2,8 @@
 //! uses the same ChaCha8 sample selection and BLAKE3 ticket code as the CPU miner.
 use metal::foreign_types::ForeignType;
 use metal::{
-    Buffer, CommandQueue, CompileOptions, ComputePipelineState, Device, MTLCommandBufferStatus, MTLResourceOptions,
-    MTLSize,
+    Buffer, CommandQueue, CompileOptions, ComputePipelineState, Device, MTLCommandBufferStatus, MTLGPUFamily,
+    MTLResourceOptions, MTLSize,
 };
 use neb_block::Target;
 use neb_engines::table::Table;
@@ -48,16 +48,65 @@ fn pipeline(device: &Device, mask: u8) -> Result<(ComputePipelineState, u64), St
     table_pipeline(device, mask, 0, 0)
 }
 
-fn compact_exhaustive(device: &Device) -> Result<(ComputePipelineState, u64), String> {
-    table_pipeline_geometry(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DenseAccumulation {
+    Integer,
+    Scalar,
+    Matrix,
+}
+
+impl DenseAccumulation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Integer => "integer",
+            Self::Scalar => "scalar FP16",
+            Self::Matrix => "128-column FP16 matrix",
+        }
+    }
+}
+
+fn compact_exhaustive(device: &Device, wide: bool, accumulation: DenseAccumulation) -> Result<Pipeline, String> {
+    let shader = match accumulation {
+        DenseAccumulation::Integer => Cow::Borrowed(SHADER),
+        DenseAccumulation::Scalar => Cow::Owned(format!("#define DENSE_HALF 1\n{SHADER}")),
+        DenseAccumulation::Matrix => Cow::Owned(format!("#define DENSE_MATRIX 1\n{SHADER}")),
+    };
+    let pipeline = table_pipeline_source(
         device,
         DEFAULT_VARIANT | 64 | 128,
         0,
         0,
         PairBuilder::General,
         256,
-        FactorAccess::VectorStaged,
-    )
+        if wide { FactorAccess::VectorStaged } else { FactorAccess::Staged },
+        &shader,
+    )?;
+    let used = pipeline.0.static_threadgroup_memory_length();
+    let limit = device.max_threadgroup_memory_length();
+    if used > limit {
+        return Err(format!("{} requires {used} threadgroup bytes, device limit {limit}", accumulation.name()));
+    }
+    Ok(pipeline)
+}
+
+fn preferred_compact_exhaustive(
+    device: &Device,
+    wide: bool,
+    allow_fp16: bool,
+) -> Result<(Pipeline, DenseAccumulation), String> {
+    if allow_fp16 {
+        if device.name() == "Apple M1 Max" && device.supports_family(MTLGPUFamily::Apple7) {
+            match compact_exhaustive(device, wide, DenseAccumulation::Matrix) {
+                Ok(pipeline) => return Ok((pipeline, DenseAccumulation::Matrix)),
+                Err(reason) => eprintln!("Metal exhaustive matrix unavailable: {reason}"),
+            }
+        }
+        match compact_exhaustive(device, wide, DenseAccumulation::Scalar) {
+            Ok(pipeline) => return Ok((pipeline, DenseAccumulation::Scalar)),
+            Err(reason) => eprintln!("Metal exhaustive scalar FP16 unavailable: {reason}"),
+        }
+    }
+    compact_exhaustive(device, wide, DenseAccumulation::Integer).map(|pipeline| (pipeline, DenseAccumulation::Integer))
 }
 
 fn table_pipeline(device: &Device, mask: u8, build: u8, read: u8) -> Result<(ComputePipelineState, u64), String> {
@@ -116,6 +165,19 @@ fn table_pipeline_geometry(
     width: u64,
     access: FactorAccess,
 ) -> Result<(ComputePipelineState, u64), String> {
+    table_pipeline_source(device, mask, build, read, pair_style, width, access, SHADER)
+}
+#[allow(clippy::too_many_arguments)]
+fn table_pipeline_source(
+    device: &Device,
+    mask: u8,
+    build: u8,
+    read: u8,
+    pair_style: PairBuilder,
+    width: u64,
+    access: FactorAccess,
+    shader: &str,
+) -> Result<(ComputePipelineState, u64), String> {
     let wide = u8::from(matches!(access, FactorAccess::VectorStaged));
     let access = match access {
         FactorAccess::Direct => 1,
@@ -124,7 +186,7 @@ fn table_pipeline_geometry(
         _ => 0,
     };
     let source = format!(
-        "#define WIDE_LOAD {wide}\n#define ROW_CACHE {}\n#define PLANAR {}\n#define SHORT_MAC {}\n#define SALT_BASE {}\n#define SINGLE_CACHE {}\n#define COMPACT_ROWS {}\n#define SHORT_DOT {}\n#define COMBO_BUILD {build}\n#define COMBO_READ {read}\n#define GROUP_WIDTH {width}\n{SHADER}",
+        "#define WIDE_LOAD {wide}\n#define ROW_CACHE {}\n#define PLANAR {}\n#define SHORT_MAC {}\n#define SALT_BASE {}\n#define SINGLE_CACHE {}\n#define COMPACT_ROWS {}\n#define SHORT_DOT {}\n#define COMBO_BUILD {build}\n#define COMBO_READ {read}\n#define GROUP_WIDTH {width}\n{shader}",
         mask & 1,
         (mask >> 1) & 1,
         (mask >> 2) & 1,
@@ -375,6 +437,8 @@ fn finish_tickets(platform: blake3::platform::Platform, keys: &mut [[u8; 32]], d
 }
 
 type Pipeline = (ComputePipelineState, u64);
+#[cfg(feature = "metal-bench")]
+type ExhaustiveReplayPipelines = (&'static str, Vec<(u8, Pipeline)>);
 struct PreloadedScreen {
     screen: metal_screen::Screen,
     style: PairBuilder,
@@ -395,6 +459,8 @@ pub struct MetalScanner {
     dispatch_size: usize,
     host_mask: u8,
     wide_exhaustive: bool,
+    #[cfg(feature = "metal-bench")]
+    dense_accumulation: DenseAccumulation,
     allow_screen: bool,
     compact_tickets: bool,
     settled_screen_cap: u32,
@@ -467,6 +533,8 @@ impl MetalScanner {
             dispatch_size: DISPATCH,
             host_mask: 0,
             wide_exhaustive: false,
+            #[cfg(feature = "metal-bench")]
+            dense_accumulation: DenseAccumulation::Integer,
             allow_screen: false,
             compact_tickets: false,
             settled_screen_cap: SETTLED_SCREEN_CAP,
@@ -1054,7 +1122,33 @@ impl MetalScanner {
         Ok(())
     }
     pub fn compile_compact_exhaustive(&self) -> Result<(ComputePipelineState, u64), String> {
-        compact_exhaustive(&self.device)
+        compact_exhaustive(&self.device, true, DenseAccumulation::Integer)
+    }
+    pub fn compile_dense_exhaustive_variants(
+        &mut self,
+        include_matrix: bool,
+    ) -> Result<ExhaustiveReplayPipelines, String> {
+        self.finish_preload();
+        if self.host_mask & 8 == 0
+            || self.dense_accumulation == DenseAccumulation::Integer
+            || (include_matrix && self.dense_accumulation != DenseAccumulation::Matrix)
+        {
+            return Err(format!("production exhaustive scanner selected {}", self.dense_accumulation.name()));
+        }
+        let layout = if self.wide_exhaustive { "wide" } else { "compact" };
+        let selected = (self.pipeline.clone(), self.width);
+        let integer = compact_exhaustive(&self.device, self.wide_exhaustive, DenseAccumulation::Integer)?;
+        let scalar = if self.dense_accumulation == DenseAccumulation::Scalar {
+            selected.clone()
+        } else {
+            compact_exhaustive(&self.device, self.wide_exhaustive, DenseAccumulation::Scalar)?
+        };
+        let mut variants = vec![(0, integer), (1, scalar)];
+        if include_matrix {
+            eprintln!("Metal exhaustive matrix threadgroup bytes {}", selected.0.static_threadgroup_memory_length());
+            variants.push((4, selected));
+        }
+        Ok((layout, variants))
     }
     pub fn compile_variant(&self, mask: u8) -> Result<(ComputePipelineState, u64), String> {
         pipeline(&self.device, mask)
@@ -1212,11 +1306,20 @@ impl Scanner for MetalScanner {
             let wide = !sparse && idle * 4 >= n;
             let compact = sparse || wide;
             if compact != (self.host_mask & 8 != 0) || wide != self.wide_exhaustive {
-                (self.pipeline, self.width) = if wide {
-                    compact_exhaustive(&self.device)?
+                let (pipeline, accumulation) = if compact {
+                    let selected = preferred_compact_exhaustive(&self.device, wide, self.allow_screen)?;
+                    eprintln!("Metal exhaustive hidden accumulation: {}", selected.1.name());
+                    selected
                 } else {
-                    pipeline(&self.device, DEFAULT_VARIANT | if compact { 64 | 128 } else { 0 })?
+                    (pipeline(&self.device, DEFAULT_VARIANT)?, DenseAccumulation::Integer)
                 };
+                #[cfg(feature = "metal-bench")]
+                {
+                    self.dense_accumulation = accumulation;
+                }
+                #[cfg(not(feature = "metal-bench"))]
+                let _ = accumulation;
+                (self.pipeline, self.width) = pipeline;
                 self.host_mask = if compact { 8 | 32 } else { 0 };
                 self.wide_exhaustive = wide;
             }

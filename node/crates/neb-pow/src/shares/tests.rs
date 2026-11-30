@@ -211,16 +211,20 @@ fn nebhash2_packed_weights_round_trip_and_datasets_parse() {
     }
 }
 
+fn saturated_output_example(arch: Arch) -> (Model, Vec<u8>) {
+    let layers = arch.layers();
+    let output = layers.last().unwrap();
+    let mut weights = vec![1; arch.weights()];
+    weights[output.offset..output.offset + output.cin].fill(7);
+    weights[output.offset + output.cin..].fill(-8);
+    let model = Model::from_parts(arch, &weights, &vec![0; weights.len()]).unwrap();
+    (model, vec![7; arch.nin()])
+}
+
 #[test]
 fn zero_output_error_preserves_linear_inputs_and_clears_the_previous_gradient() {
     for arch in [Arch::Kep1, Arch::Ret2] {
-        let layers = arch.layers();
-        let output = layers.last().unwrap();
-        let mut weights = vec![1; arch.weights()];
-        weights[output.offset..output.offset + output.cin].fill(7);
-        weights[output.offset + output.cin..].fill(-8);
-        let model = Model::from_parts(arch, &weights, &vec![0; weights.len()]).unwrap();
-        let x = vec![7; arch.nin()];
+        let (model, x) = saturated_output_example(arch);
         let mut gradient = vec![0; arch.weights()];
         let mut factors = vec![0; arch.factor_bytes()];
         sample_grad(&model, &x, 1, &mut gradient, Some(&mut factors));
@@ -230,7 +234,7 @@ fn zero_output_error_preserves_linear_inputs_and_clears_the_previous_gradient() 
         sample_grad(&model, &x, 0, &mut gradient, Some(&mut factors));
         assert!(gradient.iter().all(|&v| v == 0));
         let mut offset = 0;
-        for layer in layers.iter().filter(|l| l.linear) {
+        for layer in arch.layers().iter().filter(|l| l.linear) {
             let inputs = offset + layer.cout;
             let end = inputs + layer.cin;
             assert!(factors[offset..inputs].iter().all(|&d| d == 0));
@@ -238,5 +242,37 @@ fn zero_output_error_preserves_linear_inputs_and_clears_the_previous_gradient() 
             assert_eq!(factors[inputs..end], active_factors[inputs..end]);
             offset = end;
         }
+    }
+}
+
+#[test]
+fn packed_zero_output_error_preserves_linear_inputs_and_leaves_convolution_scratch_untouched() {
+    const GRAD_MARKER: i32 = 0x5aa5_5aa5;
+    const FACTOR_MARKER: u8 = 0xc7;
+    for arch in [Arch::Kep1, Arch::Ret2] {
+        let (model, x) = saturated_output_example(arch);
+        let count = arch.convolution_weights();
+        let end = arch.factor_bytes();
+        let mut gradient = vec![GRAD_MARKER; count + 1];
+        let mut factors = vec![FACTOR_MARKER; end + 1];
+        assert!(sample_grad_packed(&model, &x, 1, &mut gradient[..count], &mut factors[..end]));
+        assert_eq!(gradient[count], GRAD_MARKER);
+        assert_eq!(factors[end], FACTOR_MARKER);
+        let active_factors = factors[..end].to_vec();
+        gradient[..count].fill(GRAD_MARKER);
+
+        assert!(!sample_grad_packed(&model, &x, 0, &mut gradient[..count], &mut factors[..end]));
+        assert!(gradient.iter().all(|&v| v == GRAD_MARKER));
+        assert_eq!(factors[end], FACTOR_MARKER);
+        let mut offset = 0;
+        for layer in arch.layers().iter().filter(|l| l.linear) {
+            let inputs = offset + layer.cout;
+            let next = inputs + layer.cin;
+            assert!(factors[offset..inputs].iter().all(|&d| d == 0));
+            assert!(factors[inputs..next].iter().any(|&x| x != 0));
+            assert_eq!(factors[inputs..next], active_factors[inputs..next]);
+            offset = next;
+        }
+        assert_eq!(offset, end);
     }
 }

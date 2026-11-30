@@ -4,6 +4,12 @@ If you have an Apple silicon Mac, its GPU can contribute to NEB’s Kepler and T
 
 We’d like to contribute this backend to NEB. A starting point for upstream review is the exhaustive scanner behind the optional `metal` Cargo feature. Run the offline benchmark below to compare every byte of 8,192 GPU tickets per model against the CPU on the same jobs. The selective pool scanner and terminal dashboard can be evaluated separately. [Metal scanner](node/crates/neb-gpuminer/src/metal_scanner.rs) · [CPU parity benchmark](docs/metal-benchmark.md)
 
+## Dense exhaustive mining on M1 Max
+
+On a captured Kepler job that selected exhaustive scanning, the 32-core M1 Max improved from **1.28 to 2.14 MH/s** (+67.24%). Over four matched 16-second visits the miner returned **504 verified shares before the next header arrived**, up from 332. On held-out TESS weights, exhaustive throughput rose from **1.43 to 2.43 MH/s** (+69.57%). The GPU computes every ticket with 8×8 SIMD-group matrix operations, staging 128 input columns at a time.
+
+The CPU also writes the model’s dense factors straight into the GPU-visible table. Median time from a changed job to the first verified solution fell from **173 to 160 ms on Kepler** and **122 to 107 ms on TESS**. [Matched tickets, share delivery and replay instructions](pow/bench/results/2026-11-29-dense/README.md)
+
 ## Two-pass Metal benchmark on M1 Max
 
 The 32-core M1 Max crossed **100 MH/s on Kepler** and **500 MH/s on TESS** over complete nonce ranges. One GPU dispatch selects tickets and writes them into unified memory. A second dispatch hashes them together. The CPU still verifies every share.

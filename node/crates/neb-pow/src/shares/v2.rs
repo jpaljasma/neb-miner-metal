@@ -116,6 +116,7 @@ unsafe extern "C" {
     fn neb2_model_predict(m: *const V2Model, x: *const u8) -> c_int;
     fn neb2_arch_get(id: c_int) -> *const CArch;
     fn neb2_sample_grad(m: *const V2Model, x: *const u8, label: c_int, g: *mut i32, fac: *mut i8) -> c_int;
+    fn neb2_sample_grad_packed(m: *const V2Model, x: *const u8, label: c_int, g: *mut i32, fac: *mut i8) -> c_int;
 }
 
 /// Mirror of `neb2_layer` in `pow/ref/nebhash2.h`.
@@ -170,12 +171,16 @@ pub struct Layer {
 }
 
 impl Arch {
-    /// The layers of a v2 architecture, read from the C reference; empty for v1.
-    pub fn layers(self) -> Vec<Layer> {
-        let Some(id) = self.id() else { return Vec::new() };
+    fn raw_layers(self) -> &'static [CLayer] {
+        let Some(id) = self.id() else { return &[] };
         // SAFETY: `neb2_arch_get` returns a pointer to a static table for a known id.
         let a = unsafe { &*neb2_arch_get(id as c_int) };
-        a.l[..a.nlayers as usize]
+        &a.l[..a.nlayers as usize]
+    }
+
+    /// The layers of a v2 architecture, read from the C reference; empty for v1.
+    pub fn layers(self) -> Vec<Layer> {
+        self.raw_layers()
             .iter()
             .map(|l| {
                 let grid = if l.kind == 2 { l.conv_len * l.conv_len } else { l.conv_len };
@@ -193,7 +198,12 @@ impl Arch {
 
     /// Bytes of the factors of the linear layers of one sample: for each, `cout` errors then `cin` inputs.
     pub fn factor_bytes(self) -> usize {
-        self.layers().iter().filter(|l| l.linear).map(|l| l.cout + l.cin).sum()
+        self.raw_layers().iter().filter(|l| l.kind == 3).map(|l| (l.cout + l.cin) as usize).sum()
+    }
+
+    /// Length of the model gradient through the last convolution layer.
+    pub fn convolution_weights(self) -> usize {
+        self.raw_layers().iter().rfind(|l| l.kind != 3).map_or(0, |l| (l.w_off + l.nw) as usize)
     }
 }
 
@@ -209,6 +219,24 @@ pub(super) fn sample_grad(m: &V2Model, arch: Arch, x: &[u8], label: u8, g: &mut 
     // factors of its linear layers.
     let rc = unsafe { neb2_sample_grad(m, x.as_ptr(), label as c_int, g.as_mut_ptr(), fac_ptr) };
     assert_eq!(rc, 0, "neb2_sample_grad failed");
+}
+
+pub(super) fn sample_grad_packed(
+    m: &V2Model,
+    arch: Arch,
+    x: &[u8],
+    label: u8,
+    g: &mut [i32],
+    factors: &mut [u8],
+) -> bool {
+    assert!(x.len() >= arch.nin() && g.len() >= arch.convolution_weights() && (label as usize) < arch.nout());
+    assert!(factors.len() >= arch.factor_bytes());
+    // SAFETY: each slice is large enough for the model's architecture. The
+    // signed factors use the same byte representation as the packed row.
+    let rc =
+        unsafe { neb2_sample_grad_packed(m, x.as_ptr(), label as c_int, g.as_mut_ptr(), factors.as_mut_ptr().cast()) };
+    assert!(rc >= 0, "neb2_sample_grad_packed failed");
+    rc != 0
 }
 
 /// Sample callback of the C code: `ctx` points to a `&dyn Dataset` on the caller's stack.
