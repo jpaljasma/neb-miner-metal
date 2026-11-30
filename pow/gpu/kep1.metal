@@ -1,4 +1,7 @@
 #include <metal_stdlib>
+#if DENSE_MATRIX
+#include <metal_simdgroup_matrix>
+#endif
 using namespace metal;
 
 #if TWO_ROW && (COMBO_BUILD != 2 || !SALT_BASE)
@@ -11,6 +14,9 @@ using namespace metal;
 #if DENSE_HALF && (!COMPACT_ROWS || !SHORT_DOT || !SHORT_MAC || GROUP_WIDTH != 256 || COMBO_BUILD || COMBO_READ || SINGLE_CACHE)
 #error FP16 hidden accumulation requires the compact 256-thread exhaustive pipeline.
 #endif
+#if DENSE_MATRIX && (!COMPACT_ROWS || !SALT_BASE || GROUP_WIDTH != 256 || DENSE_HALF || COMBO_BUILD || COMBO_READ || SINGLE_CACHE)
+#error Matrix tiling requires the compact 256-thread exhaustive pipeline and zero-gradient salts.
+#endif
 
 // KEP1 rows from neb_engines::table, padded to a four-byte boundary by the host.
 // Conv layers have 40 int, 640 short, 40 short and 640 short entries.
@@ -19,6 +25,20 @@ constant uint factor_offset = 2800;
 constant uint factor_count = 834;
 constant uint row_bytes = 3636;
 struct Factors { char4 v[4]; };
+
+#if DENSE_MATRIX
+enum : uint { dense_slab_width = 128 };
+static_assert(768 % dense_slab_width == 0 && dense_slab_width % (GROUP_WIDTH/4) == 0,
+              "each SIMD group must own complete tiles in each input slab");
+
+inline char4 load_dense4(device const uchar *p) {
+    #if WIDE_LOAD
+    return *((device const char4 *)p);
+    #else
+    return char4(as_type<char>(p[0]),as_type<char>(p[1]),as_type<char>(p[2]),as_type<char>(p[3]));
+    #endif
+}
+#endif
 
 // Dense factors are signed four-bit values. A product is at most 64 in
 // magnitude, and the sum of sixteen fits exactly in a signed short.
@@ -71,12 +91,23 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
                         uint tid [[thread_index_in_threadgroup]],
                         uint group [[threadgroup_position_in_grid]],
                         uint dispatched_width [[threads_per_threadgroup]]) {
+    #if DENSE_MATRIX
+    constexpr uint width = GROUP_WIDTH;
+    #else
     const uint width = (TWO_ROW || WIDE_LOAD) ? GROUP_WIDTH : dispatched_width;
+    #endif
     #if TWO_ROW && DIRECT_FACTORS
     #define PAIR(e) char2(as_type<char>(rows[OFFSET(0)+factor_offset+(e)]),as_type<char>(rows[OFFSET(1)+factor_offset+(e)]))
     #elif TWO_ROW
     threadgroup char2 pair_factors[factor_count];
     #define PAIR(e) pair_factors[e]
+    #elif DENSE_MATRIX
+    // A is [output][sample], B is [sample][input within the current slab].
+    threadgroup half dense_errors[32*16];
+    threadgroup half dense_inputs[16*dense_slab_width];
+    threadgroup Factors tail_factors[34];
+    threadgroup half dense_products[GROUP_WIDTH/32][64];
+    #define FACTOR(e,w) tail_factors[(e)-800].v[w]
     #elif PLANAR
     threadgroup char4 planes[4][factor_count];
     #define FACTOR(e,w) planes[w][e]
@@ -168,6 +199,22 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
     for (uint e = tid; e < factor_count; e += width)
         pair_factors[e]=char2(as_type<char>(rows[OFFSET(0)+factor_offset+e]),
                               as_type<char>(rows[OFFSET(1)+factor_offset+e]));
+    #elif DENSE_MATRIX
+    if (tid<16*8) {
+        uint b=tid/8, e=4*(tid%8);
+        char4 v=b<samples ? load_dense4(rows+OFFSET(b)+factor_offset+e) : char4(0);
+        for (uint j=0;j<4;j++) dense_errors[(e+j)*16+b]=half(v[j]);
+    }
+    if (tid<34) {
+        for (uint w=0;w<4;w++) {
+            char4 v;
+            for (uint b=0;b<4;b++) {
+                uint sample=4*w+b;
+                v[b]=sample<samples ? as_type<char>(rows[OFFSET(sample)+factor_offset+800+tid]) : 0;
+            }
+            FACTOR(800+tid,w)=v;
+        }
+    }
     #elif WIDE_LOAD
     // Each padded row has 836 readable factor bytes, including two padding bytes.
     // Load four adjacent bytes per sample and transpose them into the dot-product lanes.
@@ -246,6 +293,55 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
         sum+=fold(int(p.x)+p.y,6,i);
     }
     #else
+    #if DENSE_MATRIX
+    uint simd=tid/32, lane=tid%32;
+    uint lane_column=lane%8, lane_row=lane/8;
+    uint active=0;
+    for (uint o=0;o<32;o+=8) {
+        threadgroup const half *errors=dense_errors+o*16;
+        if (simd_any(errors[lane]!=0 || errors[lane+32]!=0 || errors[lane+64]!=0 || errors[lane+96]!=0))
+            active |= 1u << (o/8);
+    }
+    // Every SIMD group examines the same error matrix, so the slab loop
+    // and its threadgroup barriers are entered by either all threads or none.
+    if (active) {
+        constexpr uint words=dense_slab_width/4;
+        for (uint slab=0;slab<768;slab+=dense_slab_width) {
+            for (uint task=tid;task<16*words;task+=width) {
+                uint b=task/words, q=4*(task%words);
+                char4 v=b<samples ? load_dense4(rows+OFFSET(b)+factor_offset+32+slab+q) : char4(0);
+                for (uint j=0;j<4;j++) dense_inputs[b*dense_slab_width+q+j]=half(v[j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint outputs=active;outputs;outputs&=outputs-1) {
+                uint o=8*ctz(outputs);
+                simdgroup_half8x8 a_low,a_high;
+                simdgroup_load(a_low,dense_errors+o*16,16);
+                simdgroup_load(a_high,dense_errors+o*16+8,16);
+                for (uint q=8*simd;q<dense_slab_width;q+=8*(GROUP_WIDTH/32)) {
+                    simdgroup_half8x8 b_low,b_high;
+                    simdgroup_load(b_low,dense_inputs+q,dense_slab_width);
+                    simdgroup_load(b_high,dense_inputs+8*dense_slab_width+q,dense_slab_width);
+                    // Sixteen integer products and every partial sum fit exactly
+                    // in half (|sum| <= 1024).
+                    simdgroup_half8x8 product=make_filled_simdgroup_matrix<half,8,8>(half(0));
+                    simdgroup_multiply_accumulate(product,a_low,b_low,product);
+                    simdgroup_multiply_accumulate(product,a_high,b_high,product);
+                    threadgroup half *out=dense_products[simd];
+                    simdgroup_store(product,out,8);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    uint weight=(o+lane_row)*768+slab+q+lane_column;
+                    sum+=fold(int(out[lane]),5,weight)-(7919u*5+weight);
+                    weight+=4*768;
+                    sum+=fold(int(out[lane+32]),5,weight)-(7919u*5+weight);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            // No SIMD group may overwrite the input slab while a peer reads it.
+            if (slab+dense_slab_width<768) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    #else
     for (uint o = 0; o < 32; o++) {
         Factors err;
         for (uint w = 0; w < 4; w++) err.v[w] = FACTOR(o,w);
@@ -282,6 +378,7 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
             }
         }
     }
+    #endif
     for (uint f=tid; f<64; f+=GROUP_WIDTH) {
         Mac4 products = 0;
         for (uint w = 0; w < 4; w++)
