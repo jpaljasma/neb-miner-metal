@@ -72,3 +72,11 @@ neb-node = { path = "../neb-node" }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "metal_crossover"
+required-features = ["metal-bench"]
+
+[[example]]
+name = "metal_table_handoff"
+required-features = ["metal"]

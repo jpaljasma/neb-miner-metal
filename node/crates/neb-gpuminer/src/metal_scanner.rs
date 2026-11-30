@@ -437,6 +437,8 @@ fn finish_tickets(platform: blake3::platform::Platform, keys: &mut [[u8; 32]], d
 }
 
 type Pipeline = (ComputePipelineState, u64);
+#[cfg(feature = "metal-bench")]
+type ExhaustiveReplayPipelines = (&'static str, Vec<(u8, Pipeline)>);
 struct PreloadedScreen {
     screen: metal_screen::Screen,
     style: PairBuilder,
@@ -1125,7 +1127,7 @@ impl MetalScanner {
     pub fn compile_dense_exhaustive_variants(
         &mut self,
         include_matrix: bool,
-    ) -> Result<(&'static str, Vec<(u8, Pipeline)>), String> {
+    ) -> Result<ExhaustiveReplayPipelines, String> {
         self.finish_preload();
         if self.host_mask & 8 == 0
             || self.dense_accumulation == DenseAccumulation::Integer
