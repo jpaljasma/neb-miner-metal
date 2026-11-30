@@ -114,6 +114,8 @@ Save your NEB payout address in `.neb-payout-address` in the repository root. Th
 
 The launcher opens a 24-hour pool worker and its dashboard in separate Terminal windows. Press **q** to close the dashboard. Press **Control-C** in the worker window to stop mining.
 
+The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks old quotes as stale. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)
+
 Use one `--pool URL` to pin a region, or repeat it to supply the candidates in tie-break order. For persistent settings, put one URL per line in the ignored `.neb-pool-url` file. A single official URL in that file selects all regions on its transport and port. Several URLs select just those servers. PPLNS uses 7804 (TCP) or 7806 (TLS). SOLO uses 7805 (TCP) or 7807 (TLS). A candidate list must use one transport and a consistent Suprnova payout mode.
 
 | `--pool-strategy` | How the adapter ranks reachable candidates |

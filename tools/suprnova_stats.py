@@ -86,7 +86,7 @@ def read_payout_address(address_file):
     return None
 
 
-def fetch_pool_report(address, login):
+def fetch_pool_json(path, response_limit=RESPONSE_LIMIT):
     try:
         context = ssl.create_default_context()
         ca_file = Path("/etc/ssl/cert.pem")
@@ -95,19 +95,24 @@ def fetch_pool_report(address, login):
         # Use a direct HTTPS connection so redirects cannot forward the address.
         connection = http.client.HTTPSConnection(API_HOST, timeout=5, context=context)
         try:
-            connection.request("GET", f"/api/pools/neb/miners/{address}", headers={"Accept": "application/json"})
+            connection.request("GET", path, headers={"Accept": "application/json"})
             with connection.getresponse() as response:
                 if response.status != 200:
                     return None
-                raw = response.read(RESPONSE_LIMIT + 1)
+                raw = response.read(response_limit + 1)
         finally:
             connection.close()
-        if len(raw) <= RESPONSE_LIMIT:
-            return parse_pool_report(json.loads(raw), login, time.time())
+        if len(raw) <= response_limit:
+            return json.loads(raw)
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         # A transport error may contain the request URL. Keep diagnostics local to the lookup.
         pass
     return None
+
+
+def fetch_pool_report(address, login):
+    payload = fetch_pool_json(f"/api/pools/neb/miners/{address}")
+    return parse_pool_report(payload, login, time.time()) if payload is not None else None
 
 
 class PoolPoller:
