@@ -1,0 +1,17 @@
+phase,slot,fixture,header_sequence,start_nonce,control,candidate,paired_blocks,screened_nonces,completed_tickets,eligibility_pct,control_wall_mhps,candidate_wall_mhps,wall_gain_pct,wall_ci95_low,wall_ci95_high,control_gpu_mhps,candidate_gpu_mhps,gpu_gain_pct,gpu_ci95_low,gpu_ci95_high
+baseline,Kepler,B,100,0,direct,production two-pass,96,1610612736,11529028,0.71582,11.778,13.291,12.836,12.293,13.409,12.288,13.880,12.950,12.538,13.388
+discovery,Kepler,B,100,0,production two-pass,split diagonal,48,805306368,5764791,0.71585,16.903,16.608,-1.752,-2.795,-0.629,17.911,17.588,-1.804,-2.679,-0.895
+discovery,Kepler,B,100,0,production two-pass,striped shards,48,805306368,5764791,0.71585,16.469,16.605,0.828,-0.505,2.080,17.628,17.807,0.992,-0.004,2.053
+discovery,Kepler,B,100,0,production two-pass,retire rejected lanes,48,805306368,5764791,0.71585,17.160,17.384,1.306,0.534,2.389,18.119,18.287,0.931,0.389,1.613
+discovery,Kepler,B,100,0,production two-pass,striped shards and retirement,48,805306368,5764791,0.71585,17.386,17.666,1.606,0.219,3.269,18.336,18.551,1.171,0.962,1.350
+discovery,Kepler,B,100,0,production two-pass,tiled shards,48,805306368,5764791,0.71585,16.887,16.864,-0.123,-0.757,0.425,17.776,17.746,-0.155,-0.929,0.540
+discovery,Kepler,B,100,0,production two-pass,tiled shards and retirement,48,805306368,5764791,0.71585,17.385,17.594,1.197,0.834,1.584,18.305,18.517,1.154,0.877,1.499
+confirmation,Kepler,B,110,2147483648,production two-pass,retire rejected lanes,96,1610612736,11533818,0.71611,14.467,14.615,1.042,0.189,1.793,15.278,15.477,1.304,0.937,1.687
+baseline,TESS,A,100,0,direct,production two-pass,96,805306368,145616366,18.08211,323.609,340.773,5.333,4.721,5.862,345.959,366.876,6.065,5.515,6.508
+discovery,TESS,A,100,0,production two-pass,split diagonal,48,402653184,72800510,18.08020,319.501,316.995,-0.766,-3.000,1.224,346.710,345.442,-0.367,-2.140,1.246
+discovery,TESS,A,100,0,production two-pass,striped shards,48,402653184,72800510,18.08020,323.108,322.610,-0.139,-1.694,1.499,355.576,354.684,-0.245,-1.141,0.713
+discovery,TESS,A,100,0,production two-pass,retire rejected lanes,48,402653184,72800510,18.08020,329.852,328.276,-0.478,-2.532,1.693,364.333,363.599,-0.206,-0.821,0.415
+discovery,TESS,A,100,0,production two-pass,striped shards and retirement,48,402653184,72800510,18.08020,340.684,338.728,-0.572,-0.957,-0.219,368.387,366.787,-0.434,-0.629,-0.257
+discovery,TESS,A,100,0,production two-pass,tiled shards,48,402653184,72800510,18.08020,341.473,339.977,-0.438,-0.772,-0.123,368.062,366.421,-0.446,-0.729,-0.192
+discovery,TESS,A,100,0,production two-pass,tiled shards and retirement,48,402653184,72800510,18.08020,326.816,324.225,-0.756,-2.197,0.534,354.812,353.996,-0.236,-1.427,1.073
+confirmation,TESS,C,110,2147483648,production two-pass,retire rejected lanes,96,805306368,144042690,17.88669,337.526,336.943,-0.178,-0.568,0.250,362.614,361.016,-0.440,-0.607,-0.284
