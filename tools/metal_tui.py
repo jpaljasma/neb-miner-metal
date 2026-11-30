@@ -18,11 +18,14 @@ import time
 import unicodedata
 
 from mac_thermals import Thermals, read_thermals
+from solo_odds import chance_of_block, decode_target
 from suprnova_stats import PoolLogin, PoolPoller, official_pool
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGO = ("            █", "            █", "█▀▀▄ ▄▀▀█▀▀ █▀▀█", "█  █ █▀▀▀▀▀ █  █", "▀  ▀ ▀▀▀▀▀▀ ▀▀▀▀")
 SLOTS = ("Kepler", "TESS")
+SOLO_MIN_WALL_S = 120
+SOLO_MIN_SLOT_NS = 10_000_000_000
 
 
 def mh(rate):
@@ -103,6 +106,7 @@ class Session:
         self.pid = self.sky_threads = self.sky_sample = self.sky_activity = None
         self.sky_events = False
         self.recent = deque(maxlen=12)
+        self.solo_started = self.solo_sample_at = self.block_target = None
 
     def update(self, r):
         name = r["event"]
@@ -118,8 +122,9 @@ class Session:
             self.conn = conn
             self.pid = self.sky_sample = self.sky_activity = None
             self.sky_events = False
+            self.solo_sample_at = self.block_target = None
         slot = r.get("slot")
-        model = self.models[slot] if slot in (0, 1) else None
+        model = self.models[slot] if type(slot) is int and slot in (0, 1) else None
         label = SLOTS[slot] if model else "Unknown model"
         message = None
         if name == "start":
@@ -166,17 +171,23 @@ class Session:
                 message = f"{label} job  #{r['height']:,}"
             self.slot, model.height, self.status = slot, r["height"], "Mining"
             self.last_work = self.last
+            if self.solo_started is None:
+                self.solo_started = self.last
+            self.block_target = decode_target(r.get("nbits"))
             if not r.get("rolled") or "difficulty" in r:
                 model.difficulty = r.get("difficulty", self.difficulty)
         elif name == "difficulty":
             self.difficulty = r["value"]
         elif name in ("slot_sample", "slot_final") and model:
-            current = (r["evaluated"], r["work_ns"])
+            current = (r.get("evaluated"), r.get("work_ns"))
             prev = self.previous.get(slot, (0, 0))
-            model.add_work(current[0] - prev[0], current[1] - prev[1])
-            self.previous[slot] = current
-            if name == "slot_sample" and current[0] > prev[0] and current[1] > prev[1]:
-                self.last_work = self.last
+            if all(type(value) is int and prior <= value < 1 << 64 for prior, value in zip(prev, current)):
+                model.add_work(current[0] - prev[0], current[1] - prev[1])
+                self.previous[slot] = current
+                if self.solo_started is not None:
+                    self.solo_sample_at = max(self.solo_sample_at or self.solo_started, self.last)
+                if name == "slot_sample" and current[0] > prev[0] and current[1] > prev[1]:
+                    self.last_work = self.last
         elif name == "submitted" and model:
             model.submitted += 1
             self.sent_at[r["request"]] = self.last
@@ -216,6 +227,30 @@ class Session:
                 if len(sky_rows) >= 4:
                     self.recent.remove(sky_rows[0])
             self.recent.append((dt.astimezone().strftime("%H:%M:%S"), name, message))
+
+    def solo_advisory(self, now, width=58):
+        if self.status != "Mining" or self.slot is None or not 0 <= now - self.last < 20:
+            return "Solo odds · awaiting live job" if width >= 29 else "Solo odds · offline"
+        if self.block_target is None:
+            return "Solo odds · awaiting block target" if width >= 33 else "Solo odds · no target"
+        if (self.solo_sample_at is None
+                or not 0 <= now - self.solo_sample_at < 20
+                or self.solo_sample_at - self.solo_started < SOLO_MIN_WALL_S
+                or any(m.tickets <= 0 or m.work_ns < SOLO_MIN_SLOT_NS for m in self.models)):
+            return "Solo odds · collecting Kepler + TESS" if width >= 36 else "Solo odds · collecting"
+        seconds = self.solo_sample_at - self.solo_started
+        rate = sum(m.tickets for m in self.models) / seconds
+        chance = chance_of_block(self.block_target, rate)
+        percent = ">99.9%" if chance > .999 else f"{100 * chance:.3g}%"
+        recommendation = "PPLNS advised" if chance < .5 else "solo lottery viable"
+        label = f"Solo 24h est. {percent} · {recommendation}"
+        detailed = label + " · current target and measured rate"
+        if len(detailed) <= width:
+            return detailed
+        if len(label) <= width:
+            return label
+        mode = "PPLNS" if chance < .5 else "solo viable"
+        return f"24h {percent} · {mode}"
 
     def pool_login(self, now, opened_at):
         if (self.status == "Mining" and self.pid and isinstance(self.pool_worker, str) and self.pool_worker
@@ -390,7 +425,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         if sky:
             put(5, 0, sky, green if s.sky_threads else dim)
         if height > 7:
-            put(6, 0, "58×18 for full dashboard", dim)
+            put(6, 0, s.solo_advisory(now, width - 1), dim)
         footer()
         screen.refresh()
         return
@@ -454,10 +489,11 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             ("LAST ENGINE", model.engine),
             ("CANDIDATES", model.candidates),
             ("UNCONFIRMED", model.unconfirmed),
-        ][:height - 8]
+        ][:height - 9]
         panel(0 if i == 0 else left + 1, left if i == 0 else panel_width - left - 1,
               f"{SLOTS[i].upper()}  {state}", rows, active=active)
-    activity=8+len(rows)
+    put(7 + len(rows), 2, s.solo_advisory(now, width - 3), dim)
+    activity=9+len(rows)
     if height>=activity+3:
         put(activity,2,"RECENT ACTIVITY",green)
         for j,(ts,name,msg) in enumerate(reversed(s.recent)):

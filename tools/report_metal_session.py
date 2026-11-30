@@ -24,6 +24,44 @@ def percentiles(values):
         "max": values[-1], "mean":mean(values)}.items()}
 
 
+def tess_share_timings(events):
+    timings, submissions = defaultdict(list), defaultdict(list)
+    for event in events:
+        if event["event"] == "tess_share_timing":
+            group = timings
+        elif event["event"] == "submitted" and event.get("slot") == 1 and "queued_epoch_us" in event:
+            group = submissions
+        else:
+            continue
+        key = (event["connection"], event["sequence"], event["nonce"])
+        group[key].append(event)
+    if not timings and not submissions:
+        return None
+
+    keys = timings.keys() & submissions.keys()
+    samples = []
+    for key in keys:
+        if len(timings[key]) != 1 or len(submissions[key]) != 1:
+            continue
+        timing, = timings[key]
+        submission, = submissions[key]
+        ready, begin, verified = (timing[field] for field in ("ready_epoch_us", "verify_begin_us", "verified_us"))
+        # Verification offsets use the worker's monotonic clock. Only the
+        # queue endpoint uses a second wall-clock reading and can show a step.
+        queued = submission["queued_epoch_us"] - ready
+        if ready <= 0 or not 0 <= begin <= verified <= queued:
+            continue
+        samples.append((verified - begin, begin, queued, queued - verified))
+
+    result = dict(matched=len(samples), invalid_matches=len(keys) - len(samples),
+                  worker_timings=sum(map(len, timings.values())), queued_submissions=sum(map(len, submissions.values())))
+    for index, name in enumerate(("verify_compute_ms", "batch_complete_to_verify_start_ms",
+                                  "batch_complete_to_socket_queue_ms", "verified_to_socket_queue_ms")):
+        stats = percentiles([sample[index] / 1000 for sample in samples])
+        result[name] = dict(p50=stats["median"], p95=stats["p95"]) if stats else None
+    return result
+
+
 def phase(folder, handoff, live=False):
     events = read(folder / "events.jsonl")
     first = next(e for e in events if e["event"] == "first_job")
@@ -83,6 +121,9 @@ def phase(folder, handoff, live=False):
             - sum(slots[name]["rejected_by_code"].values()) - slots[name]["unconfirmed"])
         if accepts and wall and all("difficulty" in e for e in accepts):
             slots[name]["accepted_difficulty_per_job_s_estimate"] = round(sum(float(e["difficulty"]) for e in accepts)/wall)
+    tess_timing = tess_share_timings(events)
+    if tess_timing is not None:
+        slots["TESS"]["share_timing"] = tess_timing
     finals = list({e["connection"]:e for e in events if e["event"] in ("sample","miner_final")}.values())
     total = sum(e["attempts"] for e in finals)
     edges = [e for e in events if e["event"] in {
@@ -145,6 +186,27 @@ def markdown(reports):
             g=r["gpu_device_pct"]
             print(f"Device-wide GPU utilization: median {g['median']:.1f}%, p95 {g['p95']:.1f}%. "
                   f"Peak device-wide memory in use: {r['peak_device_mem_gib']:.2f} GiB.\n")
+        timing = r["slots"]["TESS"].get("share_timing")
+        if timing:
+            print("## TESS share timing\n")
+            print(f"Matched {timing['matched']} shares from {timing['worker_timings']} worker timings and "
+                  f"{timing['queued_submissions']} queued pool submissions. "
+                  f"Skipped {timing['invalid_matches']} ambiguous or out-of-order clock samples.\n")
+            print("Times start when the worker observes a completed GPU scan or begins verification. "
+                  "The socket queue endpoint is the adapter's local stream write. Wire transmission is outside the measurement. "
+                  "Pool acknowledgement latency is reported separately.\n")
+            if timing["matched"]:
+                print("| Interval | p50 (ms) | p95 (ms) |")
+                print("|---|---:|---:|")
+                for field, label in (
+                    ("verify_compute_ms", "Verification compute"),
+                    ("batch_complete_to_verify_start_ms", "GPU batch observed complete to verification start"),
+                    ("batch_complete_to_socket_queue_ms", "GPU batch observed complete to socket queue"),
+                    ("verified_to_socket_queue_ms", "Verification complete to socket queue"),
+                ):
+                    stat = timing[field]
+                    print(f"| {label} | {stat['p50']:.3f} | {stat['p95']:.3f} |")
+                print()
         print("## Errors and exceptional events\n")
         if not r["edge_cases"]: print("None recorded.\n")
         for e in r["edge_cases"]:

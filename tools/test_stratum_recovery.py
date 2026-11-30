@@ -6,8 +6,9 @@ import json
 import struct
 import ssl
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import metal_pool_endpoints as pools
 import test_metal_stratum as bridge
 
 
@@ -61,6 +62,25 @@ class ReconnectBackoff(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ssl.SSLCertVerificationError):
                 await bridge.supervise(args, monitor)
             sleep.assert_not_awaited()
+
+    async def test_authorization_refusal_tries_each_available_endpoint_at_most_once(self):
+        endpoints = [f"stratum+tcp://{name}.example:7804" for name in ("first", "second", "third")]
+        for explicit in (endpoints[:1], endpoints):
+            with self.subTest(endpoints=explicit):
+                args = Namespace(duration=60, test_reconnect=False, pause_file=None, log=None, pool=explicit)
+                monitor = bridge.Monitor(args)
+                dial = AsyncMock(return_value=object())
+
+                async def refuse(*_):
+                    await monitor.pool_selector.connect(monitor.event, dial)
+                    raise bridge.AuthorizationRefused("pool refused payout address")
+
+                with patch.object(bridge, "run", side_effect=refuse), patch("builtins.print"), \
+                     patch.object(pools, "probe_endpoint", return_value=pools.Measurement(tcp_ms=1)):
+                    with self.assertRaisesRegex(bridge.AuthorizationRefused, "refused payout"):
+                        await bridge.supervise(args, monitor)
+                self.assertEqual([call.args[0] for call in dial.await_args_list], explicit)
+                self.assertEqual(monitor.counts["pool_authorization_refused"], len(explicit))
 
 
 class Transport(unittest.IsolatedAsyncioTestCase):
@@ -144,7 +164,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         address_file = bridge.ROOT / ".neb-payout-address"
         self.login = (address_file.read_text().strip() if address_file.exists() else "OFFLINE") + ".neb-miner-metal"
         self.task = asyncio.create_task(bridge.session((self.pool, self.to_pool),
-            (self.worker, self.to_worker), self.login, self.events, self.hints))
+            (self.worker, self.to_worker), self.login, self.events, self.hints, share_timing=True))
         await self.recv_pool()
 
     async def asyncTearDown(self):
@@ -211,6 +231,32 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(bridge.Reconnect,"acknowledgement timeout"):
                 await asyncio.wait_for(self.task, 1)
         self.assertEqual(sum(e=="unconfirmed" for e,_ in self.events.events),1)
+
+    async def test_logged_tess_submission_records_private_nonce_after_socket_write(self):
+        await self.job()
+        self.hit(1, 3)
+        await self.recv_pool()
+        kepler = next(d for e, d in self.events.events if e == "submitted")
+        self.assertNotIn("nonce", kepler)
+        self.assertNotIn("queued_epoch_us", kepler)
+
+        key = "cd"*32
+        self.send(method="mining.set_model", params=[key, 1, "A"*17334+"=="])
+        self.send(method="mining.notify", params=["tess", "01"*32, "", "", [], "00000001",
+                  "dd800000", "00000001", True, 13, key, 1, "00000001", "02"*32, "00000060"])
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)
+
+        def queue_timestamp():
+            self.assertEqual(self.to_pool.sent.qsize(), 1)
+            return 123_456_789_000
+
+        with patch.object(bridge.time, "time_ns", side_effect=queue_timestamp):
+            self.hit(2, 17)
+            submission = await self.recv_pool()
+        self.assertEqual(submission["params"][-1], "00000011")
+        tess = next(d for e, d in self.events.events if e == "submitted" and d["slot"] == 1)
+        self.assertEqual((tess["sequence"], tess["nonce"], tess["queued_epoch_us"]), (2, 17, 123_456_789))
 
     async def test_blocked_socket_write_times_out_and_pending_share_is_unconfirmed(self):
         await self.job()

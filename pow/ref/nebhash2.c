@@ -126,6 +126,32 @@ static void gather_input(const neb2_arch *A, work *W, int i, const uint8_t *x) {
   }
 }
 
+enum { KEP1_CONV1D_MAX_POSITIONS = 583 };
+
+/* Separate the narrow loop so its accumulator width is fixed at compile time. */
+static void forward_conv1d_narrow(const neb2_layer *L, const int8_t *wl, layer_buf *B) {
+  const int n = L->in_len, cl = L->conv_len, k = L->k, st = L->stride, pad = L->pad;
+  int16_t sums[KEP1_CONV1D_MAX_POSITIONS];
+  for (int o = 0; o < L->cout; o++) {
+    memset(sums, 0, (size_t)cl * sizeof(*sums));
+    for (int c = 0; c < L->cin; c++) {
+      const int8_t *row = B->in + (size_t)c * n;
+      const int8_t *w = wl + ((size_t)o * L->cin + c) * k;
+      for (int t = 0; t < k; t++) {
+        const int offset = t - pad;
+        const int first = clipi((st - 1 - offset) / st, 0, cl);
+        const int end = clipi((n + st - 1 - offset) / st, 0, cl);
+        for (int p = first; p < end; p++) sums[p] += w[t] * row[p * st + offset];
+      }
+    }
+    for (int p = 0; p < cl; p++) {
+      const int32_t y = rshift(sums[p], L->s);
+      B->y[o * cl + p] = y;
+      B->a[o * cl + p] = (int8_t)clipi(y, -8, 7);
+    }
+  }
+}
+
 /* Forward pass of layer i (section 4.1): z, y = rshift(z, S), a = clip(y), then the pooling. */
 static void forward_layer(const neb2_arch *A, const int8_t *wl, work *W, int i) {
   const neb2_layer *L = &A->l[i];
@@ -145,24 +171,30 @@ static void forward_layer(const neb2_arch *A, const int8_t *wl, work *W, int i) 
   }
   const int n = L->in_len, cl = L->conv_len, k = L->k, st = L->stride, pad = L->pad;
   if (L->kind == NEB2_CONV1D) {
-    /* For a given tap the valid positions are contiguous. Accumulating across
-     * that range removes padding checks from the inner multiply-add loop. */
-    for (int o = 0; o < L->cout; o++) {
-      int32_t *sums = B->y + (size_t)o * cl;
-      memset(sums, 0, (size_t)cl * sizeof(*sums));
-      for (int c = 0; c < L->cin; c++) {
-        const int8_t *row = in + (size_t)c * n;
-        const int8_t *w = wl + ((size_t)o * L->cin + c) * k;
-        for (int t = 0; t < k; t++) {
-          const int offset = t - pad;
-          const int first = clipi((st - 1 - offset) / st, 0, cl);
-          const int end = clipi((n + st - 1 - offset) / st, 0, cl);
-          for (int p = first; p < end; p++) sums[p] += (int32_t)w[t] * row[p * st + offset];
+    /* Each weight is in -8..7. A raw signed byte and at most five taps
+     * give a bound of 5 * 8 * 128; clipped inputs give 8 * 5 * 8 * 8. */
+    if (cl <= KEP1_CONV1D_MAX_POSITIONS && k <= 5 && L->cin <= (L->nsrc ? 8 : 1)) {
+      forward_conv1d_narrow(L, wl, B);
+    } else {
+      /* For a given tap the valid positions are contiguous. Accumulating across
+       * that range removes padding checks from the inner multiply-add loop. */
+      for (int o = 0; o < L->cout; o++) {
+        int32_t *sums = B->y + (size_t)o * cl;
+        memset(sums, 0, (size_t)cl * sizeof(*sums));
+        for (int c = 0; c < L->cin; c++) {
+          const int8_t *row = in + (size_t)c * n;
+          const int8_t *w = wl + ((size_t)o * L->cin + c) * k;
+          for (int t = 0; t < k; t++) {
+            const int offset = t - pad;
+            const int first = clipi((st - 1 - offset) / st, 0, cl);
+            const int end = clipi((n + st - 1 - offset) / st, 0, cl);
+            for (int p = first; p < end; p++) sums[p] += (int32_t)w[t] * row[p * st + offset];
+          }
         }
-      }
-      for (int p = 0; p < cl; p++) {
-        sums[p] = rshift(sums[p], L->s);
-        B->a[o * cl + p] = (int8_t)clipi(sums[p], -8, 7);
+        for (int p = 0; p < cl; p++) {
+          sums[p] = rshift(sums[p], L->s);
+          B->a[o * cl + p] = (int8_t)clipi(sums[p], -8, 7);
+        }
       }
     }
     const int ol = L->out_len, pl = L->pool;

@@ -1,5 +1,13 @@
 # M1 Max pool mining and kernel measurements
 
+## TESS share verification and delivery
+
+The independent CPU verifier uses a 16-bit accumulator for the KEP1 1D convolution when the layer fits its exact integer bounds. On 1,728 held-out Metal hits across six trained fixtures, the gradients, digests, clip counts, sample indices and tickets matched the previous build. On the M1 Max, the median TESS verification time per ticket fell from 738.68 to 707.89 µs. Kepler fell from 749.39 to 718.15 µs. The 54 paired timings per model favored the new verifier in every pair. These times cover reference verification of a hit, a small part of mining a job.
+
+The settled TESS dispatch stays at 8,388,608 screened nonces. Halving it cut fixed-work throughput from 284.40 to 270.31 million completed tickets/s on fixture A and from 476.63 to 458.27 on fixture B in a single matched pair per fixture. The same shares passed verification in both arms.
+
+Start the launcher with `--trace-tess-shares` to record when the host observes the completed TESS scan, the start and end of CPU verification, and when the adapter queues the verified share on its Stratum socket. Run `python3 tools/report_metal_session.py --live --markdown "$SESSION_DIRECTORY"` to inspect the median, 95th percentile and matched sample count. During an eight-second loopback test, the report matched all 74 submitted shares. The median time from completed scan to the socket queue was 1.35 ms and the 95th percentile was 3.57 ms. Network transit and the pool's job retirement happen outside that interval. Only pool replies can establish live acceptance.
+
 The ordinary node client evaluates every nonce in its assigned range. The optional Suprnova adapter can use selective mining. It screens a larger range and evaluates only combinations for which the GPU has an exact digest. The displayed rate counts completed tickets. Every submitted share still passes the independent upstream CPU verifier.
 
 ```sh
