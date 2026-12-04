@@ -164,6 +164,11 @@ class Session:
             self.sky_activity = r
         elif name in ("sky_batch_received", "sky_result"):
             self.sky_events = True
+            # A batch or successful post can arrive between five-second activity samples.
+            if name == "sky_batch_received":
+                self.sky_activity = {"phase": "search", "utc": r["utc"]}
+            elif r["outcome"] in ("accepted", "already_settled"):
+                self.sky_activity = {"phase": "fetch", "utc": r["utc"]}
             action = "batch received" if name == "sky_batch_received" else "result " + r["outcome"].replace("_", " ")
             message = f"Sky {action} · {r['curves']:,} curves"
             if r.get("outcome") in ("refused", "unconfirmed"):
@@ -469,10 +474,12 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     slots = (COMBINED_SLOT,) if combined else (0, 1)
     server = s.pool_server if not stale else None
     sky = None
+    sky_style = dim
     if s.sky_threads:
         unit = "thread" if s.sky_threads == 1 else "threads"
         phase = s.sky_activity["phase"].upper() if s.sky_activity and s.pid and not stale else "ON"
         sky = f"SKY SEARCH  {phase} · {s.sky_threads} {unit}"
+        sky_style = alert if phase == "BACKOFF" else green
     elif s.sky_threads == 0:
         sky = "SKY SEARCH  OFF"
     if width < 58 or height < 18:
@@ -495,7 +502,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         put(hardware_y, 0, f"GPU   {gpu}", dim)
         put(hardware_y+1, 0, f"CPU   {cpu}", dim)
         if sky:
-            put(hardware_y+2, 0, sky, green if s.sky_threads else dim)
+            put(hardware_y+2, 0, sky, sky_style)
         put(hardware_y+3, 0, s.solo_advisory(now, width - 1), dim)
         footer()
         screen.refresh()
@@ -532,23 +539,21 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     if s.sky_activity and s.sky_activity["phase"] in ("idle", "backoff") and s.pid and status == "Mining":
         elapsed = max(0, now - datetime.fromisoformat(s.sky_activity["utc"]).timestamp())
         remaining = max(0, s.sky_activity["wait_s"] - int(elapsed))
-        detail = f"Next poll {remaining}s"
+        countdown = f"Retry in {remaining}s" if s.sky_activity["phase"] == "backoff" else f"Next poll {remaining}s"
+        detail = countdown
         if s.sky_activity["last_threads"]:
             detail += f" · last {s.sky_activity['last_threads']}T/{s.sky_activity['search_ms']}ms"
         if len(detail) > title_space:
-            detail = f"Next poll {remaining}s"
+            detail = countdown
         put(0, 23, detail, dim, title_space)
     put(1, telemetry_x, f"GPU   {gpu}", dim)
     put(2, telemetry_x, f"CPU   {cpu}", dim)
     if sky:
-        put(3, telemetry_x, sky, green if s.sky_threads else dim)
+        put(3, telemetry_x, sky, sky_style)
     if s.sky_sample is not None:
         sample = s.sky_sample
-        if sample["errors"] or sample["refused"]:
-            put(4, telemetry_x, f"{sample['refused']} refused · {sample['errors']} errors", alert)
-        else:
-            unit = "batch" if sample["batches"] == 1 else "batches"
-            put(4, telemetry_x, f"{sample['curves']:,} curves · {sample['batches']:,} {unit}", dim)
+        unit = "batch" if sample["batches"] == 1 else "batches"
+        put(4, telemetry_x, f"{sample['curves']:,} curves · {sample['batches']:,} {unit}", dim)
     panel_width = min(width - 2, 140)
     left = (panel_width - 1) // 2
     for i in slots:

@@ -458,6 +458,44 @@ class Dashboard(unittest.TestCase):
         self.assertEqual([row[2] for row in state.recent], [
             "Sky 1 batch accepted · 64 curves", "Sky 2 batches accepted · 128 curves"])
 
+    def test_sky_header_recovers_while_lifetime_error_counts_stay_nonzero(self):
+        state = Session()
+        now = 1000
+        green, dim, alert = 1, 2, 3
+
+        def event(name, **fields):
+            state.update(dict(event=name, connection=1, utc=datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                              **fields))
+
+        def header():
+            screen = Mock()
+            screen.getmaxyx.return_value = (40, 140)
+            draw(screen, state, "—", (green, dim, alert), now)
+            return {c.args[2]: c.args[4] for c in screen.addnstr.call_args_list if c.args[0] < 5}
+
+        event("start", sky_threads=10)
+        event("miner_started", pid=123)
+        event("job", slot=0, height=100)
+        event("sky_result", outcome="unconfirmed", curves=64)
+        event("sky_sample", curves=128, batches=2, refused=1, errors=2)
+        event("sky_activity", phase="backoff", wait_s=30, last_threads=0, search_ms=0)
+        self.assertEqual(header()["SKY SEARCH  BACKOFF · 10 threads"], alert)
+        self.assertIn("Retry in 30s", header())
+        self.assertIn("128 curves · 2 batches", header())
+
+        event("sky_batch_received", curves=64)
+        recovered = header()
+        self.assertEqual(recovered["SKY SEARCH  SEARCH · 10 threads"], green)
+        self.assertNotIn("Retry in 30s", recovered)
+        event("sky_result", outcome="accepted", curves=64)
+        event("sky_sample", curves=192, batches=3, refused=1, errors=2)
+        self.assertEqual(header()["192 curves · 3 batches"], dim)
+        self.assertTrue(any(row[1] == "sky_result_warning" for row in state.recent))
+
+        event("sky_result", outcome="already_settled", curves=64)
+        self.assertIn("SKY SEARCH  FETCH · 10 threads", header())
+        self.assertIn("192 curves · 3 batches", header())
+
     def test_partial_record_and_reconnect_accounting(self):
         def line(name, conn, **fields):
             return json.dumps(dict(utc="2026-11-27T12:00:00+00:00",event=name,connection=conn,**fields)).encode()+b"\n"
