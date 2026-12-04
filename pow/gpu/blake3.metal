@@ -39,3 +39,9 @@ inline Hash compress(Hash cv, thread const uint *m, uint len, uint flags, Params
     }
     return {a^c,b^d};
 }
+
+inline Hash nonce_key(constant const uint *args, uint nonce) {
+    uint tail[16] = {args[8], args[9], args[10], nonce};
+    Hash cv = {uint4(args[0], args[1], args[2], args[3]), uint4(args[4], args[5], args[6], args[7])};
+    return compress(cv, tail, 16, (2u | 8u), args);
+}

@@ -1,0 +1,5 @@
+fixture,slot,dataset,height,block,source,file,weights_hash,sha256
+trained-C,0,kepler-v2,12458,,../2026-11-28-m1-max/fixtures.csv,../2026-11-28-m1-max/fixtures/kepler-C.weights,6fe1e9e9a7a07c76f7c63805ce473de7fb79eadc1b2691b232df848ba20d86ea,c26d9987d457081f5a2f12ff7cc8f572462f1bc40ae8a4c65a1f28d59c399561
+trained-C,1,tess,12457,,../2026-11-28-m1-max/fixtures.csv,../2026-11-28-m1-max/fixtures/tess-C.weights,b90c48bd6b3de313d772d919ff297bbf0d5085a5421bb433605c6d9ecc0d1f2f,22074fc3ffddbfb7df1c287f13d5b1f4c10dd39320351951492897632195f418
+rpc-23729,0,kepler-v2,23729,0a999cf961ea3b8c13af123ac2021ae9e11578f5dc83609c53d802c7e20416c8,https://neuralenginebyte.org/rpc,fixtures/rpc-23729/slot-0.weights,e92b176ba6e534c24f64a7dd05bbee7c5cf9992c3118088b6ef3805f61821cda,9d83a484120328e9d2b95ec8d298076ebdb55efebc0ee20056bfec643b68c08f
+rpc-23729,1,tess,23729,0a999cf961ea3b8c13af123ac2021ae9e11578f5dc83609c53d802c7e20416c8,https://neuralenginebyte.org/rpc,fixtures/rpc-23729/slot-1.weights,31dd006f11c97c524050977e5c897da264aa750bcf7f5b9c7e907d6709369052,ecffa7f5482a68a3f92e52dcf50d8d1b57e89aff872ce453bd94b1a743de789d

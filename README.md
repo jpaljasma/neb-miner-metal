@@ -12,6 +12,10 @@ For a direct connection, use a 1.1.0-compatible node. For pool mining, the adapt
 
 ## Combined-ticket benchmarks on M1 Max
 
+At share difficulty **65,536 or higher**, the M1 Max prepares the nonce key once on the GPU and reuses it across both model slots and the ticket finish. Against the release that already finished tickets on Metal, full-worker throughput rose **10.53%** (90% CI +8.70% to +12.39%) and **14.77%** (+11.80% to +17.82%) on two held-out model pairs at the cutoff. The worker used about **90.5% fewer CPU cycles per completed ticket**. Easier combined jobs use the existing CPU input preparation. [Worker rates, controls and raw measurements](pow/bench/results/2026-12-04-combined-inputs/README.md)
+
+### Moving the 96-byte finish to Metal
+
 Offline measurements on the 32-core M1 Max GPU used two held-out trained Kepler and TESS model pairs. The worker rows include steady-state CPU share verification and loopback submission at a deliberately frequent share target. The warm batch rows include both model scans and the BLAKE3 finish. The finish-only row starts with both model digests already computed.
 
 | Workload | CPU finish (tickets/s) | Metal finish (tickets/s) | Paired speedup (95% CI) |

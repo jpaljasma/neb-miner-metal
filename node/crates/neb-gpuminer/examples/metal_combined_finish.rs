@@ -52,11 +52,14 @@ mod apple {
         Ok(model)
     }
 
-    fn scanners(datasets: &[SharedDataset], models: &[Model; 2]) -> Result<[MetalScanner; 2], String> {
+    fn scanners(datasets: &[SharedDataset], models: &[Model; 2], inputs: bool) -> Result<[MetalScanner; 2], String> {
         let mut scanners =
             [MetalScanner::for_slot(datasets[0].clone(), 0)?, MetalScanner::for_slot(datasets[1].clone(), 1)?];
         for (scanner, model) in scanners.iter_mut().zip(models) {
             scanner.set_combined_mode(true)?;
+            if inputs {
+                scanner.enable_screen(); // use the stock worker's exhaustive matrix selection
+            }
             scanner.set_weights(model)?;
         }
         Ok(scanners)
@@ -101,6 +104,10 @@ mod apple {
         );
     }
 
+    fn labels(inputs: bool) -> [&'static str; 2] {
+        if inputs { ["stock", "prepared"] } else { ["host", "gpu"] }
+    }
+
     fn wall(
         scanners: &mut [MetalScanner; 2],
         arms: &mut [MetalCombiner],
@@ -108,6 +115,7 @@ mod apple {
         count: u32,
         repeats: usize,
         gpu_first: bool,
+        inputs: bool,
     ) -> Result<(), String> {
         assert!(repeats >= 2);
         let stage = if count == MAX { "wall" } else { "partial" };
@@ -132,8 +140,11 @@ mod apple {
                     let t = Instant::now();
                     let hits = scan(scanners, &mut arms[arm], job)?;
                     let ns = t.elapsed().as_nanos();
+                    if inputs {
+                        assert!(hits.windows(2).all(|pair| pair[0] < pair[1]));
+                    }
                     let hits = ordered_hits(hits, job);
-                    result(stage, ["host", "gpu"][arm], window, job, 1, ns, &hits);
+                    result(stage, labels(inputs)[arm], window, job, 1, ns, &hits);
                     if let Some(other) = &reference[window] {
                         assert_eq!(*other, hits, "wall hit parity at window {window}");
                     } else {
@@ -222,16 +233,122 @@ mod apple {
         panic!("unexpected zero CPU ticket");
     }
 
+    fn input_parity(
+        scanners: &mut [MetalScanner; 2],
+        arms: &mut [MetalCombiner],
+        datasets: &[SharedDataset],
+        models: &[Model; 2],
+        seed: u64,
+        job: Job,
+        digests: &[Vec<[u8; 32]>; 2],
+    ) -> Result<(), String> {
+        for arm in arms.iter_mut() {
+            for (slot, scanner) in scanners.iter_mut().enumerate() {
+                scanner.digests(&job.header, slot, job.start, job.count, arm.buffer(slot)?)?;
+                let actual = arm.buffer(slot)?.into_host()?;
+                assert_eq!(&actual[..job.count as usize], digests[slot].as_slice(), "exhaustive slot {slot}");
+            }
+        }
+        let mut reference = ShareBuffers::new();
+        // A fresh CPU key and stock-input digests identify each changed reservation.
+        for (i, original) in [job, Job::new(seed + 1, 1, PARTIAL), job].into_iter().enumerate() {
+            let shifted = Job { start: job.start - (i == 2) as u32, ..original };
+            let oracle = raw_digests(scanners, shifted)?;
+            let target = neb_block::Target(shifted.bound);
+            let expected: Vec<_> = (0..shifted.count)
+                .filter_map(|offset| {
+                    let index = offset as usize;
+                    let nonce = shifted.start + offset;
+                    target
+                        .admits(&combined_ticket(&[oracle[0][index], oracle[1][index]], &shifted.key(nonce)))
+                        .then_some(nonce)
+                })
+                .collect();
+            for arm in arms.iter_mut() {
+                let [a, b] = scanners;
+                let mut reversed = CombinedScan { scanners: vec![(1, b), (0, a)], combiner: arm };
+                assert_eq!(reversed.scan(&shifted.header, shifted.start, shifted.count, &shifted.bound)?, expected);
+                assert_eq!(scan(scanners, arm, shifted)?, expected);
+            }
+        }
+        // During lane fallback, one slot may write its CPU reference digest directly into
+        // the shared destination. Both traversal orders must still use the current header key.
+        for cpu_slot in 0..2 {
+            for first in 0..2 {
+                let mut small = Job::new(seed + 2 + (2 * cpu_slot + first) as u64, 1, 3);
+                small.start = u32::MAX - 2;
+                let streams: [Vec<_>; 2] = std::array::from_fn(|slot| {
+                    (0..small.count)
+                        .map(|i| {
+                            reference.slot_digest(&models[slot], &*datasets[slot], &small.key(small.start + i), slot)
+                        })
+                        .collect()
+                });
+                small.bound = combined_ticket(&[streams[0][1], streams[1][1]], &small.key(small.start + 1));
+                let target = neb_block::Target(small.bound);
+                let expected: Vec<_> = (0..small.count)
+                    .filter(|&i| {
+                        target.admits(&combined_ticket(
+                            &[streams[0][i as usize], streams[1][i as usize]],
+                            &small.key(small.start + i),
+                        ))
+                    })
+                    .map(|i| small.start + i)
+                    .collect();
+                for arm in arms.iter_mut() {
+                    for slot in [first, 1 - first] {
+                        let output = arm.buffer(slot)?;
+                        if slot == cpu_slot {
+                            output.into_host()?[..small.count as usize].copy_from_slice(&streams[slot]);
+                        } else {
+                            scanners[slot].digests(&small.header, slot, small.start, small.count, output)?;
+                        }
+                    }
+                    assert_eq!(
+                        arm.run(&small.header, small.start, small.count, 2, &small.bound)?,
+                        (expected.clone(), expected.len())
+                    );
+                }
+            }
+        }
+        let mut swapped = Job::new(seed + 7, 1, 3);
+        swapped.start = u32::MAX - 2;
+        let tickets: Vec<_> = (0..3)
+            .map(|i| {
+                let key = swapped.key(swapped.start + i);
+                let digest0 = reference.slot_digest(&models[1], &*datasets[1], &key, 0);
+                let digest1 = reference.slot_digest(&models[0], &*datasets[0], &key, 1);
+                combined_ticket(&[digest0, digest1], &key)
+            })
+            .collect();
+        swapped.bound = tickets[1];
+        let wanted: Vec<_> = tickets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| neb_block::Target(swapped.bound).admits(t).then_some(swapped.start + i as u32))
+            .collect();
+        for arm in arms.iter_mut() {
+            let [kepler, tess] = scanners;
+            let mut combined = CombinedScan { scanners: vec![(0, tess), (1, kepler)], combiner: arm };
+            assert_eq!(combined.scan(&swapped.header, swapped.start, swapped.count, &swapped.bound)?, wanted);
+        }
+        Ok(())
+    }
+
     fn parity(
         scanners: &mut [MetalScanner; 2],
         arms: &mut [MetalCombiner],
         datasets: &[SharedDataset],
         models: &[Model; 2],
         seed: u64,
+        inputs: bool,
     ) -> Result<(), String> {
         let mut job = Job::new(seed, 1, PARTIAL);
         job.start = u32::MAX - job.count + 1;
         let digests = raw_digests(scanners, job)?;
+        if inputs {
+            input_parity(scanners, arms, datasets, models, seed, job, &digests)?;
+        }
         let mut reference = ShareBuffers::new();
         for offset in [0, 1, 997, 2047, 2048, PARTIAL - 1] {
             let key = job.key(job.start + offset);
@@ -260,7 +377,7 @@ mod apple {
                 assert_eq!(got, reference, "end-to-end hit list at nonce-space edge");
                 let (got, _) = finish_once(combiner, &digests, job)?;
                 assert_eq!(got, reference, "isolated finisher hit list at nonce-space edge");
-                result("parity", ["host", "gpu"][arm], 0, job, 1, 0, &reference);
+                result("parity", labels(inputs)[arm], 0, job, 1, 0, &reference);
             }
         }
         Ok(())
@@ -270,7 +387,7 @@ mod apple {
         let args: Vec<_> = env::args().skip(1).collect();
         let [dataset, fixture, stage, order, seed, repeats] = args.as_slice() else {
             return Err(
-                "usage: metal_combined_finish DATASET FIXTURE {stock,wall,finish,parity} {stock,ab,ba} SEED REPEATS"
+                "usage: metal_combined_finish DATASET FIXTURE {stock,wall,finish,parity,inputs-stock,inputs-wall,inputs-parity} {stock,ab,ba} SEED REPEATS"
                     .into(),
             );
         };
@@ -281,30 +398,51 @@ mod apple {
         assert_eq!(datasets.len(), 2);
         let fixture = Path::new(fixture);
         let models = [load_model(fixture, 0)?, load_model(fixture, 1)?];
-        let mut scanners = scanners(&datasets, &models)?;
-        let mut arms = vec![make_combiner(false)?];
+        let inputs = matches!(stage.as_str(), "inputs-wall" | "inputs-parity" | "inputs-stock");
+        let stage = if inputs { stage.trim_start_matches("inputs-") } else { stage.as_str() };
+        let mut scanners = scanners(&datasets, &models, inputs)?;
+        if inputs && scanners[0].device_name() != "Apple M1 Max" {
+            return Err("combined input replay requires the qualified Apple M1 Max".into());
+        }
+        let control = if inputs {
+            #[cfg(feature = "metal-input-replay")]
+            {
+                MetalCombiner::gpu_only(MAX)?
+            }
+            #[cfg(not(feature = "metal-input-replay"))]
+            {
+                return Err("build with metal-input-replay to compare exhaustive inputs".into());
+            }
+        } else {
+            make_combiner(false)?
+        };
+        let mut arms = vec![control];
         let gpu_first = match order.as_str() {
             "ab" | "ba" => {
-                arms.push(make_combiner(true)?);
+                #[cfg(feature = "metal-input-replay")]
+                let treatment = if inputs { MetalCombiner::prepared_inputs(MAX)? } else { make_combiner(true)? };
+                #[cfg(not(feature = "metal-input-replay"))]
+                let treatment = make_combiner(true)?;
+                arms.push(treatment);
                 order == "ba"
             }
             "stock" if stage == "stock" => false,
             _ => return Err("invalid arm order".into()),
         };
         println!("stage,arm,window,start,batch,repeats,wall_ns,hits,fingerprint");
-        match stage.as_str() {
+        match stage {
             "stock" if order == "stock" => {
-                parity(&mut scanners, &mut arms, &datasets, &models, seed)?;
-                wall(&mut scanners, &mut arms, seed, MAX, repeats, false)?;
-                wall(&mut scanners, &mut arms, seed, PARTIAL, 4, false)?;
-                finish(&mut scanners, &mut arms, seed, 64, false)
+                parity(&mut scanners, &mut arms, &datasets, &models, seed, inputs)?;
+                wall(&mut scanners, &mut arms, seed, MAX, repeats, false, inputs)?;
+                wall(&mut scanners, &mut arms, seed, PARTIAL, 4, false, inputs)?;
+                if inputs { Ok(()) } else { finish(&mut scanners, &mut arms, seed, 64, false) }
             }
             "wall" => {
-                wall(&mut scanners, &mut arms, seed, MAX, repeats, gpu_first)?;
-                wall(&mut scanners, &mut arms, seed, PARTIAL, 2 * repeats, gpu_first)
+                wall(&mut scanners, &mut arms, seed, MAX, repeats, gpu_first, inputs)?;
+                wall(&mut scanners, &mut arms, seed, PARTIAL, 2 * repeats, gpu_first, inputs)
             }
             "finish" => finish(&mut scanners, &mut arms, seed, repeats, gpu_first),
-            "parity" => parity(&mut scanners, &mut arms, &datasets, &models, seed),
+            "parity" => parity(&mut scanners, &mut arms, &datasets, &models, seed, inputs),
             _ => Err("invalid replay stage".into()),
         }
     }

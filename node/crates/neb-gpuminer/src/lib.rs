@@ -211,6 +211,8 @@ pub struct CudaDigestBuffer<'a> {
 
 /// Hashes the digests of the slots of a device into the tickets that cover every slot (`pow/gpu/combined_cuda.h`).
 pub trait Combiner: Send {
+    /// Bind device policy to the actual job target before model probes and audits use synthetic bounds.
+    fn set_job_target(&mut self, _target: &[u8; 32]) {}
     /// Most nonces one run can cover.
     fn capacity(&self) -> u32;
     /// Slots it has a buffer for.
@@ -713,6 +715,7 @@ pub fn spawn_worker_combined(
                     session.wait_for_job_change(Some(unit), Duration::from_millis(200));
                     continue;
                 };
+                combiner.set_job_target(&unit.share_target.0);
                 let guarded =
                     |lanes: &[WorkerLane]| parts.iter().any(|(d, _)| lanes[*d as usize].device.fallback.is_some());
                 let replace = |lanes: &mut [WorkerLane], why: &str| {
