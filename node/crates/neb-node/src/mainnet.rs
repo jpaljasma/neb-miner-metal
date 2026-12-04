@@ -42,6 +42,10 @@ pub const GENESIS_BITS: u32 = 0xC7B3_8C00;
 /// The datasets of the network file, in slot order, both for the KEP1 network: the Kepler DR24 transit signals
 /// (planet candidate or false positive) and the TESS signals of Astronet-Triage-v2 (eclipse or junk).
 /// `tools/make_mainnet_datasets.py` builds the file.
+/// The height from which the ticket of an attempt covers both slots and the coinbase names the models of the
+/// parent (spec/combined-ticket.md). Below it nothing changes; a node without this height leaves the chain there.
+pub const COMBINED_FROM: u32 = 30_420;
+
 pub const DATASET_NAMES: [&str; 2] = ["kepler-v2", "tess"];
 
 /// BLAKE3 of the dataset set file of the main network.
@@ -139,6 +143,7 @@ pub fn chain_params(datasets: Vec<SharedDataset>) -> ChainParams {
         project_share_lock: project_share_lock(),
         datasets,
         upgrades: Vec::new(),
+        combined_from: Some(COMBINED_FROM),
     }
 }
 
@@ -218,6 +223,10 @@ mod tests {
         assert_eq!((models[0].arch(), models[1].arch()), (Arch::Kep1, Arch::Kep1));
         assert_ne!(models[0].weights_hash(), models[1].weights_hash(), "each slot starts from its own weights");
         assert_eq!((net.chain.slots(), net.chain.check_upgrades()), (2, Ok(())));
+        // the ticket covers both slots from the height of docs/mainnet.md, an even height, and not before
+        assert_eq!((COMBINED_FROM, COMBINED_FROM % 2), (30_420, 0));
+        assert!(!net.chain.combined_at(COMBINED_FROM - 1) && net.chain.combined_at(COMBINED_FROM));
+        assert!(!net.chain.commits_models_at(COMBINED_FROM - 1) && net.chain.commits_models_at(COMBINED_FROM));
     }
 
     #[test]

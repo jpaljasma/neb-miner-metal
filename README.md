@@ -4,6 +4,12 @@ If you have an Apple silicon Mac, its GPU can contribute to NEB’s Kepler and T
 
 We’d like to contribute this backend to NEB. A starting point for upstream review is the exhaustive scanner behind the optional `metal` Cargo feature. Run the offline benchmark below to compare every byte of 8,192 GPU tickets per model against the CPU on the same jobs. The selective pool scanner and terminal dashboard can be evaluated separately. [Metal scanner](node/crates/neb-gpuminer/src/metal_scanner.rs) · [CPU parity benchmark](docs/metal-benchmark.md)
 
+## NEB 1.1.0 compatibility
+
+The mining rule changes at **mainnet height 30,420** (testnet3 height 200). Until then, each job uses one model. From activation, the node supplies both models. Metal computes a gradient digest for every nonce on each model, using a separate ChaCha8 sample stream for each slot. The CPU hashes the two ordered digests and the header key together and checks each candidate against the reference. A completed attempt counts once. The historical Kepler and TESS benchmark tables below measure the single-model rule. [Upstream release](https://github.com/SilasEigen/neb/releases/tag/v1.1.0) · [Combined ticket specification](spec/combined-ticket.md) · [Metal compatibility checks](docs/metal-combined-ticket.md)
+
+For a direct connection, use a 1.1.0-compatible node. For pool mining, the adapter recognizes the documented mainnet `neb-pool/1` jobs that identify both sets of weights. Suprnova’s published positional protocol currently describes a single model. At or above the activation height the adapter refuses a single-model job and waits for compatible work. Suprnova’s post-upgrade production wire format and credited shares still need confirmation. [Pool specification](spec/pool.md) · [Suprnova protocol](https://neb.suprnova.cc/CoinInfos.html#stratum)
+
 ## Dense exhaustive mining on M1 Max
 
 On a captured Kepler job that selected exhaustive scanning, the 32-core M1 Max improved from **1.28 to 2.14 MH/s** (+67.24%). Over four matched 16-second visits the miner returned **504 verified shares before the next header arrived**, up from 332. On held-out TESS weights, exhaustive throughput rose from **1.43 to 2.43 MH/s** (+69.57%). The GPU computes every ticket with 8×8 SIMD-group matrix operations, staging 128 input columns at a time.

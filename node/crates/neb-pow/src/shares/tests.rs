@@ -276,3 +276,87 @@ fn packed_zero_output_error_preserves_linear_inputs_and_leaves_convolution_scrat
         assert_eq!(offset, end);
     }
 }
+
+fn tagged(tag: &[u8], a: u32, b: u32) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(tag);
+    h.update(&a.to_le_bytes());
+    h.update(&b.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+// The combined ticket of vectors/combined-ticket.txt: two slots (the test datasets of KEP1 and RET2), two states,
+// eight attempts each. Every model hash, sample index, digest and ticket of the file is recomputed here.
+#[test]
+fn combined_ticket_vectors_replay_bit_exact() {
+    let archs = [Arch::Kep1, Arch::Ret2];
+    let sets: Vec<SyntheticDataset2> = archs.iter().map(|a| SyntheticDataset2::new(*a)).collect();
+    let seed =
+        |s: usize| *blake3::hash(&[b"neb-combined-seed".as_slice(), &(s as u32).to_le_bytes()].concat()).as_bytes();
+    let first: Vec<Model> = archs.iter().enumerate().map(|(s, a)| Model::from_seed_arch(*a, &seed(s))).collect();
+    let second: Vec<Model> = (0..2)
+        .map(|s| {
+            let mut sum = GradSum::new();
+            for j in 0..32 {
+                sum.add(&first[s], &sets[s], &tagged(b"neb-combined-step", s as u32, j));
+            }
+            let mut m = first[s].clone();
+            sum.apply(&mut m);
+            m
+        })
+        .collect();
+    let states = [first, second];
+    let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+    let text = vectors("combined-ticket.txt");
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("neb-combined-ticket-vectors 1"));
+    let (mut models, mut tickets) = (0, 0);
+    for line in lines {
+        let f: Vec<&str> = line.split(' ').collect();
+        let (n, j): (usize, usize) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+        let want = if f[0] == "model" {
+            models += 1;
+            let (w, r) = states[n][j].hashes();
+            format!("model {n} {j} {} {} {}", archs[j].id().unwrap(), hex(&w), hex(&r))
+        } else {
+            tickets += 1;
+            let key = tagged(b"neb-combined-key", n as u32, j as u32);
+            let mut buffers = ShareBuffers::new();
+            let digests: Vec<[u8; 32]> =
+                (0..2).map(|s| buffers.slot_digest(&states[n][s], &sets[s], &key, s)).collect();
+            let list = |s: usize| slot_indices(&key, s, SYN_N).map(|i| i.to_string()).join(",");
+            // slot 0 reads the samples of a share of the single-slot rule, so its digest is that share's digest
+            assert_eq!(digests[0], share_eval(&states[n][0], &sets[0], &key).digest);
+            assert_eq!(slot_indices(&key, 0, SYN_N), share_indices(&key, SYN_N));
+            format!(
+                "ticket {n} {j} {} {} {} {} {} {}",
+                hex(&key),
+                hex(&digests[0]),
+                hex(&digests[1]),
+                hex(&combined_ticket(&digests, &key)),
+                list(0),
+                list(1)
+            )
+        };
+        assert_eq!(line, want);
+    }
+    assert_eq!((models, tickets), (4, 16));
+}
+
+// A share added through its slot gives the gradient sum of the same share added the usual way when the slot is 0,
+// and another sum on slot 1, whose samples differ.
+#[test]
+fn a_slot_share_sums_the_gradient_of_its_own_samples() {
+    let ds = SyntheticDataset2::new(Arch::Kep1);
+    let model = Model::from_seed_arch(Arch::Kep1, &[7; 32]);
+    let key = [9u8; 32];
+    let (mut usual, mut slot0, mut slot1) = (GradSum::new(), GradSum::new(), GradSum::new());
+    usual.add(&model, &ds, &key);
+    let d0 = slot0.try_add_slot(&model, &ds, &key, 0).unwrap();
+    let d1 = slot1.try_add_slot(&model, &ds, &key, 1).unwrap();
+    assert_eq!(usual.sums(), slot0.sums());
+    assert_eq!(d0, share_eval(&model, &ds, &key).digest);
+    assert_ne!(slot_indices(&key, 0, SYN_N), slot_indices(&key, 1, SYN_N));
+    assert_ne!(d0, d1);
+    assert_ne!(usual.sums(), slot1.sums());
+}

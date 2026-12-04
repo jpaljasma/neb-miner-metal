@@ -365,9 +365,9 @@ fn a_record_of_another_round_is_refused() {
     let mut state = easy_state();
     mine_chain(&mut state, 6);
     let (tip, id) = (state.tip().header, state.tip_id());
-    assert!(state.share_round(&id).is_some());
-    assert!(state.share_round(&tip.parent).is_some());
-    assert!(state.share_round(&[9u8; 32]).is_none());
+    assert!(state.share_round_on(&id).is_some());
+    assert!(state.share_round_on(&tip.parent).is_some());
+    assert!(state.share_round_on(&[9u8; 32]).is_none());
     assert_eq!(state.check_share(&[9u8; 32], &rec(1, T0, 1)), None);
     // A record that meets the target for headers whose parent is the tip but not for the parent of the tip.
     let record = (0..200)

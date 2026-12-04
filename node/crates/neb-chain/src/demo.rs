@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::block::{Block, MAX_SHARES_PER_BLOCK, ShareRecord};
-use crate::model::{share_key, share_target};
+use crate::model::{attempt_ticket, share_key, share_target};
 use crate::state::{ChainParams, ChainState, project_share, subsidy};
 use crate::tx::{LOCK_MULTISIG, LOCK_SINGLE, Transaction, TxIn, TxOut};
 use neb_block::{Header, Target};
@@ -27,6 +27,7 @@ pub fn demo_params(anchor_time: u32, project_lock: [u8; 32]) -> ChainParams {
         project_share_lock: project_lock,
         datasets: vec![Arc::new(SyntheticDataset::new())],
         upgrades: Vec::new(),
+        combined_from: None,
     }
 }
 
@@ -52,6 +53,7 @@ pub fn easy_params(anchor_time: u32, project_lock: [u8; 32]) -> ChainParams {
         project_share_lock: project_lock,
         datasets: vec![Arc::new(SyntheticDataset::new())],
         upgrades: Vec::new(),
+        combined_from: None,
     }
 }
 
@@ -71,13 +73,13 @@ pub fn mine_next(state: &ChainState, txs: Vec<Transaction>, shares: Vec<ShareRec
     block.header.bits = state.params.difficulty.next_bits(state.height(), state.tip_time()).expect("difficulty");
     let target = Target::from_bits(block.header.bits).expect("bits");
     let round_target = share_target(block.header.bits).expect("bits");
-    let model = state.tip_model();
+    let (models, height) = (state.tip_models(), state.height() + 1);
     let mut buffers = ShareBuffers::new();
     let mut round = Vec::new();
     for nonce in 0.. {
         let record = ShareRecord { body_root: block.header.body_root, time: block.header.time, nonce };
         let key = share_key(&record, block.header.parent, block.header.bits);
-        let ticket = buffers.ticket(&model, &**state.params.dataset_at(state.height() + 1), &key);
+        let ticket = attempt_ticket(&state.params, &mut buffers, height, &models, &key);
         if round_target.admits(&ticket) && round.len() < MAX_SHARES_PER_BLOCK {
             round.push(record);
         }
@@ -95,7 +97,9 @@ pub fn mine_next(state: &ChainState, txs: Vec<Transaction>, shares: Vec<ShareRec
 pub fn mine_plain(state: &ChainState, shares: Vec<ShareRecord>) -> (Block, Vec<ShareRecord>) {
     let height = state.height() + 1;
     let reward = subsidy(height);
-    mine_next(state, vec![coinbase(height, MINER_LOCK, PROJECT_LOCK, reward - project_share(reward))], shares)
+    let mut coinbase = coinbase(height, MINER_LOCK, PROJECT_LOCK, reward - project_share(reward));
+    coinbase.inputs[0].witness = state.params.coinbase_witness(height, &state.tip_models(), &[0u8; 8]);
+    mine_next(state, vec![coinbase], shares)
 }
 
 /// A coinbase paying `miner_amount` to `miner_lock` and the project share to

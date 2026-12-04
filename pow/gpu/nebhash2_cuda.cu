@@ -22,11 +22,12 @@ __device__ __forceinline__ int rsh(int x, int n) { return n == 0 ? x : (x + (1 <
   x[a] += x[b]; x[d] = rotl32(x[d] ^ x[a], 16); x[c] += x[d]; x[b] = rotl32(x[b] ^ x[c], 12); \
   x[a] += x[b]; x[d] = rotl32(x[d] ^ x[a], 8);  x[c] += x[d]; x[b] = rotl32(x[b] ^ x[c], 7);
 
-static __device__ void chacha8_block0(const uint32_t key[8], uint32_t out[16]) {
+// Block `counter` of the ChaCha8 keystream: block s gives the sample indices of slot s (neb_slot_indices).
+static __device__ void chacha8_block(const uint32_t key[8], uint32_t counter, uint32_t out[16]) {
   uint32_t s[16], x[16];
   s[0] = 0x61707865u; s[1] = 0x3320646eu; s[2] = 0x79622d32u; s[3] = 0x6b206574u;
   for (int i = 0; i < 8; i++) s[4 + i] = key[i];
-  s[12] = 0; s[13] = 0; s[14] = 0; s[15] = 0;
+  s[12] = counter; s[13] = 0; s[14] = 0; s[15] = 0;
   for (int i = 0; i < 16; i++) x[i] = s[i];
   for (int r = 0; r < 4; r++) {
     QR(0, 4, 8, 12) QR(1, 5, 9, 13) QR(2, 6, 10, 14) QR(3, 7, 11, 15)
@@ -111,7 +112,8 @@ static __device__ int window_argmax(const neb2_layer &L, const int8_t *a, int g,
 __global__ void __launch_bounds__(THREADS) neb2_kernel(const int8_t *__restrict__ wg, const uint8_t *__restrict__ data,
                                                        const uint8_t *__restrict__ labels, uint32_t n, uint8_t *scratch,
                                                        uint32_t h0[20], uint32_t start, uint32_t count,
-                                                       const uint32_t *bound, uint32_t *hits, uint32_t max_hits) {
+                                                       const uint32_t *bound, uint32_t *hits, uint32_t max_hits,
+                                                       uint32_t slot, uint32_t *digests) {
   extern __shared__ int8_t W[];  // the weights, then the per-block values below
   __shared__ uint32_t key[8], idx[NEB_NB], lanes[8];
   __shared__ int label[NEB_NB];
@@ -129,7 +131,7 @@ __global__ void __launch_bounds__(THREADS) neb2_kernel(const int8_t *__restrict_
     b3_compress(iv, b0, 64, 1u, cv);
     b3_compress(cv, b1, 16, 2u | 8u, k);
     for (int i = 0; i < 8; i++) key[i] = k[i];
-    chacha8_block0(k, u);
+    chacha8_block(k, slot, u);
     for (int j = 0; j < NEB_NB; j++) {
       idx[j] = (uint32_t)(((unsigned long long)u[j] * n) >> 32);
       label[j] = labels[idx[j]];
@@ -317,7 +319,10 @@ __global__ void __launch_bounds__(THREADS) neb2_kernel(const int8_t *__restrict_
   }
   for (int k = 0; k < 8; k++) atomicAdd(&lanes[k], lane[k]);
   __syncthreads();
-  if (tid == 0) {
+  if (tid == 0 && digests) {
+    // the digest of the slot, for a ticket that covers every slot (combined_cuda.h)
+    for (int i = 0; i < 8; i++) digests[8 * (size_t)blockIdx.x + i] = lanes[i];
+  } else if (tid == 0) {
     // ticket = BLAKE3(digest || key): one 64-byte block, CHUNK_START | CHUNK_END | ROOT
     uint32_t blk[16], iv[8], t[8];
     for (int i = 0; i < 8; i++) { blk[i] = lanes[i]; blk[8 + i] = key[i]; iv[i] = kIV[i]; }
@@ -419,7 +424,7 @@ int neb2_scan_run(neb2_scan *s, const uint8_t *header, uint32_t start, uint32_t 
   for (uint32_t done = 0; done < count; done += BATCH) {
     const uint32_t part = count - done < BATCH ? count - done : BATCH;
     neb2_kernel<<<part, THREADS, (size_t)s->nweights>>>(s->d_w, s->d_data, s->d_labels, s->n, s->d_scratch, s->d_header,
-                                                         start + done, part, s->d_bound, s->d_hits, s->max_hits);
+                                                         start + done, part, s->d_bound, s->d_hits, s->max_hits, 0, NULL);
     TRY(cudaGetLastError());
   }
   uint32_t found = 0;
@@ -427,6 +432,22 @@ int neb2_scan_run(neb2_scan *s, const uint8_t *header, uint32_t start, uint32_t 
   *nhits = found;
   if (found > 0)
     TRY(cudaMemcpy(hits, s->d_hits + 1, (size_t)(found < s->max_hits ? found : s->max_hits) * 4, cudaMemcpyDeviceToHost));
+  return 0;
+}
+
+int neb2_scan_digests(neb2_scan *s, const uint8_t *header, uint32_t slot, uint32_t start, uint32_t count,
+                      uint32_t *d_digests) {
+  if (count == 0 || count > s->capacity || slot >= NEB_MAX_SLOTS || !d_digests) return (int)cudaErrorInvalidValue;
+  TRY(cudaSetDevice(s->device));
+  TRY(cudaMemcpyToSymbol(P, &s->plan, sizeof s->plan));
+  TRY(cudaMemcpy(s->d_header, header, 80, cudaMemcpyHostToDevice));
+  for (uint32_t done = 0; done < count; done += BATCH) {
+    const uint32_t part = count - done < BATCH ? count - done : BATCH;
+    neb2_kernel<<<part, THREADS, (size_t)s->nweights>>>(s->d_w, s->d_data, s->d_labels, s->n, s->d_scratch, s->d_header,
+                                                         start + done, part, s->d_bound, s->d_hits, s->max_hits, slot,
+                                                         d_digests + 8 * (size_t)done);
+    TRY(cudaGetLastError());
+  }
   return 0;
 }
 

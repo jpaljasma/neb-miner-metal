@@ -479,8 +479,8 @@ impl Node {
     }
 
     /// As `accept_block`. A peer session passes its budget, which is spent
-    /// only when the block reaches the proof check: one token for the proof
-    /// of the block and one for each share (spec/node.md section 8.1). The
+    /// only when the block reaches the proof check: one token per model evaluated for the proof
+    /// of the block and for each share (spec/node.md section 8.1). The
     /// proof and the shares are checked on the models of the parent and the
     /// grandparent, so a block whose parent is unknown, or whose parent model
     /// is not kept, is refused as an orphan.
@@ -515,7 +515,7 @@ impl Node {
         };
         // The node lock is released: waiting for tokens may take seconds.
         if let (true, Some(budget)) = (self.verify_pow, budget) {
-            for _ in 0..1 + block.shares.len() {
+            for _ in 0..(1 + block.shares.len()) * self.evaluations_at(height) {
                 budget.wait();
             }
         }
@@ -634,13 +634,17 @@ impl Node {
         work.make_job(state, mempool, miner_lock, now)
     }
 
-    /// The frames a miner needs to work on job `id`: the model frame of the
-    /// parent model, then the job (spec/shares.md section 11.5). One buffer,
-    /// so that a session never holds a job without its model.
+    /// The frames a miner needs to work on job `id`: the model frame of each
+    /// model the job is evaluated on, in slot order, then the job
+    /// (spec/shares.md section 11.5). One buffer, so that a session never
+    /// holds a job without its models.
     pub fn work_frames(&self, id: u64) -> Option<Vec<u8>> {
         let inner = self.inner.lock().expect("node lock");
         let template = inner.work.job(id)?;
-        let mut frames = neb_work::model_frame(template.slot, &template.model);
+        let mut frames = Vec::new();
+        for part in &template.on.parts {
+            frames.extend_from_slice(&neb_work::model_frame(part.dataset_index, &part.model));
+        }
         frames.extend_from_slice(&template.job.encode());
         Some(frames)
     }

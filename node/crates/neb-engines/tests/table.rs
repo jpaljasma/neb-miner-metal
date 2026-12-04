@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use neb_block::Target;
 use neb_engines::table::Table;
-use neb_engines::{AUDIT_INTERVAL, Engine, EngineKind, test_models_v2};
+use neb_engines::{AUDIT_INTERVAL, Engine, EngineKind, combined_attempt, test_models_v2};
 use neb_pow::shares::{
-    Arch, Dataset, Model, SharedDataset, SyntheticDataset, SyntheticDataset2, sample_grad, sample_grad_packed,
-    share_eval,
+    Arch, Dataset, Model, ShareBuffers, SharedDataset, SyntheticDataset, SyntheticDataset2, combined_ticket,
+    sample_grad, sample_grad_packed, share_eval,
 };
 
 const ARCHS: [Arch; 2] = [Arch::Kep1, Arch::Ret2];
@@ -223,6 +223,60 @@ fn the_check_of_a_new_model_catches_a_wrong_table() {
     let key = key("neb-table-fault", 6, 0);
     let a = engine.worker().attempt(&prepared, &key, &nothing(), &nothing());
     assert_eq!(a.ticket, share_eval(&model, &*ds, &key).ticket);
+}
+
+/// An attempt that covers both slots: the table engines give the ticket of the reference (the digest of each slot on
+/// its own samples and model, hashed with the key), on trained models too, and the reference confirms every hit.
+#[test]
+fn a_combined_attempt_of_the_table_engines_equals_the_reference() {
+    let datasets: Vec<SharedDataset> = ARCHS.iter().map(|a| synthetic(*a)).collect();
+    let engines: Vec<Arc<Engine>> = datasets.iter().map(|d| Engine::new(EngineKind::Table, d.clone())).collect();
+    assert!(engines.iter().all(|e| e.active() == EngineKind::Table));
+    let mut workers: Vec<_> = engines.iter().map(|e| e.worker()).collect();
+    let mut buffers = ShareBuffers::new();
+    for round in 0..2usize {
+        // the initial models, then a trained model of each network
+        let models: Vec<Arc<Model>> = ARCHS
+            .iter()
+            .zip(&datasets)
+            .map(|(a, d)| match round {
+                0 => initial(*a),
+                _ => Arc::new(test_models_v2(*a, &**d).pop().expect("a test model").1),
+            })
+            .collect();
+        let parts: Vec<_> = models.iter().enumerate().map(|(s, m)| (s, engines[s].prepare(m))).collect();
+        for k in 0..keys_per_case() {
+            let key = key("neb-table-combined", round as u32, k);
+            let digests: Vec<[u8; 32]> =
+                (0..2).map(|s| buffers.slot_digest(&models[s], &*datasets[s], &key, s)).collect();
+            let want = combined_ticket(&digests, &key);
+            let got = combined_attempt(&mut workers, &parts, &key, &top_byte_zero(), &nothing());
+            assert_eq!(got.ticket, want, "round {round} key {k}");
+            assert_eq!((got.share, got.block), (want[31] == 0, false));
+        }
+    }
+    for e in &engines {
+        let s = e.stats();
+        assert!(s.verified_hits > 0 && s.mismatches == 0 && !s.disabled, "{s:?} {:?}", e.messages());
+    }
+}
+
+/// A wrong digest from the table of one slot is caught by the reference on a claimed hit, and the attempt is then
+/// decided by the reference.
+#[test]
+fn a_wrong_digest_in_a_combined_attempt_switches_the_engine_off() {
+    let datasets: Vec<SharedDataset> = ARCHS.iter().map(|a| synthetic(*a)).collect();
+    let engines: Vec<Arc<Engine>> = datasets.iter().map(|d| Engine::new(EngineKind::Table, d.clone())).collect();
+    let models: Vec<Arc<Model>> = ARCHS.iter().map(|a| initial(*a)).collect();
+    let parts: Vec<_> = models.iter().enumerate().map(|(s, m)| (s, engines[s].prepare(m))).collect();
+    let mut workers: Vec<_> = engines.iter().map(|e| e.worker()).collect();
+    engines[1].inject_fault(1, false);
+    let mut buffers = ShareBuffers::new();
+    let key = key("neb-table-combined-fault", 0, 0);
+    let digests: Vec<[u8; 32]> = (0..2).map(|s| buffers.slot_digest(&models[s], &*datasets[s], &key, s)).collect();
+    let got = combined_attempt(&mut workers, &parts, &key, &everything(), &nothing());
+    assert_eq!(got.ticket, combined_ticket(&digests, &key));
+    assert!(engines[1].stats().disabled && !engines[0].stats().disabled);
 }
 
 #[test]

@@ -32,6 +32,8 @@ pub mod work;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_combined;
+#[cfg(test)]
 mod tests_shares;
 #[cfg(test)]
 mod tests_snapshot;
@@ -40,8 +42,8 @@ mod tests_upgrade;
 
 pub use block::{Block, ShareRecord};
 pub use model::{
-    MODEL_DEPTH, Models, ProofError, SHARE_RATIO_LOG2, initial_models, models_hash, share_key, share_target, slot,
-    upgrade_model, verify_block,
+    AttemptModels, AttemptPart, MODEL_DEPTH, Models, ProofError, SHARE_RATIO_LOG2, initial_models, models_hash,
+    share_key, share_target, slot, upgrade_model, verify_block,
 };
 pub use state::{ChainError, ChainParams, ChainState, OutPoint, Upgrade, Utxo};
 pub use tx::{COIN, Transaction, TxIn, TxOut};

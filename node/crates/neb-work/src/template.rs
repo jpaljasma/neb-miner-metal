@@ -19,24 +19,23 @@
 //! as any other block.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 
 use neb_block::{Header, Target};
-use neb_pow::shares::{Model, ShareBuffers};
+use neb_pow::shares::ShareBuffers;
 
 use crate::frames::Job;
 use crate::mempool::Mempool;
 use neb_chain::Block;
 use neb_chain::block::{ShareRecord, body_root_of, shares_root};
-use neb_chain::model::{share_key, share_target};
+use neb_chain::model::{AttemptModels, share_key, share_target};
 use neb_chain::state::{ChainState, project_share, subsidy};
 use neb_chain::tx::{LOCK_MULTISIG, LOCK_SINGLE, Transaction, TxIn, TxOut, h};
 
 /// Bytes of mempool transactions in a template: the block limit of 1 000 000
 /// bytes (spec/node.md section 5.4) minus 10 752 for the rest of the block. The
-/// rest is at most 80 (header) + 3 (transaction count) + 158 (coinbase with a
-/// 32-byte extranonce: 1 + 1 + (32 + 4 + 1 + 36) + 1 + 2 * 41) + 3 (share
-/// count) + 40 * 256 (share list) = 10 484 bytes.
+/// rest is at most 80 (header) + 3 (transaction count) + 190 (coinbase with a
+/// 32-byte extranonce and the hash of the parent state: 1 + 1 + (32 + 4 + 1 + 68)
+/// + 1 + 2 * 41) + 3 (share count) + 40 * 256 (share list) = 10 516 bytes.
 const BODY_BUDGET: usize = 1_000_000 - 10_752;
 /// Share records kept for one parent (spec/shares.md section 11.5).
 pub const MAX_STORED_SHARES: usize = 1024;
@@ -125,14 +124,10 @@ pub struct Template {
     pub txs: Vec<Transaction>,
     /// The share list of the block (spec/shares.md section 11.2).
     pub shares: Vec<ShareRecord>,
-    /// The model the job's block works on (its slot in the state of the parent), on
-    /// which the attempts and shares of the job are evaluated.
-    pub model: Arc<Model>,
-    /// The index of the dataset of the job in the network file, sent to the miner in the model frame: the slot of the
-    /// model, or the dataset of an upgrade of that slot (spec/shares.md sections 11.5 and 11.7).
-    pub slot: u8,
-    /// That dataset.
-    pub dataset: neb_pow::shares::SharedDataset,
+    /// What the attempts and shares of the job are evaluated on, in the state of the parent: one model with its
+    /// dataset, or one per slot. Each goes to the miner in a model frame, in this order, with the index of its dataset
+    /// in the network file (spec/shares.md sections 11.5 and 11.7).
+    pub on: AttemptModels,
     /// The reference header of the job: all-zero extranonce, `time_start`,
     /// nonce 0. A nonce reported on the job is the record of this header with
     /// that nonce (spec/shares.md section 11.5).
@@ -282,10 +277,9 @@ impl Work {
         }
 
         let outputs = coinbase_outputs(miner_amount as u64, share, miner_lock, state.params.project_share_lock);
+        let tip_models = state.tip_models();
         let coinbase_tx = |ex: u8| {
-            let mut witness = Vec::new();
-            witness.extend_from_slice(&height.to_le_bytes());
-            witness.extend_from_slice(&vec![ex; self.extranonce_size as usize]);
+            let witness = state.params.coinbase_witness(height, &tip_models, &vec![ex; self.extranonce_size as usize]);
             Transaction {
                 version: 1,
                 inputs: vec![TxIn { prev_txid: [0u8; 32], prev_index: 0xFFFF_FFFF, witness }],
@@ -362,9 +356,8 @@ impl Work {
         txs.extend(chosen);
         let base =
             build_block(&job, &txs, &shares, &vec![0u8; job.extranonce_size as usize], job.time_start, 0)?.header;
-        let slot = state.params.dataset_index_at(height) as u8;
-        let dataset = state.params.dataset_at(height).clone();
-        self.jobs.insert(id, Template { job, txs, shares, model: state.tip_model(), slot, dataset, base });
+        let on = state.params.attempt_models(height, &state.tip_models());
+        self.jobs.insert(id, Template { job, txs, shares, on, base });
         // Ids increase, so the first key is the oldest job.
         while self.jobs.len() > KEPT_JOBS {
             self.jobs.pop_first();
@@ -386,7 +379,7 @@ impl Work {
         let parent = template.base.parent;
         if check {
             let key = share_key(&record, parent, template.base.bits);
-            let ticket = ShareBuffers::new().ticket(&template.model, &*template.dataset, &key);
+            let ticket = template.on.ticket(&mut ShareBuffers::new(), &key);
             if !Target(template.job.share_target).admits(&ticket) {
                 return Err("the ticket is above the share target".into());
             }

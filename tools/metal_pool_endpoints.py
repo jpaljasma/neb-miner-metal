@@ -28,7 +28,11 @@ METRICS = {
     "LowestStratumLatency": "stratum_subscribe_ms",
     "LeastBusy": "application_responsiveness_proxy",
 }
-MINER_AGENT = "neb-miner-metal/1.0.9"
+MINER_AGENT = "neb-miner-metal/1.0.9+combined30420"
+SUBSCRIBE_PARAMS = (MINER_AGENT, "neb-pool/1")
+MAINNET_CHAIN_ID = "da2f5af7bb4c5e2bcc8d558b2f4f01d4c88557a943e6cff9cd035638fe9439ae"
+# The native Metal worker independently pins the dataset file it opens.
+MAINNET_DATASET_HASH = "790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72"
 PROBE_TIMEOUT_S = 4
 PROBE_CONCURRENCY = 8
 PROBE_MAX_LINES = 16
@@ -93,8 +97,19 @@ def write_request(writer, number, method, params):
     writer.write((json.dumps(dict(id=number, method=method, params=params)) + "\n").encode())
 
 
-def subscription_extranonce(message):
+def subscription(message):
     result = message.get("result")
+    if isinstance(result, dict) and not message.get("error"):
+        size = result.get("extranonce2_size")
+        if (result.get("chain_id") != MAINNET_CHAIN_ID or result.get("dataset_hash") != MAINNET_DATASET_HASH
+                or type(size) is not int or not 4 <= size <= 28
+                or not isinstance(result.get("session"), str) or not bytes.fromhex(result["session"])
+                or not isinstance(result.get("extranonce1"), str) or len(result["extranonce1"]) != 8):
+            raise ValueError("invalid mainnet neb-pool/1 subscription")
+        extra = bytes.fromhex(result["extranonce1"])
+        if len(extra) != 4:
+            raise ValueError("unexpected neb-pool/1 extranonce size")
+        return extra, size, True
     if (message.get("error") or not isinstance(result, list) or len(result) != 3
             or not isinstance(result[1], str)
             or type(result[2]) is not int or result[2] != 8):
@@ -102,11 +117,11 @@ def subscription_extranonce(message):
     extra = bytes.fromhex(result[1])
     if len(extra) != 8:
         raise ValueError("unexpected NEB extranonce size")
-    return extra, result[2]
+    return extra, result[2], False
 
 
 async def read_probe_subscription(reader, writer):
-    write_request(writer, 1, "mining.subscribe", [MINER_AGENT])
+    write_request(writer, 1, "mining.subscribe", SUBSCRIBE_PARAMS)
     await writer.drain()
     for _ in range(PROBE_MAX_LINES):
         line = await reader.readline()
@@ -116,7 +131,7 @@ async def read_probe_subscription(reader, writer):
         if not isinstance(message, dict):
             raise ValueError("invalid subscription probe message")
         if type(message.get("id")) is int and message["id"] == 1 and not message.get("method"):
-            subscription_extranonce(message)
+            subscription(message)
             return
     raise ValueError("subscription response missing from probe messages")
 

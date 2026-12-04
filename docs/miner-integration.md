@@ -68,6 +68,18 @@ What matters for a miner:
 | `pow/oracle/shares_oracle.py` | Python oracle written from the spec alone |
 | `docs/mining.md` | engines, kernels and their options |
 
+## The combined ticket, from block 30420
+
+From block 30420 of the main network an attempt covers both models (`spec/combined-ticket.md`). What changes for a miner:
+
+- The digest of each slot is computed as before, with one difference: slot `s` reads its 16 sample words from bytes `64s` to `64s + 63` of `ChaCha8(key)`. Slot 0 is unchanged and slot 1 reads the second block of the keystream.
+- The ticket is `BLAKE3(digest_0 || digest_1 || key)`. A share or a solution is an attempt whose ticket meets the share target or the target of the job.
+- The node sends one Model frame per slot, in slot order, before the Job and in the same write. Two Model frames before a Job mean the job uses the combined ticket.
+- A pool job carries `slots` and `weights_hashes`, arrays in slot order, in place of `slot` and `weights_hash` (`spec/combined-ticket.md` section 6).
+- The coinbase prefix of the job already holds the hash of the models. A pool that writes its own coinbase adds it after the height (section 11).
+
+`vectors/combined-ticket.txt` lists, for 16 attempts, the digest of each slot, the ticket and the samples. The third test network runs this rule from its block 200 with the dataset file of the main network ([testnet.md](testnet.md#third-test-network)).
+
 ## Checking an implementation
 
 - `vectors/shares.txt` lists 24 model steps with, for every share, its digest, its ticket and its 16 sample indices (`spec/shares.md` section 10). A new engine that matches every line computes nebhash. `vectors/shares_s1.txt` is a variant that also exercises the clip and clamp rules of the step. `pow/tests/check_share_vectors.sh` rebuilds both files with the C reference.

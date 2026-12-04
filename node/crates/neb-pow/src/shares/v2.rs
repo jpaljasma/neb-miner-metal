@@ -111,6 +111,16 @@ unsafe extern "C" {
         idx: *mut u32,
         nclip: *mut u32,
     ) -> c_int;
+    fn neb2_share_eval_slot(
+        m: *const V2Model,
+        ds: *const V2Dataset,
+        key: *const u8,
+        slot: u32,
+        g: *mut i32,
+        digest: *mut u8,
+        idx: *mut u32,
+        nclip: *mut u32,
+    ) -> c_int;
     fn neb2_model_apply(m: *mut V2Model, gs: *const i32);
     fn neb2_model_hashes(m: *const V2Model, weights_hash: *mut u8, residual_hash: *mut u8);
     fn neb2_model_predict(m: *const V2Model, x: *const u8) -> c_int;
@@ -302,6 +312,29 @@ pub(super) fn share_eval(
     };
     assert_eq!(rc, 0, "neb2_share_eval failed");
     (digest, ticket)
+}
+
+/// The gradient digest of the attempt `key` on the samples of slot `slot` (`neb2_share_eval_slot`); `g` gets the
+/// clipped gradient.
+pub(super) fn slot_digest(
+    m: &V2Model,
+    arch: Arch,
+    ds: &dyn Dataset,
+    key: &[u8; 32],
+    slot: u32,
+    g: &mut [i32],
+) -> [u8; 32] {
+    assert_eq!(ds.arch(), arch, "the dataset is not of the model's architecture");
+    assert!(g.len() >= arch.weights());
+    let cds = V2Dataset { n: ds.n(), get: dataset_sample, ctx: &ds as *const &dyn Dataset as *mut c_void };
+    let mut digest = [0u8; 32];
+    let none = std::ptr::null_mut();
+    // SAFETY: as in `share_eval`: `g` holds at least the model's weight count, the digest is 32 bytes, the index and
+    // `nclip` outputs are null, which the C code allows, and `cds.ctx` points to `ds`, which outlives the call.
+    let rc =
+        unsafe { neb2_share_eval_slot(m, &cds, key.as_ptr(), slot, g.as_mut_ptr(), digest.as_mut_ptr(), none, none) };
+    assert_eq!(rc, 0, "neb2_share_eval_slot failed");
+    digest
 }
 
 pub(super) fn apply(m: &mut V2Model, gs: &[i32]) {

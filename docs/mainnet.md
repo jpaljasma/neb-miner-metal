@@ -92,3 +92,15 @@ neb-node --run --testnet --dataset TESTNET-neb-datasets.bin
 ```
 
 It needs its own dataset file (four datasets, 259,897,080 bytes, from release 0.3.1) and uses its own data directory, `./neb-testnet2-data`. Its coins have no value.
+
+## Upgrade at block 30420
+
+Up to block 30419 a block is mined on the model of its height alone: Kepler on even heights, TESS on odd ones. The two models share one difficulty, and the cost of an attempt depends on the dataset and on the state of the model, so it differed from one height to the next. From block 30420 an attempt is evaluated on both models and its ticket is one hash over the two results, so every block costs the same attempt (`spec/combined-ticket.md`). From the same block the coinbase names the models the block was mined on. The chain, the blocks before 30420, the coins, the addresses, the dataset file and the difficulty rule do not change. At 60 s per block, block 30420 comes around 2026-12-09 15:00 UTC.
+
+- **Nodes** need release 1.1.0 or later before block 30420, on the same data directory. Up to block 30419 the release accepts the same blocks as 1.0.12, so it can be installed at any time before. A node without it refuses block 30420 and every block after it. This holds for the nodes of pools, exchanges and explorers.
+- **Miners** need a miner that computes the combined ticket before block 30420: `neb-miner-cpu` and `neb-miner-gpu` of release 1.1.0, or a release of another miner that names this block. An older miner finds no valid share and no block from block 30420 on.
+- **Pools** send the job of `spec/combined-ticket.md` section 6 from block 30420: the fields `slots` and `weights_hashes` in place of `slot` and `weights_hash`. A pool that writes its own coinbase follows section 11.
+- **Wallets** do not change. The wallet file, the addresses and the transactions are the same.
+- **Attempt rates** in attempts per second drop at block 30420, since one attempt works on two models, and the difficulty follows (ASERT, 600 s half-life). The reward and the block spacing do not change.
+
+The third test network runs the same rules and the same dataset file, with the upgrade at block 200: [testnet.md](testnet.md#third-test-network).

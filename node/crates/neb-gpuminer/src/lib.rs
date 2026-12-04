@@ -22,8 +22,8 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use neb_cpuminer::{Session, Unit};
-use neb_pow::shares::{Arch, Dataset, Model, N1, N2, ShareBuffers};
+use neb_cpuminer::{COMBINED_GPU_SLOT, Session, Unit};
+use neb_pow::shares::{Arch, Dataset, MAX_SLOTS, Model, N1, N2, ShareBuffers, combined_ticket};
 
 /// The kernel that evaluates the attempts on a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +131,11 @@ pub trait Scanner: Send {
     fn audit_batches(&self) -> u64 {
         AUDIT_BATCHES
     }
+    /// Selects the preparation needed for the next model load. A mode change is followed by
+    /// `set_weights` even if the model itself is still resident.
+    fn set_combined_mode(&mut self, _combined: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// Sets the model the next scans are evaluated on: `w1` is 128 x 784 and `w2` 10 x 128, row-major.
     fn set_model(&mut self, w1: &[i8], w2: &[i8]) -> Result<(), String>;
     /// Sets the model the next scans are evaluated on, of any architecture. The default unpacks a v1 model for
@@ -146,6 +151,127 @@ pub trait Scanner: Send {
     /// 256-bit little-endian value, in no particular order. A result is never partial: a scanner that cannot report
     /// every hit of a range (see [`scan_complete`]) splits the range or fails.
     fn scan(&mut self, header: &[u8; 80], start: u32, count: u32, bound: &[u8; 32]) -> Result<Vec<u32>, String>;
+    /// True when [`Scanner::digests`] works: the kernels of the convolutional networks.
+    fn gives_digests(&self) -> bool {
+        false
+    }
+    /// Writes to `out` the gradient digest of every nonce in `start..start + count` on the samples of slot `slot`
+    /// (`neb_pow::shares::slot_indices`), for a ticket that covers every slot.
+    fn digests(
+        &mut self,
+        _: &[u8; 80],
+        _slot: usize,
+        _start: u32,
+        _count: u32,
+        _out: DigestBuffer<'_>,
+    ) -> Result<(), String> {
+        Err("this kernel does not give the digest of a slot".into())
+    }
+}
+
+/// A combiner's exclusive destination for the gradient digests of one slot, in nonce order.
+pub enum DigestBuffer<'a> {
+    Host(&'a mut [[u8; 32]]),
+    #[cfg(feature = "cuda")]
+    Cuda(CudaDigestBuffer<'a>),
+}
+
+impl<'a> DigestBuffer<'a> {
+    pub fn into_host(self) -> Result<&'a mut [[u8; 32]], String> {
+        match self {
+            Self::Host(digests) => Ok(digests),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("host digests require a host combiner".into()),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Host(digests) => digests.len(),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(buffer) => buffer.capacity as usize,
+        }
+    }
+}
+
+/// Exclusively borrowed CUDA buffer. Each entry holds eight little-endian words.
+#[cfg(feature = "cuda")]
+pub struct CudaDigestBuffer<'a> {
+    pointer: std::ptr::NonNull<u32>,
+    capacity: u32,
+    device: usize,
+    exclusive: std::marker::PhantomData<&'a mut [u32]>,
+}
+
+/// Hashes the digests of the slots of a device into the tickets that cover every slot (`pow/gpu/combined_cuda.h`).
+pub trait Combiner: Send {
+    /// Most nonces one run can cover.
+    fn capacity(&self) -> u32;
+    /// Slots it has a buffer for.
+    fn slots(&self) -> usize;
+    /// Where a scanner of the same device writes the digests of `slot`.
+    fn buffer(&mut self, slot: usize) -> Result<DigestBuffer<'_>, String>;
+    /// The nonces in `start..start + count` whose ticket over the digests of the slots `0..k` is not above `bound`:
+    /// the hits it can report and the number of hits there are (see [`scan_complete`]). The scanners wrote the
+    /// digests of every slot for the same header and range.
+    fn run(
+        &mut self,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+        k: usize,
+        bound: &[u8; 32],
+    ) -> Result<(Vec<u32>, usize), String>;
+}
+
+/// The scanners of the slots of a job, each with its slot, and the combiner of their device: one scanner of the
+/// ticket that covers every slot.
+pub struct CombinedScan<'a> {
+    pub scanners: Vec<(usize, &'a mut dyn Scanner)>,
+    pub combiner: &'a mut dyn Combiner,
+}
+
+impl Scanner for CombinedScan<'_> {
+    fn capacity(&self) -> u32 {
+        self.scanners.iter().map(|(_, s)| s.capacity()).min().unwrap_or(0).min(self.combiner.capacity())
+    }
+
+    fn set_model(&mut self, _: &[i8], _: &[i8]) -> Result<(), String> {
+        Err("each slot's scanner takes its own model".into())
+    }
+
+    fn scan(&mut self, header: &[u8; 80], start: u32, count: u32, bound: &[u8; 32]) -> Result<Vec<u32>, String> {
+        // the buffers of the combiner hold its capacity: a larger range would be written past their end
+        if count > self.capacity() {
+            return Err(format!("{count} nonces are more than the {} of one scan", self.capacity()));
+        }
+        if u64::from(start) + u64::from(count) > u64::from(u32::MAX) + 1 {
+            return Err("combined scan passes the end of the nonce space".into());
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let k = self.scanners.len();
+        if k == 0 || k > self.combiner.slots().min(MAX_SLOTS) {
+            return Err("combined scan has an unsupported number of slots".into());
+        }
+        let mut slots = [false; MAX_SLOTS];
+        for (slot, scanner) in &self.scanners {
+            if *slot >= k || std::mem::replace(&mut slots[*slot], true) || !scanner.gives_digests() {
+                return Err("combined scan requires one digest scanner per logical slot".into());
+            }
+        }
+        scan_complete(start, count, &mut |start, count| {
+            for (slot, scanner) in self.scanners.iter_mut() {
+                let out = self.combiner.buffer(*slot)?;
+                if count as usize > out.capacity() {
+                    return Err("combined digest buffer is smaller than the requested scan".into());
+                }
+                scanner.digests(header, *slot, start, count, out)?;
+            }
+            self.combiner.run(header, start, count, k, bound)
+        })
+    }
 }
 
 /// Scans `start..start + count` with `run`, which returns the hits it can report and the number of hits there are,
@@ -237,6 +363,17 @@ pub fn check_scanner(
         });
         parts.into_iter().flatten().collect()
     };
+    check_tickets(scanner, header, &tickets, probes)
+}
+
+/// As [`check_scanner`] against given reference tickets: `tickets[n]` is the ticket of nonce `n`.
+pub fn check_tickets(
+    scanner: &mut dyn Scanner,
+    header: &[u8; 80],
+    tickets: &[[u8; 32]],
+    probes: usize,
+) -> Result<(), String> {
+    let count = tickets.len() as u32;
     for top in [0x40u8, 0x80, 0xC0] {
         let mut bound = [0xFFu8; 32];
         bound[31] = top;
@@ -295,8 +432,25 @@ pub struct Lane {
 struct WorkerLane {
     device: Lane,
     loaded: Option<Arc<Model>>,
+    combined_mode: Option<bool>,
     auditor: OnceCell<Option<ReferenceAuditor>>,
     batches: u64,
+}
+
+impl WorkerLane {
+    fn load_model(&mut self, model: &Arc<Model>, combined: bool) -> Result<bool, String> {
+        let mode_changed = self.combined_mode != Some(combined);
+        if !mode_changed && self.loaded.as_ref().is_some_and(|current| Arc::ptr_eq(current, model)) {
+            return Ok(false);
+        }
+        if mode_changed {
+            self.device.scanner.set_combined_mode(combined)?;
+        }
+        self.device.scanner.set_weights(model)?;
+        self.combined_mode = Some(combined);
+        self.loaded = Some(model.clone());
+        Ok(true)
+    }
 }
 
 /// The scanning thread has at most one outstanding reference ticket. Both ends
@@ -341,6 +495,74 @@ fn reference_ticket(scratch: &mut ShareBuffers, unit: &Unit, dataset: &dyn Datas
     scratch.ticket(&unit.model, dataset, blake3::hash(&nonce_header(unit, nonce)).as_bytes())
 }
 
+fn combined_reference_ticket(
+    scratch: &mut ShareBuffers,
+    unit: &Unit,
+    datasets: &[Arc<dyn Dataset>],
+    nonce: u32,
+) -> [u8; 32] {
+    let key = *blake3::hash(&nonce_header(unit, nonce)).as_bytes();
+    let mut digests = [[0; 32]; MAX_SLOTS];
+    let digests = &mut digests[..unit.models.len()];
+    for (slot, ((dataset, model), digest)) in unit.models.iter().zip(digests.iter_mut()).enumerate() {
+        *digest = scratch.slot_digest(model, &*datasets[*dataset as usize], &key, slot);
+    }
+    combined_ticket(digests, &key)
+}
+
+/// A fallback can be smaller than the scanner that reserved this range. Finish it in
+/// smaller chunks while the job is still current and report the range only once.
+fn combined_scan_range(
+    scan: &mut CombinedScan<'_>,
+    session: &Session,
+    unit: &Unit,
+    start: u32,
+    count: u32,
+) -> Result<Option<Vec<u32>>, String> {
+    let capacity = scan.capacity();
+    if capacity == 0 {
+        return Err("combined scanner has no capacity".into());
+    }
+    if count <= capacity {
+        return scan.scan(&unit.header, start, count, &unit.share_target.0).map(Some);
+    }
+    let mut hits = Vec::new();
+    for offset in (0..count).step_by(capacity as usize) {
+        if session.superseded(unit) || session.stopped() {
+            return Ok(None);
+        }
+        let part = scan.scan(&unit.header, start + offset, capacity.min(count - offset), &unit.share_target.0)?;
+        hits.extend(part);
+    }
+    Ok(Some(hits))
+}
+
+fn rescan_single_range(
+    scanner: &mut dyn Scanner,
+    session: &Session,
+    unit: &Unit,
+    start: u32,
+    count: u32,
+    capacity: u32,
+) -> Result<Option<(Vec<u32>, u32)>, String> {
+    if capacity == 0 {
+        return Err("fallback scanner has no capacity".into());
+    }
+    let mut hits = Vec::new();
+    let mut evaluated = 0;
+    for offset in (0..count).step_by(capacity as usize) {
+        if session.superseded(unit) || session.stopped() {
+            return Ok(None);
+        }
+        let part = capacity.min(count - offset);
+        let (reported, complete) =
+            scanner.mine_range_view(&unit.model, &unit.header, start + offset, part, &unit.share_target.0)?;
+        hits.extend_from_slice(&reported);
+        evaluated += complete;
+    }
+    Ok(Some((hits, evaluated)))
+}
+
 /// Starts a worker that mines the jobs of `session` with `scanner`, for a network of one model. `attempts` counts
 /// the attempts of this device and `mismatches` the nonces that the scanner returned and the CPU check refused.
 pub fn spawn_worker(
@@ -367,11 +589,50 @@ pub fn spawn_worker_with_fallback(
     mismatches: Arc<AtomicU64>,
     fallbacks: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
+    spawn_worker_combined(session, lanes, None, attempts, mismatches, fallbacks)
+}
+
+/// The scanners of the slots of `parts` among `lanes` (a lane per dataset index) with `combiner`.
+fn combined_scan<'a>(
+    lanes: &'a mut [WorkerLane],
+    parts: &[(u8, Arc<Model>)],
+    combiner: &'a mut dyn Combiner,
+) -> CombinedScan<'a> {
+    let scanners = lanes
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(d, lane)| {
+            let slot = parts.iter().position(|(p, _)| *p as usize == d)?;
+            Some((slot, &mut *lane.device.scanner as &mut dyn Scanner))
+        })
+        .collect();
+    CombinedScan { scanners, combiner }
+}
+
+/// As [`spawn_worker_with_fallback`] with the combiner of the device: a job whose ticket covers every slot
+/// (`Unit::combined`) is mined by the lanes of its slots together, each lane giving the digests of its slot and the
+/// combiner the tickets. The reference decides every nonce, and the same checks apply: on a fault every lane of the
+/// job that runs an optimised kernel takes its fallback. Without a combiner, or with a lane whose kernel gives no
+/// digest, such a job waits for the next one.
+pub fn spawn_worker_combined(
+    session: Session,
+    lanes: Vec<Lane>,
+    mut combiner: Option<Box<dyn Combiner>>,
+    attempts: Arc<AtomicU64>,
+    mismatches: Arc<AtomicU64>,
+    fallbacks: Arc<AtomicU64>,
+) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buffers = ShareBuffers::new();
         let mut lanes: Vec<_> = lanes
             .into_iter()
-            .map(|device| WorkerLane { device, loaded: None, auditor: OnceCell::new(), batches: 0 })
+            .map(|device| WorkerLane {
+                device,
+                loaded: None,
+                combined_mode: None,
+                auditor: OnceCell::new(),
+                batches: 0,
+            })
             .collect();
         let mut requested_roll = None;
         let mut previous_mode = None;
@@ -379,62 +640,232 @@ pub fn spawn_worker_with_fallback(
         let trace_tess = std::env::var_os("NEB_TESS_SHARE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"));
         let mut verify_offsets = Vec::new();
         // Replaces the scanner by the fallback and uploads `model` to it; false when that is impossible.
-        let switch =
-            |scanner: &mut Box<dyn Scanner>, fallback: &mut Option<Fallback>, model: &Model, why: &str| -> bool {
-                let Some(make) = fallback.take() else { return false };
-                eprintln!("neb-miner-gpu: {why}; switching to the fallback scanner");
-                match make().and_then(|mut s| {
-                    s.set_weights(model)?;
-                    Ok(s)
-                }) {
-                    Ok(s) => {
-                        *scanner = s;
-                        fallbacks.fetch_add(1, Ordering::Relaxed);
-                        true
-                    }
-                    Err(e) => {
-                        eprintln!("neb-miner-gpu: cannot open the fallback scanner: {e}");
-                        false
-                    }
+        let switch = |scanner: &mut Box<dyn Scanner>,
+                      fallback: &mut Option<Fallback>,
+                      model: &Model,
+                      combined: bool,
+                      why: &str|
+         -> bool {
+            let Some(make) = fallback.take() else { return false };
+            eprintln!("neb-miner-gpu: {why}; switching to the fallback scanner");
+            match make().and_then(|mut s| {
+                s.set_combined_mode(combined)?;
+                s.set_weights(model)?;
+                Ok(s)
+            }) {
+                Ok(s) => {
+                    *scanner = s;
+                    fallbacks.fetch_add(1, Ordering::Relaxed);
+                    true
                 }
-            };
+                Err(e) => {
+                    eprintln!("neb-miner-gpu: cannot open the fallback scanner: {e}");
+                    false
+                }
+            }
+        };
+        let datasets: Vec<_> = lanes.iter().map(|lane| lane.device.dataset.clone()).collect();
+        let receives_rolls: Vec<_> = lanes.iter().map(|lane| lane.device.scanner.request_roll()).collect();
+        let mut combined_models: Option<Arc<Unit>> = None;
+        let mut combined_batches = 0u64;
+        let mut told = false;
         let mut cache = None;
         let mut reports = session.reporter();
-        while reports.ready() {
+        'jobs: while reports.ready() {
             let Some(unit) = session.cached_job(&mut cache) else {
                 session.wait_for_job_change(None, Duration::from_millis(20));
                 continue;
             };
+            if unit.combined() {
+                let batch_started = std::time::Instant::now();
+                let parts = &unit.models;
+                let ready = parts.iter().all(|(d, m)| {
+                    lanes.get(*d as usize).is_some_and(|lane| {
+                        let device = &lane.device;
+                        device.dataset.arch() == m.arch()
+                            && device.scanner.gives_digests()
+                            && device.scanner.capacity() > 0
+                    })
+                });
+                let Some(combiner) =
+                    combiner.as_deref_mut().filter(|c| ready && parts.len() <= c.slots() && c.capacity() > 0)
+                else {
+                    if !std::mem::replace(&mut told, true) {
+                        eprintln!(
+                            "neb-miner-gpu: this job covers every model slot and this device lacks a compatible kernel; \
+                             mine it with neb-miner"
+                        );
+                    }
+                    session.wait_for_job_change(Some(unit), Duration::from_millis(200));
+                    continue;
+                };
+                let guarded =
+                    |lanes: &[WorkerLane]| parts.iter().any(|(d, _)| lanes[*d as usize].device.fallback.is_some());
+                let replace = |lanes: &mut [WorkerLane], why: &str| {
+                    parts.iter().all(|(d, model)| {
+                        let Lane { scanner, fallback, .. } = &mut lanes[*d as usize].device;
+                        if fallback.is_none() {
+                            return true;
+                        }
+                        switch(scanner, fallback, model, true, why) && scanner.gives_digests() && scanner.capacity() > 0
+                    })
+                };
+                let reference =
+                    |scratch: &mut ShareBuffers, nonce| combined_reference_ticket(scratch, unit, &datasets, nonce);
+                let mut fresh = !combined_models.as_ref().is_some_and(|previous| {
+                    previous.models.len() == parts.len()
+                        && previous
+                            .models
+                            .iter()
+                            .zip(parts)
+                            .all(|((old_slot, old), (slot, model))| old_slot == slot && Arc::ptr_eq(old, model))
+                });
+                for (d, model) in parts {
+                    if session.superseded(unit) {
+                        continue 'jobs;
+                    }
+                    match lanes[*d as usize].load_model(model, true) {
+                        Ok(loaded) => fresh |= loaded,
+                        Err(e) => {
+                            eprintln!("neb-miner-gpu: cannot load the model on the device: {e}");
+                            return;
+                        }
+                    }
+                }
+                if fresh && guarded(&lanes) {
+                    let probe = |lanes: &mut [WorkerLane], combiner: &mut dyn Combiner, scratch: &mut ShareBuffers| {
+                        let mut scan = combined_scan(lanes, parts, combiner);
+                        (0..MODEL_PROBES as u32).all(|i| {
+                            let nonce = i.wrapping_mul(0x9E37_79B9);
+                            let want = reference(scratch, nonce);
+                            probe_ticket(&mut scan, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false)
+                        })
+                    };
+                    if !probe(&mut lanes, combiner, &mut buffers)
+                        && !(replace(&mut lanes, "the kernel disagrees with the combined reference")
+                            && probe(&mut lanes, combiner, &mut buffers))
+                    {
+                        eprintln!("neb-miner-gpu: combined model probes failed");
+                        return;
+                    }
+                }
+                if fresh {
+                    combined_models = Some(unit.clone());
+                }
+                if session.superseded(unit) {
+                    continue;
+                }
+                let batch = parts
+                    .iter()
+                    .map(|(d, _)| lanes[*d as usize].device.scanner.capacity())
+                    .min()
+                    .unwrap_or(0)
+                    .min(combiner.capacity())
+                    .min(BATCH);
+                let Some((start, count)) = unit.take_nonces(batch) else {
+                    if parts.iter().any(|(d, _)| receives_rolls[*d as usize]) && requested_roll != Some(unit.job.id) {
+                        reports.roll(unit.job.id);
+                        requested_roll = Some(unit.job.id);
+                    }
+                    session.wait_for_job_change(Some(unit), Duration::from_millis(20));
+                    continue;
+                };
+                loop {
+                    if session.superseded(unit) || session.stopped() {
+                        continue 'jobs;
+                    }
+                    let guarded = guarded(&lanes);
+                    let mut scan = combined_scan(&mut lanes, parts, combiner);
+                    let hits = match combined_scan_range(&mut scan, &session, unit, start, count) {
+                        Ok(Some(hits)) => hits,
+                        Ok(None) => continue 'jobs,
+                        Err(e) => {
+                            eprintln!("neb-miner-gpu: the device failed: {e}");
+                            if guarded && replace(&mut lanes, "the combined scan failed") {
+                                continue;
+                            }
+                            return;
+                        }
+                    };
+                    confirmed.clear();
+                    let mut refused = 0;
+                    for nonce in hits {
+                        let ticket = reference(&mut buffers, nonce);
+                        if unit.share_target.admits(&ticket) {
+                            confirmed.push((nonce, ticket));
+                        } else {
+                            refused += 1;
+                        }
+                    }
+                    mismatches.fetch_add(refused, Ordering::Relaxed);
+                    let mut fault = refused > 0;
+                    if guarded && !fault && (combined_batches + 1).is_multiple_of(AUDIT_BATCHES) {
+                        let nonce = start + count / 2;
+                        let want = reference(&mut buffers, nonce);
+                        fault = !probe_ticket(&mut scan, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false);
+                    }
+                    if !fault || !guarded {
+                        break;
+                    }
+                    if !replace(&mut lanes, "the kernel disagrees with the combined reference") {
+                        eprintln!("neb-miner-gpu: cannot replace a combined digest scanner");
+                        return;
+                    }
+                }
+                combined_batches += 1;
+                let count = u64::from(count);
+                let stats = session.stats();
+                let slot_stats = &stats.gpu_slots[COMBINED_GPU_SLOT];
+                stats.attempts.fetch_add(count, Ordering::Relaxed);
+                attempts.fetch_add(count, Ordering::Relaxed);
+                slot_stats.evaluated.fetch_add(count, Ordering::Relaxed);
+                slot_stats.screened.fetch_add(count, Ordering::Relaxed);
+                slot_stats.work_ns.fetch_add(batch_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if previous_mode != Some((COMBINED_GPU_SLOT, "combined")) {
+                    eprintln!("active scanner slot {COMBINED_GPU_SLOT} combined");
+                    previous_mode = Some((COMBINED_GPU_SLOT, "combined"));
+                }
+                if !session.superseded(unit) {
+                    for &(nonce, ticket) in &confirmed {
+                        reports.share(unit, nonce);
+                        if unit.target.admits(&ticket) {
+                            reports.solution(unit, nonce);
+                        }
+                    }
+                }
+                continue;
+            }
             // a job of a slot without a lane, or whose model is of another network than the lane's dataset (an old
             // dataset file after an upgrade), waits for the next job
-            let Some(WorkerLane { device: Lane { dataset, scanner, fallback }, loaded, auditor, batches }) =
-                lanes.get_mut(unit.slot as usize).filter(|l| l.device.dataset.arch() == unit.model.arch())
+            let Some(lane) = lanes.get_mut(unit.slot as usize).filter(|l| l.device.dataset.arch() == unit.model.arch())
             else {
                 session.wait_for_job_change(Some(unit), Duration::from_millis(200));
                 continue;
             };
             let batch_started = std::time::Instant::now();
-            if !loaded.as_ref().is_some_and(|m| Arc::ptr_eq(m, &unit.model)) {
-                if let Err(e) = scanner.set_weights(&unit.model) {
+            let loaded = match lane.load_model(&unit.model, false) {
+                Ok(loaded) => loaded,
+                Err(e) => {
                     eprintln!("neb-miner-gpu: cannot load the model on the device: {e}");
                     return;
                 }
-                *loaded = Some(unit.model.clone());
-                if fallback.is_some() {
-                    for i in 0..MODEL_PROBES as u32 {
-                        let nonce = i.wrapping_mul(0x9E37_79B9);
-                        let want = reference_ticket(&mut buffers, unit, &**dataset, nonce);
-                        if !probe_ticket(&mut **scanner, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false) {
-                            if !switch(
-                                scanner,
-                                fallback,
-                                &unit.model,
-                                "the kernel disagrees with the reference on a new model",
-                            ) {
-                                return;
-                            }
-                            break;
+            };
+            let WorkerLane { device: Lane { dataset, scanner, fallback }, auditor, batches, .. } = lane;
+            if loaded && fallback.is_some() {
+                for i in 0..MODEL_PROBES as u32 {
+                    let nonce = i.wrapping_mul(0x9E37_79B9);
+                    let want = reference_ticket(&mut buffers, unit, &**dataset, nonce);
+                    if !probe_ticket(&mut **scanner, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false) {
+                        if !switch(
+                            scanner,
+                            fallback,
+                            &unit.model,
+                            false,
+                            "the kernel disagrees with the reference on a new model",
+                        ) {
+                            return;
                         }
+                        break;
                     }
                 }
             }
@@ -443,12 +874,35 @@ pub fn spawn_worker_with_fallback(
             }
             let batch = scanner.mining_capacity();
             let Some((start, count)) = unit.take_nonces(batch) else {
-                if scanner.request_roll() && requested_roll != Some(unit.job.id) {
+                if receives_rolls[unit.slot as usize] && requested_roll != Some(unit.job.id) {
                     reports.roll(unit.job.id);
                     requested_roll = Some(unit.job.id);
                 }
                 session.wait_for_job_change(Some(unit), Duration::from_millis(20));
                 continue;
+            };
+            let mut verify = |hits: &[u32], buffers: &mut ShareBuffers| {
+                // Host observation of a completed scan. Pay timestamp costs only for TESS hits under tracing.
+                let timing = (trace_tess && unit.slot == 1 && !hits.is_empty()).then(|| {
+                    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                    (epoch.as_micros(), std::time::Instant::now())
+                });
+                confirmed.clear();
+                verify_offsets.clear();
+                let mut refused = 0u64;
+                for &nonce in hits {
+                    let begin_us = timing.map(|(_, ready)| ready.elapsed().as_micros());
+                    let ticket = reference_ticket(buffers, unit, &**dataset, nonce);
+                    if unit.share_target.admits(&ticket) {
+                        if let (Some(begin), Some((_, ready))) = (begin_us, timing) {
+                            verify_offsets.push((begin, ready.elapsed().as_micros()));
+                        }
+                        confirmed.push((nonce, ticket));
+                    } else {
+                        refused += 1;
+                    }
+                }
+                (refused, timing.map(|(epoch, _)| epoch))
             };
             let (evaluated, ready_epoch_us) = loop {
                 let audit_nonce = start + count / 2;
@@ -471,26 +925,7 @@ pub fn spawn_worker_with_fallback(
                         return;
                     }
                 };
-                // Host observation of a completed scan. Pay timestamp costs only for TESS hits under tracing.
-                let timing = (trace_tess && unit.slot == 1 && !hits.is_empty()).then(|| {
-                    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                    (epoch.as_micros(), std::time::Instant::now())
-                });
-                confirmed.clear();
-                verify_offsets.clear();
-                let mut refused = 0u64;
-                for &nonce in hits.iter() {
-                    let begin_us = timing.map(|(_, ready)| ready.elapsed().as_micros());
-                    let ticket = reference_ticket(&mut buffers, unit, &**dataset, nonce);
-                    if unit.share_target.admits(&ticket) {
-                        if let (Some(begin), Some((_, ready))) = (begin_us, timing) {
-                            verify_offsets.push((begin, ready.elapsed().as_micros()));
-                        }
-                        confirmed.push((nonce, ticket));
-                    } else {
-                        refused += 1;
-                    }
-                }
+                let (refused, ready) = verify(&hits, &mut buffers);
                 mismatches.fetch_add(refused, Ordering::Relaxed);
                 *batches += 1;
                 let early_ticket = pending.and_then(|receiver| receiver.recv().ok());
@@ -504,14 +939,29 @@ pub fn spawn_worker_with_fallback(
                         .unwrap_or(false);
                 }
                 if fault && fallback.is_some() {
-                    if !switch(scanner, fallback, &unit.model, "the kernel disagrees with the reference") {
+                    if !switch(scanner, fallback, &unit.model, false, "the kernel disagrees with the reference") {
                         return;
                     }
-                    continue; // scan the batch again with K0
+                    let capacity = scanner.mining_capacity();
+                    if count <= capacity {
+                        continue;
+                    }
+                    let (hits, evaluated) =
+                        match rescan_single_range(&mut **scanner, &session, unit, start, count, capacity) {
+                            Ok(Some(result)) => result,
+                            Ok(None) => continue 'jobs,
+                            Err(e) => {
+                                eprintln!("neb-miner-gpu: the fallback scanner failed: {e}");
+                                return;
+                            }
+                        };
+                    let (refused, ready) = verify(&hits, &mut buffers);
+                    mismatches.fetch_add(refused, Ordering::Relaxed);
+                    break (evaluated, ready);
                 }
-                break (evaluated, timing.map(|(epoch, _)| epoch));
+                break (evaluated, ready);
             };
-            let mode = scanner.mining_mode().map(|m| (unit.slot, m));
+            let mode = scanner.mining_mode().map(|m| (unit.slot as usize, m));
             if previous_mode != mode {
                 if let Some((slot, name)) = mode {
                     eprintln!("active scanner slot {slot} {name}");
@@ -519,7 +969,7 @@ pub fn spawn_worker_with_fallback(
                 previous_mode = mode;
             }
             session.stats().attempts.fetch_add(evaluated as u64, Ordering::Relaxed);
-            if let Some(slot_stats) = session.stats().gpu_slots.get(unit.slot as usize) {
+            if let Some(slot_stats) = session.stats().gpu_slots[..COMBINED_GPU_SLOT].get(unit.slot as usize) {
                 slot_stats.evaluated.fetch_add(evaluated as u64, Ordering::Relaxed);
                 slot_stats.screened.fetch_add(count as u64, Ordering::Relaxed);
                 slot_stats.work_ns.fetch_add(batch_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -547,6 +997,53 @@ pub fn spawn_worker_with_fallback(
 mod tests {
     use super::*;
     use neb_pow::shares::SyntheticDataset;
+
+    #[test]
+    fn changing_ticket_modes_reloads_the_same_model_after_the_mode_hook() {
+        use std::sync::Mutex;
+
+        struct ModeScanner(Arc<Mutex<Vec<Option<bool>>>>);
+
+        impl Scanner for ModeScanner {
+            fn capacity(&self) -> u32 {
+                1
+            }
+
+            fn set_combined_mode(&mut self, combined: bool) -> Result<(), String> {
+                self.0.lock().unwrap().push(Some(combined));
+                Ok(())
+            }
+
+            fn set_model(&mut self, _: &[i8], _: &[i8]) -> Result<(), String> {
+                self.0.lock().unwrap().push(None);
+                Ok(())
+            }
+
+            fn scan(&mut self, _: &[u8; 80], _: u32, _: u32, _: &[u8; 32]) -> Result<Vec<u32>, String> {
+                unreachable!("this test checks preparation");
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut lane = WorkerLane {
+            device: Lane {
+                dataset: Arc::new(SyntheticDataset::new()),
+                scanner: Box::new(ModeScanner(events.clone())),
+                fallback: None,
+            },
+            loaded: None,
+            combined_mode: None,
+            auditor: OnceCell::new(),
+            batches: 0,
+        };
+        let model = Arc::new(Model::from_seed(&[0; 32]));
+        assert!(lane.load_model(&model, false).unwrap());
+        assert!(!lane.load_model(&model, false).unwrap());
+        assert!(lane.load_model(&model, true).unwrap());
+        assert!(!lane.load_model(&model, true).unwrap());
+        assert!(lane.load_model(&model, false).unwrap());
+        assert_eq!(*events.lock().unwrap(), [Some(false), None, Some(true), None, Some(false), None]);
+    }
 
     #[test]
     fn a_cut_report_is_split_until_it_is_complete() {

@@ -23,9 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use neb_cpuminer::dashboard::{self, Hardware, Info, Outcome};
-use neb_gpuminer::cuda::{self, Cuda2Scanner, CudaScanner};
+use neb_gpuminer::cuda::{self, Cuda2Scanner, CudaCombiner, CudaScanner};
 use neb_gpuminer::{
-    BATCH, Fallback, GpuKernel, Lane, Scanner, flatten, spawn_worker_with_fallback, stats, telemetry, unpack_weights,
+    BATCH, Combiner, Fallback, GpuKernel, Lane, Scanner, flatten, spawn_worker_combined, stats, telemetry,
+    unpack_weights,
 };
 use neb_pow::shares::{Arch, Dataset, Model, SharedDataset, SyntheticDataset, load_datasets};
 
@@ -232,7 +233,8 @@ fn run(args: &[String]) -> i32 {
         (false, None) => return usage(),
     };
     if selftest {
-        return datasets.iter().map(|d| self_test(&devices, requested, &**d)).max().unwrap_or(0);
+        let each = datasets.iter().map(|d| self_test(&devices, requested, &**d)).max().unwrap_or(0);
+        return each.max(combined_self_test(&devices, requested, &datasets));
     }
     let Some(node) = node else { return usage() };
     // per dataset, one scanner per device; then regrouped per device, one lane per dataset
@@ -260,6 +262,15 @@ fn run(args: &[String]) -> i32 {
             lanes[device].push(Lane { dataset: d.clone(), scanner, fallback });
         }
     }
+    // with several slots, room on each device for the ticket that covers them all; a device without it mines the
+    // jobs of one slot only
+    let combiners: Vec<Option<Box<dyn Combiner>>> = devices
+        .iter()
+        .map(|&d| {
+            let open = || CudaCombiner::open(d, datasets.len(), BATCH, MAX_HITS);
+            (datasets.len() > 1).then(open)?.map_err(|e| eprintln!("device {d}: {e}")).ok().map(|c| Box::new(c) as _)
+        })
+        .collect();
     let mismatches = Arc::new(AtomicU64::new(0));
     let fallbacks = Arc::new(AtomicU64::new(0));
     let counters: Vec<Arc<AtomicU64>> = devices.iter().map(|_| Arc::new(AtomicU64::new(0))).collect();
@@ -268,9 +279,11 @@ fn run(args: &[String]) -> i32 {
         neb_cpuminer::start_with(node.as_str(), concat!("neb-miner-gpu ", env!("CARGO_PKG_VERSION")), move |session| {
             lanes
                 .into_iter()
+                .zip(combiners)
                 .zip(counters)
-                .map(|(lanes, attempts)| {
-                    spawn_worker_with_fallback(session.clone(), lanes, attempts, mismatches.clone(), fallbacks.clone())
+                .map(|((lanes, combiner), attempts)| {
+                    let (mismatches, fallbacks) = (mismatches.clone(), fallbacks.clone());
+                    spawn_worker_combined(session.clone(), lanes, combiner, attempts, mismatches, fallbacks)
                 })
                 .collect()
         })
@@ -337,6 +350,29 @@ fn run(args: &[String]) -> i32 {
     }
     miner.stop();
     1
+}
+
+/// With several datasets of the convolutional networks: the self-test of the ticket that covers every slot.
+fn combined_self_test(devices: &[usize], requested: Option<GpuKernel>, datasets: &[SharedDataset]) -> i32 {
+    if datasets.len() < 2 || datasets.iter().any(|d| d.arch() == Arch::V1) {
+        return 0;
+    }
+    let datasets: Vec<&dyn Dataset> = datasets.iter().map(|d| &**d as &dyn Dataset).collect();
+    let mut failed = false;
+    for &device in devices {
+        let name = cuda::device_name(device).unwrap_or_default();
+        for table in [false, true].into_iter().filter(|&t| t || requested != Some(GpuKernel::Table)) {
+            let kernel = if table { "table" } else { "reference" };
+            match cuda::combined_selftest(device, table, &datasets) {
+                Ok(summary) => println!("device {device} {name}: every slot, {kernel}: {summary}: PASSED"),
+                Err(e) => {
+                    println!("device {device} {name}: every slot, {kernel}: DIFFERENT from the C reference: {e}");
+                    failed = true;
+                }
+            }
+        }
+    }
+    i32::from(failed)
 }
 
 /// For each device and each kernel (all three, or the requested one): the self-test of `cuda::kernel_selftest`.

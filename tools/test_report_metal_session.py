@@ -88,6 +88,12 @@ class ShareTimingReport(unittest.TestCase):
                 return report.phase(folder, handoff=False)
 
             self.assertNotIn("share_timing", phase({**base, **old})["slots"]["TESS"])
+            self.assertNotIn("Combined", phase()["slots"])
+            combined = phase(dict(base, event="job", slot=2), dict(base, event="submitted", slot=2, request=5),
+                             dict(base, event="accepted", slot=2, request=5, latency_ms=15),
+                             dict(base, event="slot_sample", slot=2, evaluated=64, screened=64, work_ns=1000000))
+            self.assertEqual(combined["slots"]["Combined"]["evaluated"], 64)
+            self.assertEqual([s["accepted"] for s in combined["slots"].values()], [0, 0, 1])
             result = phase({**base, **submission()}, {**base, **timing()})
             self.assertEqual(result["slots"]["TESS"]["share_timing"]["matched"], 1)
             self.assertNotIn("1234567890", json.dumps(result))

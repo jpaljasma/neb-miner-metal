@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Mine one verified Suprnova share or run a timed, reconnecting Metal session."""
+"""Mine a verified Stratum share or run a timed, reconnecting Metal session."""
 import argparse
 import asyncio
 import base64
 import contextlib
 from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 import json
@@ -18,8 +19,8 @@ import struct
 import sys
 import time
 
-from metal_pool_endpoints import (DEFAULT_STRATEGY, MINER_AGENT, STRATEGIES, PoolSelector,
-                                  open_pool, pool_endpoints, subscription_extranonce, write_request as request)
+from metal_pool_endpoints import (DEFAULT_STRATEGY, STRATEGIES, SUBSCRIBE_PARAMS, PoolSelector,
+                                  open_pool, pool_endpoints, subscription, write_request as request)
 
 ROOT = Path(__file__).resolve().parents[1]
 U256_MAX = (1 << 256) - 1
@@ -27,6 +28,11 @@ ACK_TIMEOUT_S = 30
 WRITE_TIMEOUT_S = 10
 MAX_PENDING = 16
 JOB_TIMEOUT_S = 95
+MAINNET_COMBINED_FROM = 30420
+COMBINED_SLOT = 2
+# neb-pool/1 sends a hash once per subscription. Reconnect before exceeding
+# 4096 distinct KEP1 models (about 51 MiB of packed weights).
+MAX_OFFICIAL_MODELS = 4096
 
 
 class Reconnect(ConnectionError):
@@ -35,6 +41,10 @@ class Reconnect(ConnectionError):
 
 class LocalReconnect(Reconnect):
     """A worker-side interruption or an intentionally exercised reconnect."""
+
+
+class RenewSubscription(LocalReconnect):
+    """Renew an official pool session before it exceeds the local model-cache limit."""
 
 
 class AuthorizationRefused(RuntimeError):
@@ -162,32 +172,127 @@ def frame(kind, payload):
 
 
 def hash_bytes(text):
-    raw = bytes.fromhex(text)
-    if len(raw) != 32:
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", text):
         raise ValueError("invalid hash length")
-    return raw
+    return bytes.fromhex(text)
 
 
-def job_frame(serial, job, extranonce1, size, difficulty):
-    """Convert a Suprnova job into a work-service job with the same reference header."""
-    _, parent, prefix, suffix, branch, version, bits, timestamp, clean, height, _, _, count, root, end = job
-    bits, timestamp, end = (int(x, 16) for x in (bits, timestamp, end))
-    block_target = (bits & 0xffffff) << (bits >> 24)
+def u32(value):
+    if type(value) is not int or not 0 <= value < 1 << 32:
+        raise ValueError("invalid u32 field")
+    return value
+
+
+def model_ref(slot, digest):
+    if type(slot) is not int or slot not in (0, 1):
+        raise ValueError("unknown mainnet slot")
+    return slot, hash_bytes(digest)
+
+
+def target_from_bits(bits):
+    shift, mantissa = bits >> 24, bits & 0xffffff
+    if shift > 232 or mantissa < 0x800000:
+        raise ValueError("invalid compact target")
+    return mantissa << shift
+
+
+@dataclass(frozen=True)
+class PoolJob:
+    job_id: str
+    parent: bytes
+    prefix: bytes
+    suffix: bytes
+    branch: tuple[bytes, ...]
+    version: int
+    bits: int
+    timestamp: int
+    window: int
+    clean: bool
+    height: int
+    models: tuple[tuple[int, bytes], ...]
+    count: int
+    shares_root: bytes
+    expiry: int
+    target: int
+    pool_target: int
+    difficulty: Decimal
+    submit_time: int | str
+
+    @property
+    def combined(self):
+        return len(self.models) > 1
+
+    @property
+    def slot(self):
+        return COMBINED_SLOT if self.combined else self.models[0][0]
+
+    def encode(self, serial, extranonce_prefix, remaining):
+        prefix = self.prefix + extranonce_prefix
+        payload = b"".join((
+            struct.pack("<QBI", serial, self.clean, self.version), self.parent,
+            struct.pack("<III", self.timestamp, self.window, self.bits),
+            self.target.to_bytes(32, "little"), self.pool_target.to_bytes(32, "little"),
+            compact(len(prefix)), prefix, compact(len(self.suffix)), self.suffix, bytes([remaining]),
+            compact(len(self.branch)), b"".join(self.branch),
+            struct.pack("<I", self.count), self.shares_root, struct.pack("<II", self.height, self.expiry),
+        ))
+        return frame(2, payload)
+
+
+def legacy_job(params, difficulty):
+    if not isinstance(params, (list, tuple)) or len(params) != 15 or difficulty is None:
+        raise ValueError("incomplete positional NEB job")
+    job_id, parent, prefix, suffix, branch, version, bits, timestamp, clean, height, digest, slot, count, root, end = params
+    if u32(height) >= MAINNET_COMBINED_FROM:
+        raise Reconnect("positional Suprnova job lacks the required combined model set")
+    bits, start, end = (u32(int(x, 16)) for x in (bits, timestamp, end))
+    target = (bits & 0xffffff) << (bits >> 24)
     scaled = round(difficulty * 1_000_000)
     if scaled < 1_000_000 or len(branch) > 4096:
         raise ValueError("invalid difficulty or branch length")
-    pool_target = U256_MAX * 1_000_000 // scaled
-    # The upstream client fills the remaining extranonce (en2) with zeros.
-    prefix, suffix = bytes.fromhex(prefix) + extranonce1, bytes.fromhex(suffix)
-    payload = b"".join((
-        struct.pack("<QBI", serial, int(clean), int(version, 16)), hash_bytes(parent),
-        struct.pack("<III", timestamp, end - timestamp, bits),
-        block_target.to_bytes(32, "little"), pool_target.to_bytes(32, "little"),
-        compact(len(prefix)), prefix, compact(len(suffix)), suffix, bytes([size]),
-        compact(len(branch)), b"".join(map(hash_bytes, branch)),
-        struct.pack("<I", int(count, 16)), hash_bytes(root), struct.pack("<II", height, end),
-    ))
-    return frame(2, payload)
+    return PoolJob(job_id, hash_bytes(parent), bytes.fromhex(prefix), bytes.fromhex(suffix),
+                   tuple(map(hash_bytes, branch)), u32(int(version, 16)), bits, start, u32(end - start), bool(clean),
+                   height, (model_ref(slot, digest),), u32(int(count, 16)), hash_bytes(root), end,
+                   target, U256_MAX * 1_000_000 // scaled, difficulty, timestamp)
+
+
+def object_job(params, pool_target):
+    if (not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], dict)
+            or pool_target is None):
+        raise ValueError("incomplete neb-pool/1 job")
+    job = params[0]
+    height = u32(job["height"])
+    if height >= MAINNET_COMBINED_FROM:
+        if ("slot" in job or "weights_hash" in job or job.get("slots") != [0, 1]
+                or not isinstance(job.get("weights_hashes"), list) or len(job["weights_hashes"]) != 2):
+            raise ValueError("invalid combined model set")
+        models = tuple(map(model_ref, job["slots"], job["weights_hashes"]))
+    else:
+        if "slots" in job or "weights_hashes" in job:
+            raise ValueError("unexpected combined model set before activation")
+        models = (model_ref(job["slot"], job["weights_hash"]),)
+    bits = u32(job["bits"])
+    target = target_from_bits(bits)
+    chain_target = int.from_bytes(hash_bytes(job["share_target"]), "little")
+    if (int.from_bytes(hash_bytes(job["target"]), "little") != target
+            or chain_target != min(U256_MAX, target * 32) or pool_target < chain_target):
+        raise ValueError("inconsistent job targets")
+    start, window, expiry = map(u32, (job["time_start"], job["time_window"], job["expiry"]))
+    u32(start + window)
+    branch = job["branch"]
+    count = u32(job["tx_count"])
+    if (not isinstance(job["job_id"], str) or not job["job_id"] or type(job["clean"]) is not bool
+            or expiry <= time.time() or not isinstance(branch, list) or len(branch) > 4096 or count == 0):
+        raise ValueError("invalid neb-pool/1 job fields")
+    return PoolJob(job["job_id"], hash_bytes(job["parent"]), bytes.fromhex(job["coinbase_prefix"]),
+                   bytes.fromhex(job["coinbase_suffix"]), tuple(map(hash_bytes, branch)),
+                   u32(job["version"]), bits, start, window, job["clean"], height, models, count,
+                   hash_bytes(job["shares_root"]), expiry, target, pool_target, Decimal(U256_MAX) / pool_target, start)
+
+
+def job_frame(serial, job, extranonce1, size, difficulty):
+    """Encode a positional Suprnova job for existing offline replays."""
+    return legacy_job(job, difficulty).encode(serial, extranonce1, size)
 
 
 async def flush(writer, peer):
@@ -223,13 +328,14 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
     name = b"neb-miner-metal"
     if kind != 1 or hello != struct.pack("<HB", 1, len(name)) + name:
         raise RuntimeError("expected neb-miner-metal work-service greeting")
-    request(writer, 1, "mining.subscribe", [MINER_AGENT])
+    request(writer, 1, "mining.subscribe", SUBSCRIBE_PARAMS)
     pool_flush = asyncio.create_task(flush(writer, "pool"))
     miner_flush = None
     roll_id = None
     authorized = False
-    en1, en2_size, difficulty = None, None, None
-    models, jobs, pending = {0: {}, 1: {}}, {}, {}
+    en1 = en2_size = official = difficulty = pool_target = None
+    positional_models, official_models = {0: {}, 1: {}}, {}
+    jobs, pending = {}, {}
     confirmed_models = {}
     nonce_prefix = secrets.randbits(56)
     serial, next_id = 0, 3
@@ -241,31 +347,36 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
     job_deadline = time.monotonic() + 20
     draining = False
     latest_job = None
+    last_notify = None
     hint_timer = None
     hint_key = None
 
+    def model_cache(slot):
+        # neb-pool/1 deduplicates announcements by hash. Both pinned mainnet slots use KEP1.
+        return official_models if official else positional_models[slot]
+
     def offer_hint(digest, packed):
         nonlocal hint_key
-        if (draining or not authorized or latest_job is None or latest_job[0][11] != 0 or
+        if (draining or not authorized or latest_job is None or latest_job.slot != 0 or
+                (last_notify is not None and last_notify.combined) or
                 digest in (hint_key, confirmed_models.get(1)) or
                 hint_sink is None or hint_sink.is_closing() or
                 hint_sink.transport.get_write_buffer_size() > 0):
             return
         try:
-            hint_sink.write(hash_bytes(digest) + packed)
+            hint_sink.write(digest + packed)
         except (BrokenPipeError, ConnectionResetError):
             return
         hint_key = digest
         monitor.event("tess_hint")
 
-    def dispatch(job, target_diff, rolled=False, received_utc=None):
+    def dispatch(job, rolled=False, received_utc=None):
         nonlocal serial, last_model, job_deadline, hint_key, miner_flush
-        slot, digest = job[11], job[10]
-        model = models[slot].get(digest)
-        if model is None:
-            raise ValueError("pool job references an unknown model")
-        confirmed_models[slot] = digest
-        if slot == 1:
+        if official and job.expiry <= time.time():
+            raise Reconnect("neb-pool/1 job expired")
+        model_frames = [frame(7, bytes([slot]) + digest + model_cache(slot)[digest]) for slot, digest in job.models]
+        confirmed_models.update(job.models)
+        if job.slot != 0:
             hint_key = None
             if hint_timer is not None:
                 hint_timer.cancel()
@@ -273,22 +384,32 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
             del jobs[next(iter(jobs))]
             monitor.event("evicted_job")
         serial += 1
-        # Put seven unique bytes in the prefix and let the node client
-        # supply the final zero. This also separates reissued templates.
-        tag = ((nonce_prefix + serial) % (1 << 56)).to_bytes(7, "big")
-        en2_hex = (tag + b"\0").hex()
-        jobs[serial] = (job[0], job[7], job[11], en2_hex, target_diff)
-        if last_model != (job[11], digest):
-            miner_out.write(model)
-            last_model = (job[11], digest)
-        miner_out.write(job_frame(serial, job, en1 + tag, en2_size-len(tag), target_diff))
+        # Reserve unique bytes in extranonce2 and let the worker fill the rest with zeros.
+        tag_bytes = min(7, en2_size - 1)
+        space = 1 << (8 * tag_bytes)
+        if serial > space:
+            raise Reconnect("session exhausted its extranonce space")
+        tag = ((nonce_prefix + serial) % space).to_bytes(tag_bytes, "big")
+        remaining = en2_size - tag_bytes
+        jobs[serial] = (job, (tag + bytes(remaining)).hex())
+        work = replace(job, clean=False) if official and rolled else job
+        encoded = work.encode(serial, en1 + tag, remaining)
+        if job.combined:
+            miner_out.write(b"".join(model_frames) + encoded)
+        else:
+            if last_model != job.models:
+                miner_out.write(model_frames[0])
+            miner_out.write(encoded)
+        last_model = job.models
         miner_flush = asyncio.create_task(flush(miner_out, "local miner"))
         if monitor.started is None:
             monitor.started = time.monotonic()
             monitor.event("first_job")
         job_deadline = time.monotonic() + JOB_TIMEOUT_S
-        monitor.event("job", slot=job[11], height=job[9], nbits=job[6], clean=bool(job[8]) and not rolled,
-                      sequence=serial, rolled=rolled, difficulty=str(target_diff), notify_read_utc=received_utc)
+        if official:
+            job_deadline = min(job_deadline, time.monotonic() + (job.expiry - time.time()))
+        monitor.event("job", slot=job.slot, height=job.height, nbits=f"{job.bits:08x}", clean=job.clean and not rolled,
+                      sequence=serial, rolled=rolled, difficulty=str(job.difficulty), notify_read_utc=received_utc)
 
     try:
         while True:
@@ -322,11 +443,11 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                     latest_job = buffered_job
                     buffered_job = None
                     roll_id = None
-                    dispatch(*latest_job, received_utc=buffered_received_utc)
+                    dispatch(latest_job, received_utc=buffered_received_utc)
                 elif roll_id is not None:
                     if latest_job and roll_id == serial and roll_id in jobs:
                         deadline = job_deadline
-                        dispatch(*latest_job, rolled=True)
+                        dispatch(latest_job, rolled=True)
                         job_deadline = deadline
                         monitor.event("extranonce_roll")
                     roll_id = None
@@ -351,7 +472,9 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                 if number == 1 and not method:
                     if msg.get("error"):
                         raise Reconnect("pool refused subscription")
-                    en1, en2_size = subscription_extranonce(msg)
+                    if official is not None:
+                        raise ValueError("duplicate subscription response")
+                    en1, en2_size, official = subscription(msg)
                     request(writer, 2, "mining.authorize", [login, "x"])
                     if pool_flush is None:
                         pool_flush = asyncio.create_task(flush(writer, "pool"))
@@ -361,7 +484,8 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                     authorized = True
                     monitor.event("authorized")
                 elif number in pending and not method:
-                    slot, sent, old_job_id, share_diff = pending.pop(number)
+                    job, sent = pending.pop(number)
+                    slot, share_diff = job.slot, job.difficulty
                     latency_ms = round((time.monotonic() - sent) * 1000, 2)
                     if msg.get("result") is True and not msg.get("error"):
                         monitor.slots[slot] += 1
@@ -376,50 +500,87 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                         error = msg.get("error")
                         code = error[0] if isinstance(error, list) and error and type(error[0]) is int else None
                         active_job = buffered_job or latest_job
-                        current_diff = active_job[1] if active_job is not None else share_diff
+                        current_diff = active_job.difficulty if active_job is not None else share_diff
                         monitor.event("rejected", slot=slot, request=number, code=code, latency_ms=latency_ms,
                                       difficulty=str(share_diff), current_job_difficulty=str(current_diff))
                         if code == 21:
-                            for local_id in [i for i, v in jobs.items() if v[0] == old_job_id]:
+                            for local_id in [i for i, (j, _) in jobs.items() if j.job_id == job.job_id]:
                                 del jobs[local_id]
-                        elif code == 23 and current_diff > share_diff:
+                        elif code == 23 and active_job is not None and active_job.pool_target < job.pool_target:
                             # A harder job arrived before the reply. Retire that old target,
                             # preserve the replacement job and continue receiving pending replies.
-                            for local_id in [i for i, v in jobs.items() if v[0] == old_job_id and v[4] == share_diff]:
+                            for local_id in [i for i, (j, _) in jobs.items()
+                                             if j.job_id == job.job_id and j.pool_target == job.pool_target]:
                                 del jobs[local_id]
                         else:
                             raise RuntimeError(f"pool rejected share (code {code})")
                 elif method == "mining.set_difficulty":
+                    if official:
+                        raise ValueError("unexpected positional protocol difficulty")
                     difficulty = Decimal(params[0])
                     if not difficulty.is_finite() or not 1 <= difficulty <= U256_MAX:
                         raise ValueError("invalid pool difficulty")
                     monitor.event("difficulty", value=str(difficulty))
+                elif method == "mining.set_target":
+                    if not official or not isinstance(params, list) or len(params) != 1:
+                        raise ValueError("unexpected neb-pool/1 target")
+                    pool_target = int.from_bytes(hash_bytes(params[0]), "little")
+                    if pool_target == 0:
+                        raise ValueError("zero pool target")
+                    monitor.event("difficulty", value=str(Decimal(U256_MAX) / pool_target))
                 elif method == "mining.set_model":
-                    digest, slot, encoded = params
-                    packed = base64.b64decode(encoded, validate=True)
-                    if slot not in (0, 1) or len(packed) != 13000:
+                    if official:
+                        slot, digest, encoded = params
+                        packed = bytes.fromhex(encoded)
+                    else:
+                        digest, slot, encoded = params
+                        packed = base64.b64decode(encoded, validate=True)
+                    slot, digest = model_ref(slot, digest)
+                    if len(packed) != 13000:
                         raise ValueError("unexpected mainnet model")
                     # decode_model in the miner verifies this hash before accepting the model frame.
-                    entries = models[slot]
-                    if digest not in entries and len(entries) >= 3:
-                        waiting = buffered_job[0] if buffered_job is not None else None
-                        pinned = (confirmed_models.get(slot), waiting[10] if waiting and waiting[11] == slot else None)
+                    entries = model_cache(slot)
+                    if digest in entries:
+                        if entries[digest] != packed:
+                            raise ValueError("conflicting model for the same hash")
+                    elif official and len(entries) >= MAX_OFFICIAL_MODELS:
+                        raise RenewSubscription("neb-pool/1 model cache reached capacity. Renewing subscription.")
+                    elif not official and len(entries) >= 4:
+                        waiting = dict(buffered_job.models) if buffered_job is not None else {}
+                        pinned = {confirmed_models.get(slot), waiting.get(slot)}
                         del entries[next(k for k in entries if k not in pinned)]
-                    entries[digest] = frame(7, bytes([slot]) + hash_bytes(digest) + packed)
+                    entries[digest] = packed
                     monitor.event("model", slot=slot)
-                    if slot == 1 and hint_sink is not None and confirmed_models.get(1) != digest:
+                    if (slot == 1 and hint_sink is not None and confirmed_models.get(1) != digest
+                            and (last_notify is None or not last_notify.combined)):
                         if hint_timer is not None:
                             hint_timer.cancel()
                         # An ordinary Model+Job usually arrives together. Only
                         # prepare when the prior Kepler job is still active.
                         hint_timer = asyncio.get_running_loop().call_later(0.1, offer_hint, digest, packed)
                 elif method == "mining.notify":
-                    if len(params) != 15 or difficulty is None or en1 is None:
-                        raise ValueError("incomplete Suprnova NEB job")
-                    if params[8]:
+                    if en1 is None:
+                        raise ValueError("job arrived before the subscription")
+                    job = object_job(params, pool_target) if official else legacy_job(params, difficulty)
+                    if any(digest not in model_cache(slot) for slot, digest in job.models):
+                        raise ValueError("pool job references an unknown model")
+                    if official and last_notify is not None:
+                        current = (job.parent, job.height, job.models)
+                        previous = (last_notify.parent, last_notify.height, last_notify.models)
+                        if (current != previous and (not job.clean or job.parent == last_notify.parent)
+                                or job.job_id == last_notify.job_id
+                                or any(existing.job_id == job.job_id for existing, _ in jobs.values())
+                                or any(existing.job_id == job.job_id for existing, _ in pending.values())):
+                            raise ValueError("stale or inconsistent neb-pool/1 job")
+                    if job.combined and hint_timer is not None:
+                        hint_timer.cancel()
+                    last_notify = job
+                    if job.clean:
                         # Retirement follows the clean notification even while the local socket drains.
                         jobs.clear()
-                    buffered_job = (params, difficulty)
+                    if official and buffered_job is not None and buffered_job.clean:
+                        job = replace(job, clean=True)
+                    buffered_job = job
                     buffered_received_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
                 elif method:
                     if method == "client.reconnect":
@@ -444,15 +605,20 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                 if kind == 6:
                     local_id, nonce = struct.unpack("<QI", payload)
                     if local_id in jobs:
-                        job_id, timestamp, slot, en2_hex, job_diff = jobs[local_id]
+                        job, en2_hex = jobs[local_id]
+                        if official and job.expiry <= time.time():
+                            del jobs[local_id]
+                            monitor.event("stale_local_hit", sequence=local_id)
+                            continue
+                        slot = job.slot
                         sent = time.monotonic()
                         request(writer, next_id, "mining.submit",
-                                [login, job_id, en2_hex, timestamp, f"{nonce:08x}"])
+                                [login, job.job_id, en2_hex, job.submit_time, nonce if official else f"{nonce:08x}"])
                         timing = (dict(nonce=nonce, queued_epoch_us=time.time_ns() // 1000)
                                   if share_timing and slot == 1 else {})
-                        pending[next_id] = (slot, sent, job_id, job_diff)
+                        pending[next_id] = (job, sent)
                         monitor.event("submitted", slot=slot, request=next_id, sequence=local_id,
-                                      difficulty=str(job_diff), in_flight=len(pending), **timing)
+                                      difficulty=str(job.difficulty), in_flight=len(pending), **timing)
                         next_id += 1
                         pool_flush = asyncio.create_task(flush(writer, "pool"))
                     else:
@@ -461,8 +627,8 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                     roll_id, = struct.unpack("<Q", payload)
                 elif kind == 4:
                     candidate_id, = struct.unpack_from("<Q", payload)
-                    job = jobs.get(candidate_id)
-                    monitor.event("block_candidate", sequence=candidate_id, slot=job[2] if job else None)
+                    local = jobs.get(candidate_id)
+                    monitor.event("block_candidate", sequence=candidate_id, slot=local[0].slot if local else None)
                 else:
                     monitor.event("unexpected_miner_frame", kind=kind)
     except (ValueError, KeyError, TypeError, IndexError, OverflowError, DecimalException, struct.error) as error:
@@ -472,8 +638,8 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
     finally:
         if hint_timer is not None:
             hint_timer.cancel()
-        for number, (slot, _, _, _) in pending.items():
-            monitor.event("unconfirmed", request=number, slot=slot)
+        for number, (job, _) in pending.items():
+            monitor.event("unconfirmed", request=number, slot=job.slot)
         tasks = [t for t in (pool_read, miner_read, pool_flush, miner_flush) if t is not None]
         for task in tasks:
             task.cancel()
@@ -606,7 +772,8 @@ async def supervise(args, monitor):
             if not retry:
                 raise
         except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
-            if isinstance(error, FileNotFoundError) or (not args.duration and not monitor.pool_selector.can_failover):
+            if isinstance(error, FileNotFoundError) or (not args.duration and not monitor.pool_selector.can_failover
+                                                        and not isinstance(error, RenewSubscription)):
                 raise
             accepted_here = monitor.counts["accepted"] > accepted
             if not isinstance(error, LocalReconnect):

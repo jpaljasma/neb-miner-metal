@@ -24,6 +24,27 @@ struct CpuScanner {
     fault: Fault,
 }
 
+struct SmallFallback {
+    scanner: CpuScanner,
+    ranges: Arc<Mutex<Vec<(u32, u32)>>>,
+}
+
+impl Scanner for SmallFallback {
+    fn capacity(&self) -> u32 {
+        16
+    }
+
+    fn set_model(&mut self, w1: &[i8], w2: &[i8]) -> Result<(), String> {
+        self.scanner.set_model(w1, w2)
+    }
+
+    fn scan(&mut self, header: &[u8; 80], start: u32, count: u32, bound: &[u8; 32]) -> Result<Vec<u32>, String> {
+        assert!(count <= self.capacity(), "fallback must never receive an oversized range");
+        self.ranges.lock().unwrap().push((start, count));
+        self.scanner.scan(header, start, count, bound)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
     None,
@@ -211,7 +232,7 @@ fn easy_node(magic_last: u8, name: &str, datasets: Vec<SharedDataset>) -> (Node,
 
 /// A device that returns a nonce the reference refuses is replaced by K0 (here a faithful scanner), the batch is
 /// scanned again, and the node never sees a wrong share: no solution is refused and the chain grows.
-fn a_faulty_kernel_is_replaced(fault: Fault, magic_last: u8, name: &str) {
+fn a_faulty_kernel_is_replaced(fault: Fault, magic_last: u8, name: &str, smaller_fallback: bool) {
     let dataset: SharedDataset = Arc::new(SyntheticDataset::new());
     let (node, dir) = easy_node(magic_last, name, vec![dataset.clone()]);
     let live = Live::new();
@@ -228,19 +249,26 @@ fn a_faulty_kernel_is_replaced(fault: Fault, magic_last: u8, name: &str) {
         buffers: ShareBuffers::new(),
         fault,
     };
+    let fallback_ranges = Arc::new(Mutex::new(Vec::new()));
     let miner = {
         let (dataset, mismatches, fallbacks, device_attempts, uploads) =
             (dataset.clone(), mismatches.clone(), fallbacks.clone(), device_attempts.clone(), uploads.clone());
+        let fallback_ranges = fallback_ranges.clone();
         neb_cpuminer::start_with(work.addr, "test-gpu-fault", move |session| {
             let clean = dataset.clone();
             let fallback: neb_gpuminer::Fallback = Box::new(move || {
-                Ok(Box::new(CpuScanner {
+                let scanner = CpuScanner {
                     dataset: clean,
                     model: None,
                     uploads,
                     buffers: ShareBuffers::new(),
                     fault: Fault::None,
-                }) as Box<dyn Scanner>)
+                };
+                if smaller_fallback {
+                    Ok(Box::new(SmallFallback { scanner, ranges: fallback_ranges }) as Box<dyn Scanner>)
+                } else {
+                    Ok(Box::new(scanner) as Box<dyn Scanner>)
+                }
             });
             let lane = Lane { dataset, scanner: Box::new(faulty), fallback: Some(fallback) };
             vec![spawn_worker_with_fallback(session.clone(), vec![lane], device_attempts, mismatches, fallbacks)]
@@ -253,6 +281,15 @@ fn a_faulty_kernel_is_replaced(fault: Fault, magic_last: u8, name: &str) {
     assert_eq!(stats.rejected.load(Ordering::Relaxed), 0, "no solution was refused");
     assert_eq!(fallbacks.load(Ordering::Relaxed), 1, "the device went back to K0 once");
     miner.stop();
+    if smaller_fallback {
+        assert_eq!(&fallback_ranges.lock().unwrap()[..4], &[(0, 16), (16, 16), (32, 16), (48, 16)]);
+        assert_eq!(device_attempts.load(Ordering::Relaxed), stats.attempts.load(Ordering::Relaxed));
+        assert_eq!(
+            stats.gpu_slots[0].evaluated.load(Ordering::Relaxed),
+            stats.gpu_slots[0].screened.load(Ordering::Relaxed),
+            "the original reservation counts only once",
+        );
+    }
     drop(work);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
@@ -260,18 +297,23 @@ fn a_faulty_kernel_is_replaced(fault: Fault, magic_last: u8, name: &str) {
 
 #[test]
 fn a_kernel_wrong_on_a_new_model_is_replaced_by_k0() {
-    a_faulty_kernel_is_replaced(Fault::Always, 0x08, "always");
+    a_faulty_kernel_is_replaced(Fault::Always, 0x08, "always", false);
 }
 
 #[test]
 fn a_kernel_that_returns_a_refused_nonce_in_a_batch_is_replaced_by_k0() {
     // the single-nonce probes of the model check pass; the batches do not
-    a_faulty_kernel_is_replaced(Fault::InBatches, 0x09, "batches");
+    a_faulty_kernel_is_replaced(Fault::InBatches, 0x09, "batches", false);
 }
 
 #[test]
 fn an_overlapped_audit_still_replays_the_faulty_range_on_the_fallback() {
-    a_faulty_kernel_is_replaced(Fault::AtAuditNonce, 0x0a, "parallel-audit");
+    a_faulty_kernel_is_replaced(Fault::AtAuditNonce, 0x0a, "parallel-audit", false);
+}
+
+#[test]
+fn a_smaller_legacy_fallback_replays_the_original_reservation() {
+    a_faulty_kernel_is_replaced(Fault::AtAuditNonce, 0x0d, "legacy-smaller-fallback", true);
 }
 
 #[test]

@@ -24,7 +24,7 @@ use neb_difficulty::Params as DifficultyParams;
 use neb_pow::shares::{Model, ShareBuffers, SharedDataset};
 
 use crate::block::{Block, MAX_BLOCK_BYTES, MAX_SHARES_PER_BLOCK, ShareRecord};
-use crate::model::{self, MODEL_DEPTH, Models, ProofError, share_key, share_target, slot};
+use crate::model::{self, AttemptModels, MODEL_DEPTH, Models, ProofError, share_key, share_target, slot};
 use crate::tx::{COIN, LOCK_MULTISIG, LOCK_SINGLE, MAX_INPUTS, MAX_OUTPUTS, MAX_TX_BYTES, TxOut};
 
 /// A coinbase output created at height c is spendable in a block of height
@@ -88,6 +88,9 @@ pub struct ChainParams {
     /// The dataset upgrades of the network, by increasing height (spec/shares.md section 11.7); empty on a network
     /// that never changed a dataset.
     pub upgrades: Vec<Upgrade>,
+    /// The height from which the ticket of an attempt covers every model slot (`model::attempt_ticket`); `None` on
+    /// a network whose blocks are mined on the slot of their height alone.
+    pub combined_from: Option<u32>,
 }
 
 pub use crate::upgrade::Upgrade;
@@ -378,23 +381,27 @@ impl ChainState {
         Ok(())
     }
 
-    /// The model, the dataset, the bits and the share target of the round
-    /// whose share headers have the parent `q` (spec/shares.md sections 11.2
-    /// and 11.5): `q` is the tip (the round of the next block, on the model
-    /// the next block works on) or the parent of the tip (the round the next
-    /// block lists, on the model the tip worked on, in its parent's state).
-    /// `None` for any other parent.
-    pub fn share_round(&self, q: &[u8; 32]) -> Option<(Arc<Model>, SharedDataset, u32, Target)> {
+    /// The state, the height, the bits and the share target of the round whose share headers have the parent `q`:
+    /// the state is that of `q`, which the attempts of the round are evaluated on, and the height is that of a
+    /// child of `q` (spec/shares.md sections 11.2 and 11.5). `q` is the tip (the round of the next block) or the
+    /// parent of the tip (the round the next block lists); `None` for any other parent.
+    pub fn share_round_state(&self, q: &[u8; 32]) -> Option<(Models, u32, u32, Target)> {
         let height = self.height();
-        let (model, round_height, bits) = if *q == self.tip_id() {
-            let bits = self.params.difficulty.next_bits(height, self.tip_time()).ok()?;
-            (self.tip_model(), height + 1, bits)
+        let (models, round_height, bits) = if *q == self.tip_id() {
+            (self.tip_models(), height + 1, self.params.difficulty.next_bits(height, self.tip_time()).ok()?)
         } else if height >= 1 && *q == self.tip().header.parent {
-            (self.model_at(height - 1)?, height, self.tip().header.bits)
+            (self.models_at(height - 1)?, height, self.tip().header.bits)
         } else {
             return None;
         };
-        Some((model, self.params.dataset_at(round_height).clone(), bits, share_target(bits).ok()?))
+        Some((models, round_height, bits, share_target(bits).ok()?))
+    }
+
+    /// What the attempts of the round whose share headers have the parent `q` are evaluated on, with the bits and the
+    /// share target of the round. `None` unless `q` is the tip or its parent.
+    pub fn share_round_on(&self, q: &[u8; 32]) -> Option<(AttemptModels, u32, Target)> {
+        let (models, round_height, bits, target) = self.share_round_state(q)?;
+        Some((self.params.attempt_models(round_height, &models), bits, target))
     }
 
     /// Whether `record` is a valid share of the round whose headers have the
@@ -402,12 +409,11 @@ impl ChainState {
     /// nor its parent. When the proof of work is not checked (tests) every
     /// record of a known round is valid.
     pub fn check_share(&self, q: &[u8; 32], record: &ShareRecord) -> Option<bool> {
-        let (model, dataset, bits, target) = self.share_round(q)?;
+        let (on, bits, target) = self.share_round_on(q)?;
         if !self.verify_pow {
             return Some(true);
         }
-        let ticket = ShareBuffers::new().ticket(&model, &*dataset, &share_key(record, *q, bits));
-        Some(target.admits(&ticket))
+        Some(target.admits(&on.ticket(&mut ShareBuffers::new(), &share_key(record, *q, bits))))
     }
 
     /// The records among `candidates` that are valid shares of the round of
@@ -491,6 +497,9 @@ impl ChainState {
             if tx.is_coinbase() {
                 return Err(ChainError::BadCoinbase("a second coinbase-shaped transaction"));
             }
+        }
+        if !self.params.coinbase_commits(height, coinbase, &self.tip_models()) {
+            return Err(ChainError::BadCoinbase("the witness does not name the models of the parent"));
         }
 
         let reward = subsidy(height);

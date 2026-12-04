@@ -15,6 +15,14 @@ use crate::budget::TokenBucket;
 use crate::node::{Node, NodeError, NodeInner};
 
 impl Node {
+    /// The models that one attempt of a block at `height` is evaluated on: one, or one per slot from the height
+    /// where the ticket covers every slot. The shares of the first such block follow the rule before it and are
+    /// counted like the others, which only makes the peer wait longer.
+    pub(crate) fn evaluations_at(&self, height: u32) -> usize {
+        let params = &self.inner.lock().expect("node lock").state.params;
+        if params.combined_at(height) { params.slots() } else { 1 }
+    }
+
     /// The job a session works on: the newest job while it is on the tip and younger than `JOB_REFRESH_SECS`, or a
     /// new one. Sessions share it, each with its own extranonce (spec/node.md section 7.1).
     pub fn current_job(&self, miner_lock: [u8; 32], now: u32) -> Result<u64, String> {
@@ -46,8 +54,8 @@ impl Node {
     /// Records the share records of a `shares` message of a peer, whose headers
     /// have the parent `parent`. A parent that is neither the tip nor the parent
     /// of the tip is ignored. A record already kept costs nothing; every other
-    /// one costs a ticket evaluation and a token of `budget` (spec/node.md
-    /// section 8.1). The records that are new are relayed to the other peers
+    /// one costs a ticket evaluation and a token of `budget` per model evaluated
+    /// (spec/node.md section 8.1). The records that are new are relayed to the other peers
     /// (all except the session `from`). Returns how many were new. A record
     /// whose ticket is above the share target is an `Err(BadProof)`: the caller
     /// bans the peer, as for a block with an invalid share.
@@ -58,16 +66,16 @@ impl Node {
         mut budget: Option<&mut TokenBucket>,
         from: Option<u64>,
     ) -> Result<usize, NodeError> {
-        let (model, bits, target, dataset, fresh) = {
+        let (on, bits, target, fresh) = {
             let inner = self.inner.lock().expect("node lock");
-            let Some((model, dataset, bits, target)) = inner.state.share_round(&parent) else {
+            let Some((on, bits, target)) = inner.state.share_round_on(&parent) else {
                 return Ok(0);
             };
             let mut fresh: Vec<ShareRecord> =
                 records.iter().filter(|r| !inner.work.has_record(&parent, r)).copied().collect();
             fresh.sort_unstable();
             fresh.dedup();
-            (model, bits, target, dataset, fresh)
+            (on, bits, target, fresh)
         };
         if fresh.is_empty() {
             return Ok(0);
@@ -78,10 +86,11 @@ impl Node {
             if !self.verify_pow {
                 continue;
             }
+            // One token per model evaluated: a record of a combined round costs one evaluation per slot.
             if let Some(budget) = budget.as_deref_mut() {
-                budget.wait();
+                on.parts.iter().for_each(|_| budget.wait());
             }
-            let ticket = buffers.ticket(&model, &*dataset, &share_key(record, parent, bits));
+            let ticket = on.ticket(&mut buffers, &share_key(record, parent, bits));
             if !target.admits(&ticket) {
                 return Err(NodeError::BadProof(format!(
                     "share record (time {}, nonce {}) does not meet the share target",

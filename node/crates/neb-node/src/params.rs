@@ -25,7 +25,7 @@ use neb_chain::tx::{COIN, LOCK_MULTISIG, LOCK_SINGLE, Transaction, TxIn, TxOut};
 use neb_chain::{Block, ChainState};
 use neb_pow::shares::{SharedDataset, load_datasets};
 
-use crate::mainnet;
+use crate::{mainnet, testnet3};
 
 /// Beacon of spec/node.md section 6.6: the hash of the first block of an external
 /// public chain in the usual display order, as 64 lower-case hexadecimal characters.
@@ -188,6 +188,7 @@ pub fn chain_params(datasets: Vec<SharedDataset>) -> ChainParams {
         project_share_lock: project_share_lock(),
         datasets,
         upgrades: UPGRADES.to_vec(),
+        combined_from: None,
     }
 }
 
@@ -258,13 +259,44 @@ pub fn testnet(dataset: Vec<SharedDataset>) -> NetworkParams {
 pub enum Network {
     Mainnet,
     Testnet,
+    Testnet3,
 }
 
 impl Network {
+    /// The network of a command line: a test network with its flag, the main network without.
+    pub fn of_args(args: &[String]) -> Network {
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        if has(testnet3::FLAG) {
+            Network::Testnet3
+        } else if has("--testnet") {
+            Network::Testnet
+        } else {
+            Network::Mainnet
+        }
+    }
+
+    /// Whether `arg` is the flag of a test network.
+    pub fn is_flag(arg: &str) -> bool {
+        arg == "--testnet" || arg == testnet3::FLAG
+    }
+
+    pub fn is_test(self) -> bool {
+        self != Network::Mainnet
+    }
+
+    pub fn beacon(self) -> &'static str {
+        match self {
+            Network::Mainnet => mainnet::BEACON,
+            Network::Testnet => BEACON,
+            Network::Testnet3 => testnet3::BEACON,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Network::Mainnet => mainnet::NAME,
             Network::Testnet => NAME,
+            Network::Testnet3 => testnet3::NAME,
         }
     }
 
@@ -272,6 +304,7 @@ impl Network {
         match self {
             Network::Mainnet => mainnet::DEFAULT_DATADIR,
             Network::Testnet => DEFAULT_DATADIR,
+            Network::Testnet3 => testnet3::DEFAULT_DATADIR,
         }
     }
 
@@ -280,12 +313,13 @@ impl Network {
         match self {
             Network::Mainnet => &mainnet::DEFAULT_SEEDS,
             Network::Testnet => &DEFAULT_SEEDS,
+            Network::Testnet3 => &testnet3::DEFAULT_SEEDS,
         }
     }
 
     pub fn dataset_names(self) -> &'static [&'static str] {
         match self {
-            Network::Mainnet => &mainnet::DATASET_NAMES,
+            Network::Mainnet | Network::Testnet3 => &mainnet::DATASET_NAMES,
             Network::Testnet => &DATASET_NAMES,
         }
     }
@@ -293,7 +327,7 @@ impl Network {
     /// BLAKE3 of the dataset set file of the network. A node refuses to start on another file.
     pub fn dataset_hash(self) -> [u8; 32] {
         match self {
-            Network::Mainnet => mainnet::DATASET_HASH,
+            Network::Mainnet | Network::Testnet3 => mainnet::DATASET_HASH,
             Network::Testnet => DATASET_HASH,
         }
     }
@@ -321,6 +355,14 @@ impl Network {
                 dataset_names: &mainnet::DATASET_NAMES,
                 genesis: mainnet::genesis(),
                 chain: mainnet::chain_params(datasets),
+                ..testnet(Vec::new())
+            },
+            Network::Testnet3 => NetworkParams {
+                name: testnet3::NAME,
+                magic: testnet3::magic(),
+                dataset_names: &mainnet::DATASET_NAMES,
+                genesis: testnet3::genesis(),
+                chain: testnet3::chain_params(datasets),
                 ..testnet(Vec::new())
             },
         }

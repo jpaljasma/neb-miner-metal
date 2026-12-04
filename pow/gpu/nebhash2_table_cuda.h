@@ -4,8 +4,8 @@
 // nebhash2_cuda.h under other names, and the same tickets as pow/ref/nebhash2.c bit for bit (the miner checks them
 // against it). For each model the host evaluates every sample of the dataset once with neb2_sample_grad and uploads
 // one row per sample; an attempt then reads its 16 rows, adds them, clips the sum and hashes the digest. The status
-// values are cudaError_t codes; 0 is success. A handle belongs to one device and must be used from one thread at a
-// time.
+// values are cudaError_t codes; 0 is success. A handle belongs to one device, and the handles of a device share the
+// layout of the table in its constant memory: use all of them from one thread at a time.
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -23,6 +23,9 @@ int neb2t_scan_set_model(neb2t_scan *s, const int8_t *weights);
 // As neb2_scan_run: the nonces start .. start + count - 1 of the header whose ticket is not above bound.
 int neb2t_scan_run(neb2t_scan *s, const uint8_t *header, uint32_t start, uint32_t count, const uint8_t *bound,
                    uint32_t *hits, uint32_t *nhits);
+// As neb2_scan_digests: the gradient digests of the nonces on the samples of slot `slot`, written to device memory.
+int neb2t_scan_digests(neb2t_scan *s, const uint8_t *header, uint32_t slot, uint32_t start, uint32_t count,
+                       uint32_t *d_digests);
 void neb2t_scan_close(neb2t_scan *s);
 
 #ifdef __cplusplus

@@ -304,7 +304,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             map.insert("version".to_string(), Value::String(env!("CARGO_PKG_VERSION").into()));
             map.insert("protocolversion".to_string(), Value::Number(net.protocol_version as i64));
             map.insert("network".to_string(), Value::String(net.name.into()));
-            map.insert("testnet".to_string(), Value::Bool(net.name == crate::params::NAME));
+            map.insert("testnet".to_string(), Value::Bool(net.name != crate::mainnet::NAME));
             map.insert("blocks".to_string(), Value::Number(node.height() as i64));
             map.insert("bestblockhash".to_string(), Value::String(hex(&node.tip_id())));
             map.insert("chainid".to_string(), Value::String(hex(&node.chain_id())));

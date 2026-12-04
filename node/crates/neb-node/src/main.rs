@@ -9,7 +9,7 @@
 
 use neb_block::{Header, Target};
 use neb_difficulty::{HALF_LIFE, Params, SPACING};
-use neb_node::{Network, mainnet, params};
+use neb_node::{Network, params};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,7 +46,7 @@ fn print_version() {
 
 fn print_help() {
     println!(
-        "neb-node: the NEB full node (main network; --testnet for the test network)\n\n\
+        "neb-node: the NEB full node (main network; --testnet or --testnet3 for a test network)\n\n\
 usage:\n\
   neb-node --version         print the version\n\
   neb-node --check-hardware  print the CPU and the proof-check path\n\
@@ -231,14 +231,12 @@ fn work_selftest() -> i32 {
         }
     };
     let template = work.job(id).expect("job");
-    let (job, attack) = (template.job.clone(), template.model.clone());
+    let job = template.job.clone();
     let ex = vec![0xABu8; job.extranonce_size as usize];
     let target = Target(job.target);
     let mut buffers = ShareBuffers::new();
     let nonce = (0u32..)
-        .find(|&n| {
-            target.admits(&buffers.ticket(&attack, &*template.dataset, &job.header(&ex, job.time_start, n).id()))
-        })
+        .find(|&n| target.admits(&template.on.ticket(&mut buffers, &job.header(&ex, job.time_start, n).id())))
         .expect("a nonce");
     let block = match work.submit(id, &ex, job.time_start, nonce) {
         Ok(b) => b,
@@ -272,9 +270,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The network of a command line: the test network with `--testnet`, the main network without.
 fn network_of(args: &[String]) -> Network {
-    if args.iter().any(|a| a == "--testnet") { Network::Testnet } else { Network::Mainnet }
+    Network::of_args(args)
 }
 
 fn print_genesis(args: &[String]) -> i32 {
@@ -283,7 +280,7 @@ fn print_genesis(args: &[String]) -> i32 {
     let genesis = &net.genesis;
     let id = genesis.id();
     println!("network     : {}", net.name);
-    println!("beacon      : {}", if network == Network::Testnet { params::BEACON } else { mainnet::BEACON });
+    println!("beacon      : {}", network.beacon());
     println!("genesis id  : {}", hex(&id));
     println!("genesis time: {}", genesis.header.time);
     println!("genesis bits: 0x{:08x}", genesis.header.bits);
@@ -309,7 +306,7 @@ fn print_genesis(args: &[String]) -> i32 {
 fn model_accuracy(args: &[String]) -> i32 {
     const USAGE: &str = "usage: neb-node --model-accuracy [--testnet] --dataset FILE --datadir DIR [--samples N]";
     let network = network_of(args);
-    let args: Vec<String> = args.iter().filter(|a| *a != "--testnet").cloned().collect();
+    let args: Vec<String> = args.iter().filter(|a| !Network::is_flag(a)).cloned().collect();
     let (mut dataset, mut datadir, mut samples) = (None, None, 2000u32);
     for pair in args.chunks(2) {
         match (pair[0].as_str(), pair.get(1)) {
