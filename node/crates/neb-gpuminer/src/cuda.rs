@@ -2,8 +2,11 @@
 
 use std::ffi::{CStr, c_char, c_int};
 
-use crate::{GpuKernel, Scanner, check_scanner, flatten, scan_complete, unpack_weights};
-use neb_pow::shares::{Arch, Dataset, Model, N1, N2, NIN, SyntheticDataset};
+use crate::{
+    CombinedScan, Combiner, CudaDigestBuffer, DigestBuffer, GpuKernel, Scanner, check_scanner, check_tickets, flatten,
+    scan_complete, unpack_weights,
+};
+use neb_pow::shares::{Arch, Dataset, MAX_SLOTS, Model, N1, N2, NIN, ShareBuffers, SyntheticDataset, combined_ticket};
 
 #[repr(C)]
 struct Raw {
@@ -274,12 +277,29 @@ unsafe extern "C" {
         nhits: *mut u32,
     ) -> c_int;
     fn neb2t_scan_close(s: *mut Raw);
+    fn neb2_scan_digests(s: *mut Raw, header: *const u8, slot: u32, start: u32, count: u32, out: *mut u32) -> c_int;
+    fn neb2t_scan_digests(s: *mut Raw, header: *const u8, slot: u32, start: u32, count: u32, out: *mut u32) -> c_int;
+    // pow/gpu/combined_cuda.h
+    fn neb_combined_open(device: c_int, slots: u32, capacity: u32, max_hits: u32, out: *mut *mut Raw) -> c_int;
+    fn neb_combined_digests(c: *mut Raw, slot: u32) -> *mut u32;
+    fn neb_combined_run(
+        c: *mut Raw,
+        header: *const u8,
+        start: u32,
+        count: u32,
+        k: u32,
+        bound: *const u8,
+        hits: *mut u32,
+        nhits: *mut u32,
+    ) -> c_int;
+    fn neb_combined_close(c: *mut Raw);
 }
 
 /// One CUDA device holding a dataset of a v2 architecture and its model: the kernel of `pow/gpu/nebhash2_cuda.h`, or
 /// with `table` the one of `pow/gpu/nebhash2_table_cuda.h`.
 pub struct Cuda2Scanner {
     raw: *mut Raw,
+    device: usize,
     table: bool,
     arch: Arch,
     capacity: u32,
@@ -344,7 +364,7 @@ impl Cuda2Scanner {
             )
         };
         check(status, &format!("cannot open CUDA device {device} for {}", arch.name()))?;
-        Ok(Cuda2Scanner { raw, table, arch, capacity, hits: vec![0; max_hits as usize] })
+        Ok(Cuda2Scanner { raw, device, table, arch, capacity, hits: vec![0; max_hits as usize] })
     }
 }
 
@@ -388,6 +408,170 @@ impl Scanner for Cuda2Scanner {
             Ok((hits[..found.min(cap)].to_vec(), found))
         })
     }
+
+    fn gives_digests(&self) -> bool {
+        true
+    }
+
+    fn digests(
+        &mut self,
+        header: &[u8; 80],
+        slot: usize,
+        start: u32,
+        count: u32,
+        out: DigestBuffer<'_>,
+    ) -> Result<(), String> {
+        let DigestBuffer::Cuda(out) = out else {
+            return Err("CUDA digests require a CUDA combiner".into());
+        };
+        if out.device != self.device || count > out.capacity || slot >= MAX_SLOTS {
+            return Err("CUDA digest buffer does not fit this scanner".into());
+        }
+        let run = if self.table { neb2t_scan_digests } else { neb2_scan_digests };
+        // SAFETY: `raw` is an open handle used by this thread only and `header` is 80 bytes; `out` is memory of the
+        // same device with 8 words per nonce of a combiner whose capacity bounds `count` (`CombinedScan`), and the C
+        // code refuses a count above this scanner's capacity and a slot out of range.
+        check(
+            unsafe { run(self.raw, header.as_ptr(), slot as u32, start, count, out.pointer.as_ptr()) },
+            "digest scan failed",
+        )
+    }
+}
+
+/// The combiner of one CUDA device (`pow/gpu/combined_cuda.h`).
+pub struct CudaCombiner {
+    raw: *mut Raw,
+    device: usize,
+    slots: usize,
+    capacity: u32,
+    hits: Vec<u32>,
+}
+
+// SAFETY: as for `CudaScanner`: one thread at a time uses the handle (`&mut self`), and every call selects the device.
+unsafe impl Send for CudaCombiner {}
+
+impl CudaCombiner {
+    /// Room on `device` for the digests of `slots` slots over `capacity` nonces.
+    pub fn open(device: usize, slots: usize, capacity: u32, max_hits: u32) -> Result<CudaCombiner, String> {
+        if !(1..=MAX_SLOTS).contains(&slots) {
+            return Err("combined CUDA slot count is out of range".into());
+        }
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the call takes integers and writes the handle to `raw`.
+        let status = unsafe { neb_combined_open(device as c_int, slots as u32, capacity, max_hits, &mut raw) };
+        check(status, &format!("cannot open the combined ticket on CUDA device {device}"))?;
+        Ok(CudaCombiner { raw, device, slots, capacity, hits: vec![0; max_hits as usize] })
+    }
+}
+
+impl Drop for CudaCombiner {
+    fn drop(&mut self) {
+        // SAFETY: `raw` came from a successful `neb_combined_open` and is closed once.
+        unsafe { neb_combined_close(self.raw) };
+    }
+}
+
+impl Combiner for CudaCombiner {
+    fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    fn slots(&self) -> usize {
+        self.slots
+    }
+
+    fn buffer(&mut self, slot: usize) -> Result<DigestBuffer<'_>, String> {
+        if slot >= self.slots {
+            return Err("combined CUDA slot is out of range".into());
+        }
+        // SAFETY: `raw` is an open handle, and the scoped result exclusively borrows it.
+        let pointer = std::ptr::NonNull::new(unsafe { neb_combined_digests(self.raw, slot as u32) })
+            .ok_or("the CUDA combiner has no buffer for this slot")?;
+        Ok(DigestBuffer::Cuda(CudaDigestBuffer {
+            pointer,
+            capacity: self.capacity,
+            device: self.device,
+            exclusive: std::marker::PhantomData,
+        }))
+    }
+
+    fn run(
+        &mut self,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+        k: usize,
+        bound: &[u8; 32],
+    ) -> Result<(Vec<u32>, usize), String> {
+        let mut found = 0;
+        // SAFETY: an open handle used by this thread only, an 80-byte header, a 32-byte bound and `max_hits` slots of
+        // hits; the C code refuses a count above the capacity and a `k` above the slots of the handle.
+        let status = unsafe {
+            neb_combined_run(
+                self.raw,
+                header.as_ptr(),
+                start,
+                count,
+                k as u32,
+                bound.as_ptr(),
+                self.hits.as_mut_ptr(),
+                &mut found,
+            )
+        };
+        check(status, "combined scan failed")?;
+        let found = found as usize;
+        Ok((self.hits[..found.min(self.hits.len())].to_vec(), found))
+    }
+}
+
+/// The self-test of the ticket that covers every slot: one slot per dataset, each of a v2 architecture, on the kernel
+/// of `pow/gpu/nebhash2_cuda.h` or with `table` the table kernel. On the initial models and on models trained by a
+/// few steps, the hits and exact tickets of the device must equal the reference's.
+pub fn combined_selftest(device: usize, table: bool, datasets: &[&dyn Dataset]) -> Result<String, String> {
+    let mut header = [0u8; 80];
+    for (i, b) in header.iter_mut().enumerate().take(76) {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(17);
+    }
+    let mut models: Vec<Model> =
+        datasets.iter().enumerate().map(|(s, ds)| Model::from_seed_arch(ds.arch(), &[5 + s as u8; 32])).collect();
+    let mut scanners = Vec::new();
+    for (ds, model) in datasets.iter().zip(&models) {
+        scanners.push(Cuda2Scanner::open_kernel(device, table, *ds, model, SELFTEST_NONCES, 4096)?);
+    }
+    let mut combiner = CudaCombiner::open(device, datasets.len(), SELFTEST_NONCES, 4096)?;
+    let mut buffers = ShareBuffers::new();
+    for case in 0..2 {
+        for (scanner, model) in scanners.iter_mut().zip(&models) {
+            scanner.set_weights(model)?;
+        }
+        let tickets: Vec<[u8; 32]> = (0..SELFTEST_NONCES)
+            .map(|n| {
+                let mut h = header;
+                h[76..80].copy_from_slice(&n.to_le_bytes());
+                let key = *blake3::hash(&h).as_bytes();
+                let digests: Vec<[u8; 32]> = models
+                    .iter()
+                    .zip(datasets)
+                    .enumerate()
+                    .map(|(slot, (model, ds))| buffers.slot_digest(model, *ds, &key, slot))
+                    .collect();
+                combined_ticket(&digests, &key)
+            })
+            .collect();
+        let mut scan = CombinedScan {
+            scanners: scanners.iter_mut().enumerate().map(|(slot, s)| (slot, s as &mut dyn Scanner)).collect(),
+            combiner: &mut combiner,
+        };
+        check_tickets(&mut scan, &header, &tickets, SELFTEST_PROBES).map_err(|e| format!("models {case}: {e}"))?;
+        for (model, ds) in models.iter_mut().zip(datasets) {
+            let keys: Vec<[u8; 32]> = (0..32u8).map(|j| *blake3::hash(&[case as u8, j]).as_bytes()).collect();
+            neb_pow::shares::train_step(model, *ds, &keys)?;
+        }
+    }
+    Ok(format!(
+        "{} slots, 2 states, {SELFTEST_NONCES} nonces, {SELFTEST_PROBES} exact tickets each, equal to the reference",
+        datasets.len()
+    ))
 }
 
 /// The self-test of the v2 kernel on a device for a dataset of a v2 architecture: on the initial model of a seed and

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use neb_block::Target;
-use neb_pow::shares::{Model, ShareBuffers, SharedDataset, share_eval};
+use neb_pow::shares::{MAX_SLOTS, Model, ShareBuffers, SharedDataset, combined_ticket, share_eval};
 
 use crate::avx512::{self, FlatDataset, PreparedWeights, Scratch};
 use crate::selftest;
@@ -419,4 +419,65 @@ impl Worker {
         }
         verdict(self.buffers.ticket(&prepared.model, &*engine.dataset, key))
     }
+
+    /// The gradient digest of the attempt `key` on the samples of slot `slot` of an attempt that covers every slot,
+    /// and whether the engine computed it (the table) or the reference did. The AVX-512 engines leave it to the
+    /// reference.
+    fn slot_digest(&mut self, prepared: &Prepared, key: &[u8; 32], slot: usize) -> ([u8; 32], bool) {
+        self.attempts += 1;
+        match prepared.table.as_ref().filter(|_| self.engine.optimised()) {
+            Some(table) => (self.engine.corrupt(table.eval_slot(key, slot, &mut self.acc).digest, self.attempts), true),
+            None => (self.reference_digest(prepared, key, slot), false),
+        }
+    }
+
+    fn reference_digest(&mut self, prepared: &Prepared, key: &[u8; 32], slot: usize) -> [u8; 32] {
+        self.buffers.slot_digest(&prepared.model, &*self.engine.dataset, key, slot)
+    }
+}
+
+/// One attempt of a job that covers every slot: `parts[s]` is the model of slot `s`, prepared for the engine of
+/// `workers[parts[s].0]`. The ticket is made of the gradient digest of each slot. As in [`Worker::attempt`], when an
+/// optimised engine gave a digest, the reference decides every attempt claimed as a hit and every
+/// [`AUDIT_INTERVAL`]-th attempt, slot by slot. Panics when `parts` is empty or longer than `MAX_SLOTS`.
+pub fn combined_attempt(
+    workers: &mut [Worker],
+    parts: &[(usize, Arc<Prepared>)],
+    key: &[u8; 32],
+    share_target: &Target,
+    block_target: &Target,
+) -> Attempt {
+    let verdict = |digests: &[[u8; 32]]| {
+        let ticket = combined_ticket(digests, key);
+        Attempt { ticket, share: share_target.admits(&ticket), block: block_target.admits(&ticket) }
+    };
+    let mut digests = [[0u8; 32]; MAX_SLOTS];
+    let digests = &mut digests[..parts.len()];
+    let mut by_engine = false;
+    for (s, (w, prepared)) in parts.iter().enumerate() {
+        let (digest, fast) = workers[*w].slot_digest(prepared, key, s);
+        digests[s] = digest;
+        by_engine |= fast;
+    }
+    let claimed = verdict(digests);
+    let hit = claimed.share || claimed.block;
+    if !by_engine || !(hit || workers[parts[0].0].attempts.is_multiple_of(AUDIT_INTERVAL)) {
+        return claimed;
+    }
+    for (s, (w, prepared)) in parts.iter().enumerate() {
+        let reference = workers[*w].reference_digest(prepared, key, s);
+        let engine = &workers[*w].engine;
+        if reference != digests[s] {
+            engine.mismatch(format!(
+                "digest of slot {s} of an {}",
+                if hit { "attempt claimed as a hit" } else { "audited attempt" }
+            ));
+            digests[s] = reference;
+        } else if hit {
+            engine.verified_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            engine.audits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    verdict(digests)
 }

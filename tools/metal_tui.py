@@ -25,7 +25,9 @@ from suprnova_stats import PoolLogin, PoolPoller, STRATUM_REGIONS, official_pool
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGO = ("            █", "            █", "█▀▀▄ ▄▀▀█▀▀ █▀▀█", "█  █ █▀▀▀▀▀ █  █", "▀  ▀ ▀▀▀▀▀▀ ▀▀▀▀")
-SLOTS = ("Kepler", "TESS")
+SLOTS = ("Kepler", "TESS", "Combined")
+COMBINED_SLOT = 2
+SCANNER_MODES = {"0": ("selective", "exhaustive"), "1": ("selective", "exhaustive"), "2": ("combined",)}
 SOLO_MIN_WALL_S = 120
 SOLO_MIN_SLOT_NS = 10_000_000_000
 
@@ -110,6 +112,8 @@ class Session:
         self.sky_events = False
         self.recent = deque(maxlen=12)
         self.solo_started = self.solo_sample_at = self.block_target = None
+        self.solo_combined = False
+        self.solo_initial = [(0, 0) for _ in SLOTS]
 
     def update(self, r):
         name = r["event"]
@@ -129,7 +133,7 @@ class Session:
             self.sky_events = False
             self.solo_sample_at = self.block_target = None
         slot = r.get("slot")
-        model = self.models[slot] if type(slot) is int and slot in (0, 1) else None
+        model = self.models[slot] if type(slot) is int and 0 <= slot < len(SLOTS) else None
         label = SLOTS[slot] if model else "Unknown model"
         message = None
         if name == "start":
@@ -187,8 +191,12 @@ class Session:
                 message = f"{label} job  #{r['height']:,}"
             self.slot, model.height, self.status = slot, r["height"], "Mining"
             self.last_work = self.last
-            if self.solo_started is None:
+            combined = slot == COMBINED_SLOT
+            if self.solo_started is None or self.solo_combined != combined:
                 self.solo_started = self.last
+                self.solo_sample_at = None
+                self.solo_combined = combined
+                self.solo_initial = [(m.tickets, m.work_ns) for m in self.models]
             self.block_target = decode_target(r.get("nbits"))
             if not r.get("rolled") or "difficulty" in r:
                 model.difficulty = r.get("difficulty", self.difficulty)
@@ -200,10 +208,10 @@ class Session:
             if all(type(value) is int and prior <= value < 1 << 64 for prior, value in zip(prev, current)):
                 model.add_work(current[0] - prev[0], current[1] - prev[1])
                 self.previous[slot] = current
-                if self.solo_started is not None:
+                if self.solo_started is not None and (slot == COMBINED_SLOT) == self.solo_combined:
                     self.solo_sample_at = max(self.solo_sample_at or self.solo_started, self.last)
-                if name == "slot_sample" and current[0] > prev[0] and current[1] > prev[1]:
-                    self.last_work = self.last
+                    if name == "slot_sample" and current[0] > prev[0] and current[1] > prev[1]:
+                        self.last_work = self.last
         elif name == "submitted" and model:
             model.submitted += 1
             self.sent_at[r["request"]] = self.last
@@ -230,7 +238,7 @@ class Session:
             msg = r.get("message", "")
             if msg.startswith("active scanner slot "):
                 fields = msg.split()
-                if len(fields) == 5 and fields[3] in ("0","1") and fields[4] in ("selective","exhaustive"):
+                if len(fields) == 5 and fields[4] in SCANNER_MODES.get(fields[3], ()):
                     self.models[int(fields[3])].engine = fields[4]
                     message = f"{SLOTS[int(fields[3])]} · {fields[4]}"
         elif name in ("paused", "reconnect", "error", "mining_deadline", "summary"):
@@ -250,13 +258,17 @@ class Session:
             return "Solo odds · awaiting live job" if width >= 29 else "Solo odds · offline"
         if self.block_target is None:
             return "Solo odds · awaiting block target" if width >= 33 else "Solo odds · no target"
+        slots = (COMBINED_SLOT,) if self.solo_combined else (0, 1)
+        work = [(self.models[i].tickets - self.solo_initial[i][0],
+                 self.models[i].work_ns - self.solo_initial[i][1]) for i in slots]
         if (self.solo_sample_at is None
                 or not 0 <= now - self.solo_sample_at < 20
                 or self.solo_sample_at - self.solo_started < SOLO_MIN_WALL_S
-                or any(m.tickets <= 0 or m.work_ns < SOLO_MIN_SLOT_NS for m in self.models)):
-            return "Solo odds · collecting Kepler + TESS" if width >= 36 else "Solo odds · collecting"
+                or any(tickets <= 0 or ns < SOLO_MIN_SLOT_NS for tickets, ns in work)):
+            label = "combined tickets" if self.solo_combined else "Kepler + TESS"
+            return f"Solo odds · collecting {label}" if width >= 36 else "Solo odds · collecting"
         seconds = self.solo_sample_at - self.solo_started
-        rate = sum(m.tickets for m in self.models) / seconds
+        rate = sum(tickets for tickets, _ in work) / seconds
         chance = chance_of_block(self.block_target, rate)
         percent = ">99.9%" if chance > .999 else f"{100 * chance:.3g}%"
         recommendation = "PPLNS advised" if chance < .5 else "solo lottery viable"
@@ -453,6 +465,8 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     stale = s.status == "Mining" and now - s.last > 20
     status = "No recent data" if stale else s.status
     active_slot = s.slot if status == "Mining" else None
+    combined = s.slot == COMBINED_SLOT or (s.slot is None and s.models[COMBINED_SLOT].height is not None)
+    slots = (COMBINED_SLOT,) if combined else (0, 1)
     server = s.pool_server if not stale else None
     sky = None
     if s.sky_threads:
@@ -467,15 +481,16 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         label = price_label(quote, width - len(status_text) - 3, now)
         if label:
             put(0, width - 1 - len(label), label, alert if quote and quote.stale else dim)
-        for slot, model in enumerate(s.models):
+        for line, slot in enumerate(slots, start=1):
+            model = s.models[slot]
             active = slot == active_slot
             marker = "*" if active else " "
             title = f"{marker}{SLOTS[slot]:6}"
-            put(slot + 1, 0, title, green if active else dim)
-            put(slot + 1, len(title), f" {mh(model.last_rate):>12}  {model.accepted} ok  {model.rejected} rej")
-        hardware_y = 3
+            put(line, 0, title, green if active else dim)
+            put(line, len(title), f" {mh(model.last_rate):>12}  {model.accepted} ok  {model.rejected} rej")
+        hardware_y = len(slots) + 1
         if server:
-            put(3, 0, server_label(server, width-1), dim)
+            put(hardware_y, 0, server_label(server, width-1), dim)
             hardware_y += 1
         put(hardware_y, 0, f"GPU   {gpu}", dim)
         put(hardware_y+1, 0, f"CPU   {cpu}", dim)
@@ -536,7 +551,8 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             put(4, telemetry_x, f"{sample['curves']:,} curves · {sample['batches']:,} {unit}", dim)
     panel_width = min(width - 2, 140)
     left = (panel_width - 1) // 2
-    for i, model in enumerate(s.models):
+    for i in slots:
+        model = s.models[i]
         active = i == active_slot
         state = "ACTIVE" if active else "LAST" if model.height is not None else "WAITING"
         decided = model.accepted + model.rejected
@@ -558,7 +574,8 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             ("CANDIDATES", model.candidates),
             ("UNCONFIRMED", model.unconfirmed),
         ][:height - panel_y - 4]
-        panel(0 if i == 0 else left + 1, left if i == 0 else panel_width - left - 1,
+        x, w = (0, panel_width) if combined else ((0, left) if i == 0 else (left + 1, panel_width - left - 1))
+        panel(x, w,
               f"{SLOTS[i].upper()}  {state}", rows, active=active)
     put(panel_y + 2 + len(rows), 2, s.solo_advisory(now, width - 3), dim)
     activity=panel_y+4+len(rows)

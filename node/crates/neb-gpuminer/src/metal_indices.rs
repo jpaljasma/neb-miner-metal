@@ -1,4 +1,4 @@
-//! ChaCha8 block zero for four independent keys in a word-major layout, so LLVM
+//! A ChaCha8 block for four independent keys in a word-major layout, so LLVM
 //! can execute lane-wise rotations, XORs and wrapping adds on Apple NEON.
 #[inline(always)]
 fn quarter(x: &mut [[u32; 4]; 16], a: usize, b: usize, c: usize, d: usize) {
@@ -16,7 +16,13 @@ fn quarter(x: &mut [[u32; 4]; 16], a: usize, b: usize, c: usize, d: usize) {
     }
 }
 
+#[inline]
 pub fn four_keys(keys: &[[u8; 32]; 4], n: u32) -> [[u32; 16]; 4] {
+    four_slot_keys(keys, 0, n)
+}
+
+#[inline]
+pub fn four_slot_keys(keys: &[[u8; 32]; 4], slot: u32, n: u32) -> [[u32; 16]; 4] {
     let mut s = [[0u32; 4]; 16];
     for (i, c) in [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574].into_iter().enumerate() {
         s[i] = [c; 4];
@@ -26,6 +32,7 @@ pub fn four_keys(keys: &[[u8; 32]; 4], n: u32) -> [[u32; 16]; 4] {
             s[4 + i][lane] = u32::from_le_bytes(word);
         }
     }
+    s[12] = [slot; 4];
     let mut x = s;
     for _ in 0..4 {
         quarter(&mut x, 0, 4, 8, 12);
@@ -51,6 +58,12 @@ mod tests {
             for group in 0..64_u32 {
                 let keys = std::array::from_fn(|i| *blake3::hash(&(4 * group + i as u32).to_le_bytes()).as_bytes());
                 assert_eq!(four_keys(&keys, n), keys.map(|key| neb_pow::shares::share_indices(&key, n)));
+                for slot in [0, 1, neb_pow::shares::MAX_SLOTS - 1] {
+                    assert_eq!(
+                        four_slot_keys(&keys, slot as u32, n),
+                        keys.map(|key| neb_pow::shares::slot_indices(&key, slot, n))
+                    );
+                }
             }
         }
     }

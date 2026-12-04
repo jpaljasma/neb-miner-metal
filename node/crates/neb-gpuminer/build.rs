@@ -38,9 +38,15 @@ fn main() {
         }
         b
     };
-    for h in
-        ["scan_cuda.h", "shares_cuda.h", "shares_tc.h", "tc_common.cuh", "nebhash2_cuda.h", "nebhash2_table_cuda.h"]
-    {
+    for h in [
+        "scan_cuda.h",
+        "shares_cuda.h",
+        "shares_tc.h",
+        "tc_common.cuh",
+        "nebhash2_cuda.h",
+        "nebhash2_table_cuda.h",
+        "combined_cuda.h",
+    ] {
         println!("cargo:rerun-if-changed={}", gpu.join(h).display());
     }
     println!("cargo:rerun-if-changed={}", refdir.join("shares.h").display());
@@ -52,6 +58,8 @@ fn main() {
     build(&["nebhash2_cuda.cu"]).compile("neb_gpu2");
     // The table kernel of nebhash v2, in its own library like the others.
     build(&["nebhash2_table_cuda.cu"]).compile("neb_gpu2t");
+    // The ticket that covers every slot, from the digests of the two kernels above.
+    build(&["combined_cuda.cu"]).compile("neb_gpu_combined");
     if let Some(cuda) = std::env::var_os("CUDA_PATH") {
         let lib = if cfg!(windows) { "lib/x64" } else { "lib64" };
         println!("cargo:rustc-link-search=native={}", Path::new(&cuda).join(lib).display());

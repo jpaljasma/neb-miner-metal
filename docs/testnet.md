@@ -44,7 +44,7 @@ The node refuses to start when the dataset file does not have the pinned hash. T
 | peer-to-peer port | 3440 |
 | work service port | 3441, loopback only |
 | JSON-RPC port | 8432, loopback only |
-| software version | 1.0.9 with `--testnet`; 0.3.1 was the last release that ran this network by default |
+| software version | 1.1.0 with `--testnet`; 0.3.1 was the last release that ran this network by default |
 | protocol version | 3 (one model per dataset; a node of protocol 2 or 1 does not connect) |
 | network magic | `1db70ba3` (four bytes, hex) |
 | default maximum peers | 8 (`--max-peers`) |
@@ -69,6 +69,31 @@ From block 8800 the Kepler model, and from block 8801 the retina model, are smal
 - **Nodes** need release 0.3.0 or later and the new `neb-datasets.bin` (four datasets, 259,897,080 bytes, hash above) before block 8800. Up to block 8799 the release accepts the same blocks as the previous one, so it can be installed at any time before. A node without it refuses block 8800 and every block after it.
 - **Miners** need release 0.3.0 or later (the CPU miner and the GPU miner both have the new networks) and the new `neb-datasets.bin`. A miner with an older release or the old file stops mining at block 8800.
 - **One attempt costs more**: about 2 ms of one CPU core for KEP1 and 7 ms for RET2, against 0.4 ms before, and tens to hundreds of times a v1 attempt on a GPU. Hash rates in attempts per second drop by that factor at the upgrade and the difficulty follows (ASERT, 600 s half-life). The two slots keep one difficulty, so the Kepler blocks come faster than the retina blocks and the average stays at 60 s.
+
+## Third test network
+
+The third test network is the trial of the upgrade of the main network at block 30420 ([mainnet.md](mainnet.md#upgrade-at-block-30420)). It has the rules and the dataset file of the main network, its own genesis block, and the combined ticket from block 200. Its coins have no value.
+
+| Item | Value |
+|---|---|
+| option | `--testnet3` |
+| network name | testnet3 |
+| dataset file | the file of the main network, `neb-datasets.bin`, 16,087,037 bytes |
+| genesis time | 1796342400, 2026-12-04 00:00:00 UTC |
+| genesis target bits | `0xd5800000` (2^236), about a million attempts per block |
+| genesis id | `9151b28251f8eb9938da9c22fbffd09cbbe50d519bff16efb47f2d7dd3720479` |
+| network magic | `3890ff85` |
+| combined ticket | from block 200 |
+| default relay | `seed3.neuralenginebyte.org:3450` |
+| default data directory | `./neb-testnet3-data` |
+| ports | 3440, 3441 and 8432, those of the main network |
+
+```
+neb-node --run --testnet3 --dataset neb-datasets.bin --miner-lock ADDRESS
+neb-miner-gpu --node 127.0.0.1:3441 --dataset neb-datasets.bin
+```
+
+A machine that also runs a node of the main network gives this one other ports (`--port`, `--work-port`, `--rpc-port`) and points the miner at that work port. The miners take no network option: they mine the jobs of the node they connect to. The first 199 blocks follow the rule of the main network before its block 30420, so a miner of release 1.0.12 or a third-party miner mines them unchanged; from block 200 only a miner with the combined ticket finds shares. `getinfo` on the JSON-RPC port gives the height and the hash of the models, to compare two nodes.
 
 ## Genesis
 
@@ -251,7 +276,7 @@ cargo build --release --locked -p neb-gpuminer --features cuda
 
 ## Mining on HiveOS
 
-The release has a package for the custom miner of HiveOS, `nebminer-1.0.9.tar.gz`, which runs the main network. It holds the node, the wallet, the GPU miner and the dataset file, and the four scripts of the HiveOS interface (`tools/hiveos`). `tools/hiveos-package.sh` builds it. The miner uses every GPU of the rig by itself, so the flight sheet does not choose cards, and an option such as `--devices 0,1` in the extra arguments narrows the choice.
+The release has a package for the custom miner of HiveOS, `nebminer-1.1.0.tar.gz`, which runs the main network. It holds the node, the wallet, the GPU miner and the dataset file, and the four scripts of the HiveOS interface (`tools/hiveos`). `tools/hiveos-package.sh` builds it. The miner uses every GPU of the rig by itself, so the flight sheet does not choose cards, and an option such as `--devices 0,1` in the extra arguments narrows the choice.
 
 Create a flight sheet with a custom miner:
 
@@ -259,7 +284,7 @@ Create a flight sheet with a custom miner:
 |---|---|
 | Miner | Custom |
 | Miner name | `nebminer` |
-| Installation URL | the link of `nebminer-1.0.9.tar.gz` on the release page |
+| Installation URL | the link of `nebminer-1.1.0.tar.gz` on the release page |
 | Hash algorithm | leave empty or choose any |
 | Wallet and worker template | your `neb1...` address (a suffix such as `.%WORKER_NAME%` is ignored) |
 | Pool URL | one or more relays as `HOST:PORT`, separated by spaces |

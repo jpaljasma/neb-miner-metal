@@ -109,6 +109,44 @@ unsafe extern "C" {
     fn neb_model_predict(m: *const NebModel, x: *const u8) -> c_int;
     fn chacha8_stream(key: *const u8, out: *mut u8, n: usize);
     fn neb_share_indices(key: *const u8, n: u32, idx: *mut u32);
+    fn neb_slot_indices(key: *const u8, slot: u32, n: u32, idx: *mut u32);
+    fn neb_combined_ticket(digests: *const u8, k: u32, key: *const u8, ticket: *mut u8);
+    fn neb_share_eval_slot(
+        m: *const NebModel,
+        ds: *const NebDataset,
+        key: *const u8,
+        slot: u32,
+        g1: *mut i32,
+        g2: *mut i32,
+        digest: *mut u8,
+        idx: *mut u32,
+        nclip: *mut u32,
+    );
+}
+
+/// The most model slots a combined ticket covers (`NEB_MAX_SLOTS` of `pow/ref/shares.h`): the most datasets of a
+/// network file.
+pub const MAX_SLOTS: usize = 16;
+
+/// The sample indices of slot `slot` for an attempt that covers every slot: slot 0 has the indices of
+/// [`share_indices`]. Panics when `slot` is not below [`MAX_SLOTS`].
+pub fn slot_indices(key: &[u8; 32], slot: usize, n: u32) -> [u32; NB] {
+    assert!(slot < MAX_SLOTS, "slot {slot} of a combined ticket");
+    let mut idx = [0u32; NB];
+    // SAFETY: the C code reads 32 bytes of `key` and writes `NB` indices; the slot is below `NEB_MAX_SLOTS`.
+    unsafe { neb_slot_indices(key.as_ptr(), slot as u32, n, idx.as_mut_ptr()) };
+    idx
+}
+
+/// The ticket of an attempt that covers every slot: `BLAKE3(digest_0 || ... || digest_(K-1) || key)`, the digests in
+/// slot order. Panics when there is no digest or more than [`MAX_SLOTS`].
+pub fn combined_ticket(digests: &[[u8; 32]], key: &[u8; 32]) -> [u8; 32] {
+    assert!(!digests.is_empty() && digests.len() <= MAX_SLOTS, "a combined ticket of {} slots", digests.len());
+    let mut ticket = [0u8; 32];
+    // SAFETY: `digests` is `len` arrays of 32 bytes back to back, `len` is at most `NEB_MAX_SLOTS`, the key and the
+    // ticket are 32 bytes.
+    unsafe { neb_combined_ticket(digests.as_ptr().cast(), digests.len() as u32, key.as_ptr(), ticket.as_mut_ptr()) };
+    ticket
 }
 
 /// The sample indices of the attempt `key` on a dataset of `n` samples (spec/shares.md section 5.1).
@@ -575,6 +613,45 @@ impl ShareBuffers {
         self.eval(model, ds, key).1
     }
 
+    /// The gradient digest of the attempt `key` on the samples of slot `slot` of an attempt that covers every slot
+    /// ([`slot_indices`]). Panics when `slot` is not below [`MAX_SLOTS`] or the dataset is not of the model's
+    /// architecture.
+    pub fn slot_digest(&mut self, model: &Model, ds: &dyn Dataset, key: &[u8; 32], slot: usize) -> [u8; 32] {
+        assert!(slot < MAX_SLOTS, "slot {slot} of a combined ticket");
+        match &model.inner {
+            Inner::V1(m) => {
+                assert_eq!(ds.arch(), Arch::V1, "the dataset is not of the model's architecture");
+                if self.g1.len() != N1 {
+                    self.g1 = vec![0; N1];
+                    self.g2 = vec![0; N2];
+                }
+                let cds = NebDataset { n: ds.n(), get: dataset_get, ctx: &ds as *const &dyn Dataset as *mut c_void };
+                let mut digest = [0u8; 32];
+                // SAFETY: as in `eval`; the slot is below `NEB_MAX_SLOTS`.
+                unsafe {
+                    neb_share_eval_slot(
+                        &**m,
+                        &cds,
+                        key.as_ptr(),
+                        slot as u32,
+                        self.g1.as_mut_ptr(),
+                        self.g2.as_mut_ptr(),
+                        digest.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                digest
+            }
+            Inner::V2(arch, m) => {
+                if self.g.len() < arch.weights() {
+                    self.g = vec![0; v2::MAX_WEIGHTS];
+                }
+                v2::slot_digest(m, *arch, ds, key, slot as u32, &mut self.g)
+            }
+        }
+    }
+
     /// The gradient of the last evaluation in model order, as two slices for a v1 model (layers 1 and 2) and as the
     /// first slice for a v2 model.
     fn last(&self, arch: Arch) -> (&[i32], &[i32]) {
@@ -660,7 +737,40 @@ impl GradSum {
         if self.count >= MAX_SHARES {
             return Err(StepError::TooManyShares(self.count + 1));
         }
-        let arch = model.arch();
+        self.start(model.arch());
+        let (_, ticket) = self.buffers.eval(model, ds, key);
+        self.take(model.arch());
+        Ok(ticket)
+    }
+
+    /// [`GradSum::try_add`] for a share of an attempt that covers every slot: evaluates the share on the samples of
+    /// slot `slot` ([`slot_indices`]), adds its gradients to the sum and returns its gradient digest.
+    pub fn try_add_slot(
+        &mut self,
+        model: &Model,
+        ds: &dyn Dataset,
+        key: &[u8; 32],
+        slot: usize,
+    ) -> Result<[u8; 32], StepError> {
+        if self.count >= MAX_SHARES {
+            return Err(StepError::TooManyShares(self.count + 1));
+        }
+        self.start(model.arch());
+        let digest = self.buffers.slot_digest(model, ds, key, slot);
+        self.take(model.arch());
+        Ok(digest)
+    }
+
+    /// [`GradSum::try_add_slot`] for callers that bound the count by construction. Panics when the sum is full.
+    pub fn add_slot(&mut self, model: &Model, ds: &dyn Dataset, key: &[u8; 32], slot: usize) -> [u8; 32] {
+        match self.try_add_slot(model, ds, key, slot) {
+            Ok(digest) => digest,
+            Err(e) => panic!("gradient sum refused a share: {e}"),
+        }
+    }
+
+    /// Sets the architecture of the sum at its first share. Panics on a share of another architecture.
+    fn start(&mut self, arch: Arch) {
         match self.arch {
             None => {
                 self.arch = Some(arch);
@@ -668,15 +778,17 @@ impl GradSum {
             }
             Some(a) => assert_eq!(a, arch, "shares of two architectures in one step"),
         }
-        let (_, ticket) = self.buffers.eval(model, ds, key);
+    }
+
+    /// Adds the gradient of the last evaluation of the buffers to the sum.
+    fn take(&mut self, arch: Arch) {
         let (a, b) = self.buffers.last(arch);
         // `+=` cannot overflow while the share count is at most `MAX_SHARES` (bound derived at
-        // `MAX_SHARES`), which the check above guarantees.
+        // `MAX_SHARES`), which the callers check before they evaluate.
         for (s, g) in self.gs.iter_mut().zip(a.iter().chain(b)) {
             *s += g;
         }
         self.count += 1;
-        Ok(ticket)
     }
 
     /// Adds the sums of `other`, shares of the same architecture evaluated apart (on another thread). An int32

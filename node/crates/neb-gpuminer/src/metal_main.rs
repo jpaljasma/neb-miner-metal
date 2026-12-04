@@ -8,8 +8,12 @@ fn main() {
 mod apple {
     use neb_block::Target;
     use neb_engines::{Engine, EngineKind, Prepared};
-    use neb_gpuminer::{Lane, Scanner, metal_scanner::MetalScanner, spawn_worker_with_fallback};
-    use neb_pow::shares::{Arch, Model, ShareBuffers, SharedDataset, load_datasets};
+    use neb_gpuminer::{
+        Combiner, DigestBuffer, Lane, Scanner,
+        metal_scanner::{MetalCombiner, MetalScanner},
+        spawn_worker_combined,
+    };
+    use neb_pow::shares::{Arch, MAX_SLOTS, Model, ShareBuffers, SharedDataset, load_datasets};
     use std::{
         path::Path,
         sync::{
@@ -38,10 +42,16 @@ mod apple {
             Err("expected KEP1 weights".into())
         }
         fn set_weights(&mut self, model: &Model) -> Result<(), String> {
+            if model.arch() != self.dataset.arch() {
+                return Err("reference model architecture does not match its dataset".into());
+            }
             self.model = Some(model.clone());
             Ok(())
         }
         fn scan(&mut self, header: &[u8; 80], start: u32, count: u32, bound: &[u8; 32]) -> Result<Vec<u32>, String> {
+            if u64::from(start) + u64::from(count) > 1u64 << 32 {
+                return Err("reference range passes the end of the nonce space".into());
+            }
             let mut h = *header;
             let model = self.model.as_ref().ok_or("missing reference model")?;
             Ok((0..count)
@@ -51,6 +61,37 @@ mod apple {
                     Target(*bound).admits(&self.scratch.ticket(model, &*self.dataset, blake3::hash(&h).as_bytes()))
                 })
                 .collect())
+        }
+
+        fn gives_digests(&self) -> bool {
+            true
+        }
+
+        fn digests(
+            &mut self,
+            header: &[u8; 80],
+            slot: usize,
+            start: u32,
+            count: u32,
+            out: DigestBuffer<'_>,
+        ) -> Result<(), String> {
+            let model = self.model.as_ref().ok_or("missing reference model")?;
+            let out = out.into_host()?;
+            if slot >= MAX_SLOTS
+                || count > self.capacity()
+                || count as usize > out.len()
+                || u64::from(start) + u64::from(count) > 1u64 << 32
+            {
+                return Err("invalid combined reference slot, nonce range, or digest buffer".into());
+            }
+            let mut h = *header;
+            for (i, digest) in out[..count as usize].iter_mut().enumerate() {
+                let nonce = start + i as u32;
+                h[76..80].copy_from_slice(&nonce.to_le_bytes());
+                let key = blake3::hash(&h);
+                *digest = self.scratch.slot_digest(model, &*self.dataset, key.as_bytes(), slot);
+            }
+            Ok(())
         }
     }
 
@@ -104,6 +145,13 @@ mod apple {
             });
             lanes.push(Lane { dataset, scanner: Box::new(scanner), fallback: Some(fallback) });
         }
+        let combiner = match lanes.as_slice() {
+            [first, second, ..] => {
+                let capacity = first.scanner.capacity().min(second.scanner.capacity());
+                Some(Box::new(MetalCombiner::new(capacity)?) as Box<dyn Combiner>)
+            }
+            _ => None,
+        };
         let sky =
             sky.config(concat!("neb-miner-metal ", env!("CARGO_PKG_VERSION")), &card, 1).map_err(|e| e.to_string())?;
         let handle = neb_cpuminer::start_with(addr, "neb-miner-metal", |_| vec![]).map_err(|e| e.to_string())?;
@@ -111,8 +159,14 @@ mod apple {
         let sky_stats = sky.map(|config| neb_sky::client::spawn(config, sky_stop.clone()).1);
         let mismatches = Arc::new(AtomicU64::default());
         let fallbacks = Arc::new(AtomicU64::default());
-        let worker =
-            spawn_worker_with_fallback(handle.session(), lanes, Arc::default(), mismatches.clone(), fallbacks.clone());
+        let worker = spawn_worker_combined(
+            handle.session(),
+            lanes,
+            combiner,
+            Arc::default(),
+            mismatches.clone(),
+            fallbacks.clone(),
+        );
         let mut last = (Instant::now(), 0u64);
         while !handle.stopped() && !worker.is_finished() {
             thread::sleep(Duration::from_millis(100));

@@ -14,7 +14,7 @@
 //! The table follows the model: it is built again for every model state, which costs one sample evaluation per
 //! sample of the dataset, spread over the threads of the machine.
 
-use neb_pow::shares::{Arch, CLIP, Dataset, Layer, Model, NB, sample_grad_packed, share_indices};
+use neb_pow::shares::{Arch, CLIP, Dataset, Layer, Model, NB, sample_grad_packed, share_indices, slot_indices};
 
 /// How the entries of one layer are kept in a row.
 #[derive(Clone, Copy, Debug)]
@@ -156,7 +156,15 @@ impl<S: AsRef<[u8]> + Sync> Table<S> {
     /// The attempt `key`: its digest, its ticket and its sample indices. `acc` is the scratch of the caller; after
     /// the call its first `arch.weights()` entries are the clipped gradient of the attempt.
     pub fn eval(&self, key: &[u8; 32], acc: &mut Vec<i32>) -> TableEval {
-        let indices = share_indices(key, self.n);
+        self.eval_on(key, share_indices(key, self.n), acc)
+    }
+
+    /// Evaluate the gradient digest on the independent sample stream for a combined-ticket slot.
+    pub fn eval_slot(&self, key: &[u8; 32], slot: usize, acc: &mut Vec<i32>) -> TableEval {
+        self.eval_on(key, slot_indices(key, slot, self.n), acc)
+    }
+
+    fn eval_on(&self, key: &[u8; 32], indices: [u32; NB], acc: &mut Vec<i32>) -> TableEval {
         let digest = self.digest_for_rows(&indices, acc);
         let mut input = [0u8; 64];
         input[..32].copy_from_slice(&digest);

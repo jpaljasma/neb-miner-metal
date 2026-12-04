@@ -97,7 +97,10 @@ def phase(folder, handoff, live=False):
     gpu = [e for e in samples if "device_pct" in e and any(a<=timestamp(e)<b for a,b,_ in windows)]
     counts = Counter(e["event"] for e in events)
     slots = {}
-    for i, name in enumerate(("Kepler","TESS")):
+    names = ["Kepler", "TESS"]
+    if any(e["event"] == "job" and e.get("slot") == 2 for e in events):
+        names.append("Combined")
+    for i, name in enumerate(names):
         wall = sum(b-a for a,b,s in windows if s==i)
         finals = list({e["connection"]: e for e in events if e["event"] in ("slot_sample","slot_final") and e["slot"]==i}.values())
         evaluated = sum(e["evaluated"] for e in finals)
@@ -211,7 +214,7 @@ def markdown(reports):
         if not r["edge_cases"]: print("None recorded.\n")
         for e in r["edge_cases"]:
             detail=e.get('reason') or e.get('code') or e.get('kind') or ""
-            slot={0:"Kepler",1:"TESS"}.get(e.get("slot"),"")
+            slot={0:"Kepler",1:"TESS",2:"Combined"}.get(e.get("slot"),"")
             if "response_ms" in e:
                 detail = f"code {detail}, reply in {e['response_ms']} ms"
             if "ms_after_nearest_clean_notify" in e:

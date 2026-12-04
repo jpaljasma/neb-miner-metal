@@ -4,34 +4,54 @@ use crate::Scanner;
 use neb_pow::shares::{Arch, Model, SharedDataset};
 use std::{
     io::Read,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
+
+struct Prefetch {
+    enabled: bool,
+    epoch: u64,
+    ready: Option<Box<MetalScanner>>,
+}
 
 #[derive(Clone)]
 pub struct TessAhead {
     dataset: SharedDataset,
-    ready: Arc<Mutex<Option<Box<MetalScanner>>>>,
-    epoch: Arc<AtomicU64>,
+    prefetch: Arc<Mutex<Prefetch>>,
 }
 
 impl TessAhead {
     pub fn new(dataset: SharedDataset) -> Self {
-        Self { dataset, ready: Arc::default(), epoch: Arc::default() }
+        let prefetch = Arc::new(Mutex::new(Prefetch { enabled: true, epoch: 0, ready: None }));
+        Self { dataset, prefetch }
+    }
+
+    pub(super) fn set_enabled(&self, enabled: bool) {
+        let mut prefetch = self.prefetch.lock().unwrap();
+        if prefetch.enabled != enabled {
+            prefetch.enabled = enabled;
+            prefetch.epoch = prefetch.epoch.wrapping_add(1);
+            prefetch.ready = None;
+        }
     }
 
     pub fn prepare(&self, digest: &[u8; 32], packed: &[u8]) -> Result<(), String> {
-        let epoch = self.epoch.load(Ordering::Acquire);
+        let epoch = {
+            let prefetch = self.prefetch.lock().unwrap();
+            if !prefetch.enabled {
+                return Ok(());
+            }
+            prefetch.epoch
+        };
         let model = Model::from_packed(Arch::Kep1, packed)?;
         if model.weights_hash() != *digest {
             return Err("TESS hint weights hash mismatch".into());
         }
         {
-            let ready = self.ready.lock().unwrap();
-            if ready.as_ref().and_then(|s| s.rows.as_ref()).is_some_and(|r| r.weights == model.weights()) {
+            let prefetch = self.prefetch.lock().unwrap();
+            if prefetch.epoch != epoch
+                || prefetch.ready.as_ref().and_then(|s| s.rows.as_ref()).is_some_and(|r| r.weights == model.weights())
+            {
                 return Ok(());
             }
         }
@@ -41,20 +61,20 @@ impl TessAhead {
         fresh.set_weights(&model)?;
         fresh.build_threads = None;
         {
-            let mut ready = self.ready.lock().unwrap();
-            if self.epoch.load(Ordering::Acquire) != epoch {
+            let mut prefetch = self.prefetch.lock().unwrap();
+            if prefetch.epoch != epoch {
                 return Ok(());
             }
-            *ready = Some(fresh);
+            prefetch.ready = Some(fresh);
         }
         // Leave the verified scanner available between small GPU slices.
         loop {
             let delay = {
-                let mut ready = self.ready.lock().unwrap();
-                if self.epoch.load(Ordering::Acquire) != epoch {
+                let mut prefetch = self.prefetch.lock().unwrap();
+                if prefetch.epoch != epoch {
                     return Ok(());
                 }
-                let Some(s) = ready.as_mut() else { return Ok(()) };
+                let Some(s) = prefetch.ready.as_mut() else { return Ok(()) };
                 if !s.use_screen {
                     return Ok(());
                 }
@@ -72,9 +92,9 @@ impl TessAhead {
     }
 
     pub(super) fn take(&self, model: &Model) -> Option<Box<MetalScanner>> {
-        let mut ready = self.ready.lock().unwrap();
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        ready.take().filter(|s| s.rows.as_ref().is_some_and(|r| r.weights == model.weights()))
+        let mut prefetch = self.prefetch.lock().unwrap();
+        prefetch.epoch = prefetch.epoch.wrapping_add(1);
+        prefetch.ready.take().filter(|s| s.rows.as_ref().is_some_and(|r| r.weights == model.weights()))
     }
 
     /// Private adapter pipe: 32-byte expected hash then 13,000 packed KEP1 bytes.
@@ -88,5 +108,22 @@ impl TessAhead {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neb_pow::shares::SyntheticDataset2;
+
+    #[test]
+    fn tess_hints_are_ignored_until_single_slot_work_resumes() {
+        let ahead = TessAhead::new(Arc::new(SyntheticDataset2::new(Arch::Kep1)));
+        let hash = [0; 32];
+        assert!(ahead.prepare(&hash, &[]).is_err());
+        ahead.set_enabled(false);
+        assert!(ahead.prepare(&hash, &[]).is_ok());
+        ahead.set_enabled(true);
+        assert!(ahead.prepare(&hash, &[]).is_err());
     }
 }

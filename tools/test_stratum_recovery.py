@@ -47,6 +47,17 @@ class ReconnectBackoff(unittest.IsolatedAsyncioTestCase):
             await bridge.supervise(args, monitor)
         self.assertEqual([c.args[0] for c in sleep.await_args_list], [1, 2, 1, 2])
 
+    async def test_model_cache_renewal_retries_a_pinned_endpoint_even_in_one_share_mode(self):
+        args = Namespace(duration=None, test_reconnect=False, pause_file=None, log=None,
+                         pool=["stratum+tcp://first.example:7804"])
+        monitor = bridge.Monitor(args)
+        with patch.object(bridge, "run", side_effect=[bridge.RenewSubscription("model cache reached capacity"), None]) as run, \
+             patch.object(monitor.pool_selector, "failed") as failed, patch.object(bridge.asyncio, "sleep"), \
+             patch("builtins.print"):
+            await bridge.supervise(args, monitor)
+        self.assertEqual(run.await_count, 2)
+        failed.assert_not_called()
+
 
     async def test_retry_sleep_fits_the_remaining_session_and_certificate_errors_stop(self):
         args = Namespace(duration=60, test_reconnect=False, pause_file=None, log=None)
@@ -160,12 +171,10 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.events = Events()
         self.hints = Sink()
         self.worker.feed_data(bridge.frame(1, struct.pack("<HB", 1, 15) + b"neb-miner-metal"))
-        # This login never leaves the in-memory transport.
-        address_file = bridge.ROOT / ".neb-payout-address"
-        self.login = (address_file.read_text().strip() if address_file.exists() else "OFFLINE") + ".neb-miner-metal"
+        self.login = "OFFLINE.neb-miner-metal"
         self.task = asyncio.create_task(bridge.session((self.pool, self.to_pool),
             (self.worker, self.to_worker), self.login, self.events, self.hints, share_timing=True))
-        await self.recv_pool()
+        self.subscribe_request = await self.recv_pool()
 
     async def asyncTearDown(self):
         self.task.cancel()
@@ -188,9 +197,215 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.to_worker.sent.get(), 1)  # model
         await asyncio.wait_for(self.to_worker.sent.get(), 1)  # job
 
-    def notify(self, job_id, clean):
+    def notify(self, job_id, clean, height=12):
         self.send(method="mining.notify", params=[job_id, "01"*32, "", "", [], "00000001",
-            "dd800000", "00000001", clean, 12, "ab"*32, 0, "00000001", "02"*32, "00000060"])
+            "dd800000", "00000001", clean, height, "ab"*32, 0, "00000001", "02"*32, "00000060"])
+
+    async def official_subscribe(self):
+        self.assertEqual(self.subscribe_request["params"], list(pools.SUBSCRIBE_PARAMS))
+        result = dict(session="abcd", extranonce1="12"*4, extranonce2_size=12,
+                      chain_id=pools.MAINNET_CHAIN_ID, dataset_hash=pools.MAINNET_DATASET_HASH)
+        self.send(id=1, result=result, error=None)
+        self.assertEqual((await self.recv_pool())["params"], [self.login, "x"])
+        self.send(id=2, result=True, error=None)
+        self.send(method="mining.set_target", params=[self.target(40)])
+
+    @staticmethod
+    def target(multiplier):
+        return ((0x800000 << 167) * multiplier).to_bytes(32, "little").hex()
+
+    def object_fields(self, job_id, **overrides):
+        return dict(dict(job_id=job_id, clean=True, version=1, parent="01"*32, time_start=100,
+                         time_window=60, bits=0xa7800000, target=self.target(1), share_target=self.target(32),
+                         coinbase_prefix="aabb", coinbase_suffix="cc", branch=[], tx_count=1,
+                         shares_root="02"*32, height=bridge.MAINNET_COMBINED_FROM, slots=[0, 1],
+                         weights_hashes=["ab"*32, "cd"*32], expiry=int(bridge.time.time()) + 300),
+                    **overrides)
+
+    def object_models(self):
+        # Deliberately reverse arrival order. The job model order is normative.
+        self.send(method="mining.set_model", params=[1, "cd"*32, "11"*13000])
+        self.send(method="mining.set_model", params=[0, "ab"*32, "22"*13000])
+
+    async def recv_combined(self, serial, clean, work_expiry, digests=("ab", "cd"), payloads=("22", "11")):
+        packet = await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        chunks = []
+        while packet:
+            size, = struct.unpack_from("<I", packet)
+            chunks.append(packet[4:4 + size])
+            packet = packet[4 + size:]
+        self.assertEqual([p[0] for p in chunks], [7, 7, 2])
+        for index, (digest, packed) in enumerate(zip(digests, payloads)):
+            self.assertEqual(chunks[index], bytes([7, index]) + bytes.fromhex(digest*32 + packed*13000))
+        job = chunks[2]
+        self.assertEqual(struct.unpack_from("<QBI", job, 1), (serial, clean, 1))
+        self.assertEqual(struct.unpack_from("<III", job, 46), (100, 60, 0xa7800000))
+        self.assertEqual(job[58:90].hex(), self.target(1))
+        self.assertEqual(job[90:122].hex(), self.target(40))
+        self.assertEqual(job[-4:], struct.pack("<I", work_expiry))
+        self.assertEqual(job[122], 13)
+        self.assertEqual(job[123:129], bytes.fromhex("aabb" + "12"*4))
+        self.assertEqual(job[138], 5)  # Native worker supplies five zero extranonce bytes.
+        return job[129:136]
+
+    async def test_official_combined_job_roll_refresh_and_share_use_one_slot(self):
+        await self.official_subscribe()
+        self.object_models()
+        first = self.object_fields("first-combined")
+        self.send(method="mining.notify", params=[first])
+        tag = await self.recv_combined(1, True, first["expiry"])
+        self.worker.feed_data(bridge.frame(8, struct.pack("<Q", 1)))
+        roll_tag = await self.recv_combined(2, False, first["expiry"])
+        self.assertNotEqual(tag, roll_tag)
+        self.hit(2, 17)
+        share = await self.recv_pool()
+        self.assertEqual(share["params"], [self.login, "first-combined", (roll_tag + bytes(5)).hex(), 100, 17])
+        self.worker.feed_data(bridge.frame(4, struct.pack("<Q", 2)))
+        self.send(id=share["id"], result=True)
+        refresh = self.object_fields("same-models", clean=False)
+        self.send(method="mining.notify", params=[refresh])
+        await self.recv_combined(3, False, refresh["expiry"])
+        self.assertEqual(self.events.slots, Counter({2: 1}))
+        self.assertEqual([r["slot"] for e, r in self.events.events if e == "job"], [2, 2, 2])
+        submitted, = [r for e, r in self.events.events if e == "submitted"]
+        self.assertEqual(submitted["slot"], 2)
+        self.assertNotIn("nonce", submitted)
+        self.assertIn(("block_candidate", {"sequence": 2, "slot": 2}), self.events.events)
+        self.assertTrue(self.to_pool.sent.empty())
+        self.assertTrue(self.hints.sent.empty())
+
+    async def test_official_pre_activation_object_uses_a_single_model(self):
+        await self.official_subscribe()
+        self.object_models()
+        job = self.object_fields("pre-fork", height=bridge.MAINNET_COMBINED_FROM-1, slot=1, weights_hash="cd"*32)
+        del job["slots"], job["weights_hashes"]
+        self.send(method="mining.notify", params=[job])
+        model = await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        self.assertEqual(model[4:38], bytes([7, 1]) + bytes.fromhex("cd"*32))
+        native_job = await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        self.assertEqual(native_job[4], 2)
+        self.assertEqual([r["slot"] for e, r in self.events.events if e == "job"], [1])
+
+    async def test_positional_job_at_activation_disconnects_without_reusing_work(self):
+        await self.job()
+        self.notify("at-fork", True, bridge.MAINNET_COMBINED_FROM)
+        self.hit(1, 9)
+        with self.assertRaisesRegex(bridge.Reconnect, "required combined model set"):
+            await self.task
+        self.assertTrue(self.to_pool.sent.empty())
+        self.assertTrue(self.to_worker.sent.empty())
+
+    async def test_unknown_weights_cannot_fill_a_combined_job(self):
+        await self.official_subscribe()
+        self.object_models()
+        self.send(method="mining.notify", params=[self.object_fields("missing", weights_hashes=["ef"*32, "ab"*32])])
+        with self.assertRaisesRegex(bridge.Reconnect, "invalid protocol"):
+            await self.task
+        self.assertTrue(self.to_worker.sent.empty())
+
+    async def test_single_model_announcement_can_supply_both_dataset_slots(self):
+        await self.official_subscribe()
+        self.send(method="mining.set_model", params=[1, "cd"*32, "11"*13000])
+        job = self.object_fields("shared-weights", weights_hashes=["cd"*32, "cd"*32])
+        self.send(method="mining.notify", params=[job])
+        await self.recv_combined(1, True, job["expiry"], digests=("cd", "cd"), payloads=("11", "11"))
+
+    async def test_clean_reorg_to_lower_height_reuses_previous_models_and_retires_old_work(self):
+        await self.official_subscribe()
+        self.object_models()
+        first = self.object_fields("first", height=bridge.MAINNET_COMBINED_FROM + 2)
+        self.send(method="mining.notify", params=[first])
+        await self.recv_combined(1, True, first["expiry"])
+        advanced = self.object_fields("advanced", parent="03"*32, height=first["height"] + 1,
+                                      weights_hashes=["ef"*32, "cd"*32])
+        self.send(method="mining.set_model", params=[0, "ef"*32, "33"*13000])
+        self.send(method="mining.notify", params=[advanced])
+        await self.recv_combined(2, True, advanced["expiry"], digests=("ef", "cd"), payloads=("33", "11"))
+        reorg = self.object_fields("reorg", parent="04"*32, height=first["height"] - 1)
+        self.send(method="mining.notify", params=[reorg])
+        self.hit(2, 21)
+        await self.recv_combined(3, True, reorg["expiry"])
+        self.hit(3, 22)
+        share = await self.recv_pool()
+        self.assertEqual(share["params"][1::3], ["reorg", 22])
+        self.assertIn(("stale_local_hit", {"sequence": 2}), self.events.events)
+
+    async def test_nonclean_job_for_an_old_parent_cannot_resume_stale_work(self):
+        await self.official_subscribe()
+        self.object_models()
+        first = self.object_fields("first")
+        self.send(method="mining.notify", params=[first])
+        await self.recv_combined(1, True, first["expiry"])
+        next_job = self.object_fields("new-parent", parent="03"*32, height=first["height"] + 1)
+        self.send(method="mining.notify", params=[next_job])
+        await self.recv_combined(2, True, next_job["expiry"])
+        self.send(method="mining.notify", params=[dict(first, job_id="stale", clean=False)])
+        with self.assertRaisesRegex(bridge.Reconnect, "invalid protocol"):
+            await self.task
+        self.assertTrue(self.to_worker.sent.empty())
+
+    async def test_old_weights_survive_many_subset_model_updates_for_reorg(self):
+        await self.official_subscribe()
+        self.object_models()
+        first = self.object_fields("first")
+        self.send(method="mining.notify", params=[first])
+        await self.recv_combined(1, True, first["expiry"])
+        advanced = self.object_fields("advanced", parent="03"*32, height=first["height"] + 1,
+                                      weights_hashes=["ef"*32, "cd"*32])
+        self.send(method="mining.set_model", params=[0, "ef"*32, "33"*13000])
+        self.send(method="mining.notify", params=[advanced])
+        await self.recv_combined(2, True, advanced["expiry"], digests=("ef", "cd"), payloads=("33", "11"))
+        for index in range(10):
+            digest = f"{index:02x}"
+            self.send(method="mining.set_model", params=[0, digest*32, digest*13000])
+        next_job = self.object_fields("new-model", parent="04"*32, height=advanced["height"] + 1,
+                                      weights_hashes=["09"*32, "cd"*32])
+        self.send(method="mining.notify", params=[next_job])
+        await self.recv_combined(3, True, next_job["expiry"], digests=("09", "cd"), payloads=("09", "11"))
+        reorg = dict(first, job_id="reorg", parent="05"*32)
+        self.send(method="mining.notify", params=[reorg])
+        await self.recv_combined(4, True, reorg["expiry"])
+
+    async def test_model_cache_limit_renews_subscription_before_forgetting_a_hash(self):
+        with patch.object(bridge, "MAX_OFFICIAL_MODELS", 2):
+            await self.official_subscribe()
+            self.object_models()
+            first = self.object_fields("first")
+            self.send(method="mining.notify", params=[first])
+            await self.recv_combined(1, True, first["expiry"])
+            self.send(method="mining.set_model", params=[1, "ab"*32, "22"*13000])
+            refresh = dict(first, job_id="refresh", clean=False)
+            self.send(method="mining.notify", params=[refresh])
+            await self.recv_combined(2, False, refresh["expiry"])
+            self.send(method="mining.set_model", params=[0, "ef"*32, "33"*13000])
+            with self.assertRaisesRegex(bridge.RenewSubscription, "model cache reached capacity"):
+                await self.task
+            self.assertTrue(self.to_worker.sent.empty())
+
+    async def test_expired_old_job_drops_late_hit_after_nonclean_refresh(self):
+        await self.official_subscribe()
+        self.object_models()
+        old = self.object_fields("old")
+        self.send(method="mining.notify", params=[old])
+        await self.recv_combined(1, True, old["expiry"])
+        refresh = dict(old, job_id="fresh", clean=False, expiry=old["expiry"] + 200)
+        self.send(method="mining.notify", params=[refresh])
+        await self.recv_combined(2, False, refresh["expiry"])
+        with patch.object(bridge.time, "time", return_value=old["expiry"]):
+            self.hit(1, 12)
+            self.hit(2, 13)
+            share = await self.recv_pool()
+        self.assertEqual(share["params"][1::3], ["fresh", 13])
+        self.assertIn(("stale_local_hit", {"sequence": 1}), self.events.events)
+
+    def test_official_decoder_rejects_mixed_duplicate_slots_reversed_incomplete_and_expired_jobs(self):
+        failures = (dict(slot=0), dict(weights_hash="ab"*32), dict(slots=[0, 0]),
+                    dict(slots=[1, 0]), dict(slots=[False, 1]), dict(weights_hashes=["ab"*32]),
+                    dict(expiry=0), dict(share_target=self.target(1)), dict(time_window=-1))
+        for changes in failures:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                bridge.object_job([self.object_fields("malformed", **changes)], int.from_bytes(
+                    bytes.fromhex(self.target(40)), "little"))
 
     def hit(self, job, nonce):
         self.worker.feed_data(bridge.frame(6, struct.pack("<QI", job, nonce)))

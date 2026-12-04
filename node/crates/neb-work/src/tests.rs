@@ -388,7 +388,7 @@ fn reported_shares_are_checked_kept_and_listed_by_the_next_job() {
     let pool = Mempool::new();
     let id = work.make_job(&state, &pool, lock_of(&key(2)), T0 + 300).unwrap();
     let template = work.job(id).unwrap();
-    let (job, attack, base) = (template.job.clone(), template.model.clone(), template.base);
+    let (job, attack, base) = (template.job.clone(), template.on.parts[0].model.clone(), template.base);
     assert_eq!(attack.hashes(), state.tip_model().hashes());
     assert_eq!(base, job.header(&vec![0u8; job.extranonce_size as usize], job.time_start, 0));
     assert!(!round1.is_empty());
@@ -464,7 +464,7 @@ fn records_of_other_miners_are_kept_by_parent_listed_and_bounded() {
     let id = work.make_job(&state, &pool, lock_of(&key(2)), T0 + 500).unwrap();
     let template = work.job(id).unwrap();
     assert_eq!(template.shares, foreign, "the job lists the records of miners that are not its own");
-    let (job, base, model) = (template.job.clone(), template.base, template.model.clone());
+    let (job, base, model) = (template.job.clone(), template.base, template.on.parts[0].model.clone());
     // The block built from that job connects: the chain accepts the headers of other miners as shares.
     let mut buffers = neb_pow::shares::ShareBuffers::new();
     let winner = (0u32..)

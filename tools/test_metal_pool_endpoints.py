@@ -24,6 +24,15 @@ def socket(*replies):
 
 
 class Endpoints(unittest.TestCase):
+    def test_mainnet_object_subscription_checks_both_pins_and_extranonce_range(self):
+        result = dict(session="abcd", extranonce1="12"*4, extranonce2_size=12,
+                      chain_id=pools.MAINNET_CHAIN_ID, dataset_hash=pools.MAINNET_DATASET_HASH)
+        self.assertEqual(pools.subscription(dict(result=result)), (b"\x12"*4, 12, True))
+        for wrong in (dict(chain_id="00"*32), dict(dataset_hash="00"*32), dict(extranonce1="12"*8),
+                      dict(extranonce2_size=3), dict(extranonce2_size=29), dict(session="")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                pools.subscription(dict(result=dict(result, **wrong)))
+
     def test_default_and_template_cover_the_same_regional_hosts(self):
         defaults = pools.pool_endpoints()
         self.assertEqual(defaults, tuple(f"stratum+tcp://{host}:7804" for host in pools.SUPRNOVA_HOSTS))
@@ -79,7 +88,7 @@ class Probe(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(measurement.stratum_ms)
         conn[1].write.assert_called_once()
         payload = json.loads(conn[1].write.call_args.args[0])
-        self.assertEqual(payload, {"id": 1, "method": "mining.subscribe", "params": [pools.MINER_AGENT]})
+        self.assertEqual(payload, {"id": 1, "method": "mining.subscribe", "params": list(pools.SUBSCRIBE_PARAMS)})
         conn[1].close.assert_called_once()
 
     async def test_invalid_reply_and_cancelled_read_close_probe(self):

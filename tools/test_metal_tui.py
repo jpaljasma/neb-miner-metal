@@ -16,6 +16,38 @@ from suprnova_stats import PoolStatus
 
 
 class Dashboard(unittest.TestCase):
+    def test_combined_dashboard_counts_one_ticket_and_uses_combined_solo_rate(self):
+        state = Session()
+
+        def event(name, at, **fields):
+            stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+            state.update(dict(event=name, utc=stamp, connection=1, **fields))
+
+        event("job", 1000, slot=0, height=30418, nbits="a7800000")
+        event("slot_sample", 1100, slot=0, evaluated=100_000, work_ns=50 * 10**9)
+        event("slot_sample", 1100, slot=1, evaluated=50_000, work_ns=50 * 10**9)
+        event("job", 1101, slot=2, height=30420, nbits="a7800000")
+        event("miner_message", 1102, message="active scanner slot 2 combined")
+        event("submitted", 1103, slot=2, request=3)
+        event("accepted", 1104, slot=2, request=3, latency_ms=31)
+        event("slot_sample", 1222, slot=1, evaluated=75_000, work_ns=55 * 10**9)
+        self.assertIn("collecting combined", state.solo_advisory(1222))
+        event("slot_sample", 1222, slot=2, evaluated=24_200, work_ns=100 * 10**9)
+        event("slot_final", 1222, slot=2, evaluated=24_200, work_ns=100 * 10**9)
+        self.assertEqual([m.accepted for m in state.models], [0, 0, 1])
+        self.assertEqual(state.models[2].tickets, 24_200)
+        self.assertEqual(state.models[2].engine, "combined")
+        self.assertEqual(state.models[2].ack_ms, 31)
+        self.assertIn("Combined share accepted", [text for _, _, text in state.recent])
+        with patch("metal_tui.chance_of_block", return_value=0.1) as chance:
+            self.assertIn("10%", state.solo_advisory(1222))
+            chance.assert_called_once_with(state.block_target, 200)
+        for width, height in ((100, 28), (45, 12)):
+            screen = Mock()
+            screen.getmaxyx.return_value = (height, width)
+            draw(screen, state, "85%", (1, 2, 3), 1222)
+            self.assertTrue(any("COMBINED" in call.args[2].upper() for call in screen.addnstr.call_args_list))
+
     def test_quote_shares_the_header_with_status_and_sky_poll(self):
         quote = SimpleNamespace(price=0.375, change=-12.5, stale=False, fetched_at=datetime.fromtimestamp(0, timezone.utc))
         state = Session()
@@ -295,7 +327,7 @@ class Dashboard(unittest.TestCase):
         add("block_candidate")  # Older sessions did not record the model.
         add("slot_sample",slot=0,evaluated=10_000_000,work_ns=1_000_000_000)
         add("slot_sample",slot=1,evaluated=100_000_000,work_ns=500_000_000)
-        kepler, tess = s.models
+        kepler, tess, _ = s.models
         self.assertEqual((kepler.peak, tess.peak), (10e6, 200e6))
         self.assertEqual((kepler.last_rate, tess.last_rate), (10e6, 200e6))
         self.assertEqual((kepler.difficulty, tess.difficulty), ("123", "456"))

@@ -11,10 +11,11 @@
 use std::sync::Arc;
 
 use neb_block::{Header, Target, TargetError};
-use neb_pow::shares::{Arch, Dataset, GradSum, Model, ShareBuffers};
+use neb_pow::shares::{Arch, Dataset, GradSum, Model, ShareBuffers, SharedDataset, combined_ticket};
 
 use crate::block::{Block, ShareRecord, check_shares_list};
 use crate::state::{ChainParams, Upgrade};
+use crate::tx::Transaction;
 
 /// The state of a block: one model per slot (spec/shares.md section 11.2). A model that a block does not update is
 /// shared with the parent's state.
@@ -73,6 +74,107 @@ pub fn upgrade_model(u: &Upgrade, arch: Arch) -> Model {
     h.update(&u.height.to_le_bytes());
     h.update(&(u.slot as u32).to_le_bytes());
     Model::from_seed_arch(arch, h.finalize().as_bytes())
+}
+
+impl ChainParams {
+    /// Whether the ticket of an attempt at `height` covers every slot: from `combined_from` on, on a network of at
+    /// least two slots. With one slot the two tickets hash the same 64 bytes.
+    pub fn combined_at(&self, height: u32) -> bool {
+        self.slots() >= 2 && self.combined_from.is_some_and(|from| height >= from)
+    }
+
+    /// The witness of the coinbase of a block at `height` whose parent has the state `parent`: `LE32(height)`, from
+    /// `combined_from` on the hash of that state (the models the block is mined on), then the extranonce. A header
+    /// then commits, through its coinbase, to the models of its parent.
+    pub fn coinbase_witness(&self, height: u32, parent: &Models, extranonce: &[u8]) -> Vec<u8> {
+        let mut witness = height.to_le_bytes().to_vec();
+        if self.commits_models_at(height) {
+            witness.extend_from_slice(&models_hash(parent));
+        }
+        witness.extend_from_slice(extranonce);
+        witness
+    }
+
+    /// Whether the coinbase of a block at `height` must name the state of its parent.
+    pub fn commits_models_at(&self, height: u32) -> bool {
+        self.combined_from.is_some_and(|from| height >= from)
+    }
+
+    /// The coinbase rule of `combined_from`: the witness starts with the height and the hash of the parent state.
+    /// Below that height the witness is free.
+    pub fn coinbase_commits(&self, height: u32, coinbase: &Transaction, parent: &Models) -> bool {
+        !self.commits_models_at(height)
+            || coinbase
+                .inputs
+                .first()
+                .is_some_and(|i| i.witness.starts_with(&self.coinbase_witness(height, parent, &[])))
+    }
+
+    /// The dataset of the model of `slot` in the state of the block at `height`.
+    fn dataset_of(&self, slot: usize, height: u32) -> &dyn Dataset {
+        &*self.datasets[self.dataset_index_of(slot, height)]
+    }
+}
+
+/// One slot of what an attempt is evaluated on: a model, its dataset and the index of that dataset in the network
+/// file, which the work service sends with the model.
+#[derive(Clone)]
+pub struct AttemptPart {
+    pub dataset_index: u8,
+    pub model: Arc<Model>,
+    pub dataset: SharedDataset,
+}
+
+/// What the attempts at one height are evaluated on: the slot of the height alone, or every slot in slot order from
+/// `combined_from` on (see [`ChainParams::attempt_models`]).
+#[derive(Clone)]
+pub struct AttemptModels {
+    pub parts: Vec<AttemptPart>,
+}
+
+impl AttemptModels {
+    /// The ticket of the attempt `key`: the ticket of spec/shares.md section 5.4 on a single part, otherwise the
+    /// gradient digest of each slot on its own samples and its own model, hashed together with the key.
+    pub fn ticket(&self, buffers: &mut ShareBuffers, key: &[u8; 32]) -> [u8; 32] {
+        if let [one] = &self.parts[..] {
+            return buffers.ticket(&one.model, &*one.dataset, key);
+        }
+        let digests: Vec<[u8; 32]> =
+            self.parts.iter().enumerate().map(|(s, p)| buffers.slot_digest(&p.model, &*p.dataset, key, s)).collect();
+        combined_ticket(&digests, key)
+    }
+}
+
+impl ChainParams {
+    /// What an attempt at `height` is evaluated on, as a child of the block whose state is `models`.
+    ///
+    /// Below `combined_from` it is the model of the slot of `height` (spec/shares.md section 11.1). From
+    /// `combined_from` on it is every slot, so an attempt costs the same at every height.
+    pub fn attempt_models(&self, height: u32, models: &Models) -> AttemptModels {
+        let part = |s: usize, index: usize| AttemptPart {
+            dataset_index: index as u8,
+            model: models[s].clone(),
+            dataset: self.datasets[index].clone(),
+        };
+        if !self.combined_at(height) {
+            return AttemptModels { parts: vec![part(slot(height, self.slots()), self.dataset_index_at(height))] };
+        }
+        // `height` is at least 1: the genesis block carries no proof.
+        let below = height.saturating_sub(1);
+        AttemptModels { parts: (0..self.slots()).map(|s| part(s, self.dataset_index_of(s, below))).collect() }
+    }
+}
+
+/// The ticket of the attempt `key` at `height`, a child of the block whose state is `models`
+/// ([`ChainParams::attempt_models`]).
+pub fn attempt_ticket(
+    params: &ChainParams,
+    buffers: &mut ShareBuffers,
+    height: u32,
+    models: &Models,
+    key: &[u8; 32],
+) -> [u8; 32] {
+    params.attempt_models(height, models).ticket(buffers, key)
 }
 
 /// The share target is the block target times 2^5, so a round yields about 32
@@ -152,9 +254,8 @@ pub fn verify_block(
     // The key of the block is its id; its ticket uses the model of its slot in the state of the parent, and the
     // dataset of its height (an upgrade changes the dataset of a slot from a height on).
     if check {
-        let s = slot(height, k);
         let target = Target::from_bits(block.header.bits).map_err(|_| ProofError::Shape("bits"))?;
-        if !target.admits(&ShareBuffers::new().ticket(&models_p[s], &**params.dataset_at(height), &block.id())) {
+        if !target.admits(&attempt_ticket(params, &mut ShareBuffers::new(), height, models_p, &block.id())) {
             return Err(ProofError::BadPow);
         }
     }
@@ -174,10 +275,28 @@ pub fn verify_block(
     // one pass over the list.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(block.shares.len().div_ceil(8));
     let part = block.shares.len().div_ceil(threads.max(1));
+    // A share is an attempt at the parent's height. When that attempt covers every slot, the slot of the round
+    // gives its gradient to the step and the other slots only their digest.
+    let combined = params.combined_at(height - 1);
     let eval = |records: &[ShareRecord]| {
         let mut sum = GradSum::new();
+        let mut others = ShareBuffers::new();
         for record in records {
-            let ticket = sum.add(model_pp, ds, &share_key(record, parent.parent, parent.bits));
+            let key = share_key(record, parent.parent, parent.bits);
+            let ticket = if combined {
+                let digests: Vec<[u8; 32]> = (0..k)
+                    .map(|s| {
+                        if s == t {
+                            sum.add_slot(model_pp, ds, &key, s)
+                        } else {
+                            others.slot_digest(&models_pp[s], params.dataset_of(s, height - 2), &key, s)
+                        }
+                    })
+                    .collect();
+                combined_ticket(&digests, &key)
+            } else {
+                sum.add(model_pp, ds, &key)
+            };
             if check && !target.admits(&ticket) {
                 return Err(ProofError::BadShare(*record));
             }

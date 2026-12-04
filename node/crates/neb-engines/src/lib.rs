@@ -24,5 +24,7 @@ mod engine;
 mod selftest;
 pub mod table;
 
-pub use engine::{AUDIT_INTERVAL, Attempt, Engine, EngineKind, EngineStats, MODEL_CHECK_KEYS, Prepared, Worker};
+pub use engine::{
+    AUDIT_INTERVAL, Attempt, Engine, EngineKind, EngineStats, MODEL_CHECK_KEYS, Prepared, Worker, combined_attempt,
+};
 pub use selftest::{SelfTestReport, test_models, test_models_v2};

@@ -60,7 +60,7 @@ struct Options {
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
     // the network decides the default data directory, wherever the flag stands
-    let network = if args.iter().any(|a| a == "--testnet") { Network::Testnet } else { Network::Mainnet };
+    let network = Network::of_args(args);
     let mut options = Options {
         network,
         dataset: None,
@@ -118,7 +118,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 options.no_seeds = true;
                 i += 1;
             }
-            "--testnet" => i += 1,
+            flag if Network::is_flag(flag) => i += 1,
             "--max-peers" => {
                 options.max_peers = value(i)?
                     .parse()
@@ -234,7 +234,7 @@ pub fn run(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("cannot load the dataset: {e}");
             eprintln!(
-                "this node runs on {}, which has its own dataset file; the test network needs --testnet",
+                "this node runs on {}, which has its own dataset file; a test network needs its flag (--testnet, --testnet3)",
                 options.network.name()
             );
             return 1;

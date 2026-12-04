@@ -7,11 +7,14 @@ use metal::{
 };
 use neb_block::Target;
 use neb_engines::table::Table;
-use neb_pow::shares::{Arch, Model, SharedDataset, share_indices};
+use neb_pow::shares::{Arch, MAX_SLOTS, Model, SharedDataset, share_indices, slot_indices};
 use objc::{msg_send, rc::autoreleasepool, sel, sel_impl};
 use std::borrow::Cow;
 
-use crate::Scanner;
+use crate::{DigestBuffer, Scanner};
+#[path = "metal_combined.rs"]
+mod metal_combined;
+pub use metal_combined::MetalCombiner;
 #[path = "metal_ahead.rs"]
 mod metal_ahead;
 #[path = "metal_indices.rs"]
@@ -251,6 +254,7 @@ fn mapped_single_lookup(
 struct ModelRows {
     buffer: Buffer,
     weights: Vec<i8>,
+    combined: bool,
     singles: Option<Buffer>,
     live: Vec<bool>,
     combos: Option<Combos>,
@@ -462,6 +466,7 @@ pub struct MetalScanner {
     #[cfg(feature = "metal-bench")]
     dense_accumulation: DenseAccumulation,
     allow_screen: bool,
+    combined: bool,
     compact_tickets: bool,
     settled_screen_cap: u32,
     ahead: Option<TessAhead>,
@@ -482,6 +487,15 @@ pub struct MetalScanner {
     indices: Buffer,
     digests: Buffer,
     keys: Vec<[u8; 32]>,
+}
+
+impl Drop for MetalScanner {
+    fn drop(&mut self) {
+        // A fallback can outlive this scanner on the same adapter connection.
+        if let Some(ahead) = &self.ahead {
+            ahead.set_enabled(false);
+        }
+    }
 }
 
 impl MetalScanner {
@@ -536,6 +550,7 @@ impl MetalScanner {
             #[cfg(feature = "metal-bench")]
             dense_accumulation: DenseAccumulation::Integer,
             allow_screen: false,
+            combined: false,
             compact_tickets: false,
             settled_screen_cap: SETTLED_SCREEN_CAP,
             ahead: None,
@@ -566,11 +581,26 @@ impl MetalScanner {
     /// Returns every ticket in nonce order, including misses, for parity tests
     /// and target filtering. Host and device access the shared buffers in turns.
     pub fn tickets(&mut self, header: &[u8; 80], start: u32, count: u32) -> Result<&[[u8; 32]], String> {
+        self.exhaustive_range::<false>(header, 0, start, count, &mut [])?;
+        Ok(&self.keys[..count as usize])
+    }
+
+    fn exhaustive_range<const RAW_DIGESTS: bool>(
+        &mut self,
+        header: &[u8; 80],
+        slot: usize,
+        start: u32,
+        count: u32,
+        output: &mut [[u8; 32]],
+    ) -> Result<(), String> {
         if count as usize > self.keys.len() || u64::from(start) + u64::from(count) > 1u64 << 32 {
             return Err("nonce range exceeds the batch or nonce space".into());
         }
+        if RAW_DIGESTS && (slot >= MAX_SLOTS || output.len() < count as usize) {
+            return Err("invalid combined slot or undersized digest buffer".into());
+        }
         if count == 0 {
-            return Ok(&[]);
+            return Ok(());
         }
         let rows = self.rows.as_mut().ok_or("upload a model before scanning")?;
         #[cfg(feature = "metal-bench")]
@@ -616,12 +646,16 @@ impl MetalScanner {
                 let mut vectorized = 0;
                 if self.host_mask & 32 != 0 {
                     for (keys, out) in chunk.as_chunks::<4>().0.iter().zip(indices.as_chunks_mut::<4>().0) {
-                        *out = metal_indices::four_keys(keys, n);
+                        *out = if RAW_DIGESTS {
+                            metal_indices::four_slot_keys(keys, slot as u32, n)
+                        } else {
+                            metal_indices::four_keys(keys, n)
+                        };
                         vectorized += 4;
                     }
                 }
                 for (key, idx) in chunk[vectorized..].iter().zip(&mut indices[vectorized..]) {
-                    *idx = share_indices(key, n);
+                    *idx = if RAW_DIGESTS { slot_indices(key, slot, n) } else { share_indices(key, n) };
                 }
                 if self.host_mask & 8 != 0 {
                     for idx in indices {
@@ -678,21 +712,24 @@ impl MetalScanner {
                 let digests = unsafe {
                     std::slice::from_raw_parts(self.digests.contents().cast::<[u8; 32]>().add(offset), chunk.len())
                 };
-                finish_tickets(platform, chunk, digests, self.host_mask & 2 != 0);
+                if RAW_DIGESTS {
+                    output[offset..offset + digests.len()].copy_from_slice(digests);
+                } else {
+                    finish_tickets(platform, chunk, digests, self.host_mask & 2 != 0);
+                }
             }
             if let Some(status) = failed {
                 return Err(format!("Metal dispatch failed: {status:?}"));
             }
             Ok(())
-        })?;
-        Ok(keys)
+        })
     }
 }
 
 impl MetalScanner {
     pub fn enable_screen(&mut self) {
         self.allow_screen = true;
-        if self.screen.is_none() && self.preload.is_none() {
+        if !self.combined && self.screen.is_none() && self.preload.is_none() {
             let device = self.device.clone();
             let compact = self.compact_tickets;
             let count = self.dataset.n();
@@ -726,6 +763,7 @@ impl MetalScanner {
     }
     pub fn enable_tess_ahead(&mut self) -> TessAhead {
         let ahead = TessAhead::new(self.dataset.clone());
+        ahead.set_enabled(!self.combined);
         self.ahead = Some(ahead.clone());
         ahead
     }
@@ -1180,6 +1218,44 @@ impl MetalScanner {
 }
 
 impl Scanner for MetalScanner {
+    fn set_combined_mode(&mut self, combined: bool) -> Result<(), String> {
+        if self.combined == combined {
+            return Ok(());
+        }
+        self.combined = combined;
+        if let Some(ahead) = &self.ahead {
+            ahead.set_enabled(!combined);
+        }
+        if combined {
+            self.use_screen = false;
+            self.retry_screen = None;
+            self.screen = None;
+            self.preload = None;
+            self.reuse_hint = None;
+            if let Some(rows) = &mut self.rows {
+                rows.combos = None;
+            }
+        } else if self.allow_screen {
+            self.enable_screen();
+        }
+        Ok(())
+    }
+
+    fn gives_digests(&self) -> bool {
+        true
+    }
+
+    fn digests(
+        &mut self,
+        header: &[u8; 80],
+        slot: usize,
+        start: u32,
+        count: u32,
+        out: DigestBuffer<'_>,
+    ) -> Result<(), String> {
+        self.exhaustive_range::<true>(header, slot, start, count, out.into_host()?)
+    }
+
     fn matches_ticket(&mut self, header: &[u8; 80], nonce: u32, reference: &[u8; 32]) -> Result<bool, String> {
         Ok(self.tickets(header, nonce, 1)?[0] == *reference)
     }
@@ -1253,10 +1329,13 @@ impl Scanner for MetalScanner {
         Err("Metal supports KEP1 models".into())
     }
     fn set_weights(&mut self, model: &Model) -> Result<(), String> {
-        // Each scanner owns one immutable dataset. A refreshed job can resend
-        // identical weights in a new Model; residuals do not affect its tickets.
-        let prepared = self.ahead.as_ref().and_then(|ahead| ahead.take(model));
-        if self.rows.as_ref().is_some_and(|rows| rows.weights == model.weights()) {
+        if model.arch() != self.dataset.arch() {
+            return Err("Metal model architecture does not match its dataset".into());
+        }
+        // Residuals do not affect tickets, but a mode change needs fresh
+        // preparation even when the weights are unchanged.
+        let prepared = self.ahead.as_ref().filter(|_| !self.combined).and_then(|ahead| ahead.take(model));
+        if self.rows.as_ref().is_some_and(|rows| rows.weights == model.weights() && rows.combined == self.combined) {
             return Ok(());
         }
         if let Some(mut prepared) = prepared {
@@ -1289,9 +1368,11 @@ impl Scanner for MetalScanner {
         };
         // A compact previous model predicts that the next model will also use single-row
         // lookups. On a cold start or a density change, the existing lazy builder is available.
-        let expect_singles = cfg!(feature = "metal-bench")
+        let allow_screen = self.allow_screen && !self.combined;
+        let bench_singles = cfg!(feature = "metal-bench") && !self.combined;
+        let expect_singles = bench_singles
             || self.host_mask & 4 != 0
-            || (self.allow_screen && self.host_mask & 8 != 0 && !self.wide_exhaustive);
+            || (allow_screen && self.host_mask & 8 != 0 && !self.wide_exhaustive);
         let precomputed =
             expect_singles.then(|| shared_buffer(&self.device, (n + 1) * size_of::<[u32; 9]>())).transpose()?;
         let entries = precomputed.as_ref().map(|b| {
@@ -1324,8 +1405,8 @@ impl Scanner for MetalScanner {
                 self.wide_exhaustive = wide;
             }
         }
-        let try_screen = self.allow_screen && sparse;
-        let singles = if cfg!(feature = "metal-bench") || try_screen || self.host_mask & 4 != 0 {
+        let try_screen = allow_screen && sparse;
+        let singles = if bench_singles || try_screen || self.host_mask & 4 != 0 {
             Some(match precomputed {
                 Some(b) => b,
                 None => mapped_single_lookup(&self.device, &table, threads)?,
@@ -1408,7 +1489,7 @@ impl Scanner for MetalScanner {
         }
         weights.clear();
         weights.extend_from_slice(model.weights());
-        self.rows = Some(ModelRows { buffer, weights, singles, live, combos: None });
+        self.rows = Some(ModelRows { buffer, weights, combined: self.combined, singles, live, combos: None });
         self.use_screen = false;
         self.retry_screen = None;
         if try_screen {
@@ -1429,5 +1510,49 @@ impl Scanner for MetalScanner {
             .enumerate()
             .filter_map(|(i, t)| bound.admits(t).then_some(start + i as u32))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neb_pow::shares::{ShareBuffers, SyntheticDataset2};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn the_same_weights_restore_screening_after_combined_work() {
+        let arch = Arch::Kep1;
+        let dataset = Arc::new(SyntheticDataset2::new(arch));
+        let model = Model::from_parts(arch, &vec![0; arch.weights()], &vec![0; arch.weights()]).unwrap();
+        let mut scanner = MetalScanner::for_slot(dataset.clone(), 1).unwrap();
+        scanner.enable_screen();
+        let ahead = scanner.enable_tess_ahead();
+
+        scanner.set_weights(&model).unwrap();
+        assert!(scanner.rows.as_ref().unwrap().combos.is_some());
+        assert!(ahead.prepare(&[0; 32], &[]).is_err());
+
+        scanner.set_combined_mode(true).unwrap();
+        scanner.set_weights(&model).unwrap();
+        assert!(scanner.rows.as_ref().unwrap().combos.is_none());
+        assert!(scanner.rows.as_ref().unwrap().singles.is_none());
+        assert_eq!(scanner.mining_mode(), Some("exhaustive"));
+        assert!(ahead.prepare(&[0; 32], &[]).is_ok());
+
+        let header = [0; 80];
+        let key = blake3::hash(&header);
+        let mut reference = ShareBuffers::new();
+        let mut actual = [[0; 32]; 1];
+        scanner.digests(&header, 1, 0, 1, DigestBuffer::Host(&mut actual)).unwrap();
+        assert_eq!(actual[0], reference.slot_digest(&model, &*dataset, key.as_bytes(), 1));
+
+        scanner.set_combined_mode(false).unwrap();
+        scanner.set_weights(&model).unwrap();
+        assert!(scanner.rows.as_ref().unwrap().combos.is_some());
+        assert_eq!(scanner.tickets(&header, 0, 1).unwrap(), [reference.ticket(&model, &*dataset, key.as_bytes())]);
+        assert!(ahead.prepare(&[0; 32], &[]).is_err());
+        drop(scanner);
+        assert!(ahead.prepare(&[0; 32], &[]).is_ok());
     }
 }
