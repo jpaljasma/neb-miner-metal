@@ -347,7 +347,7 @@ impl Screen {
                 "#define SCALAR_CHACHA {}\n#define PAIRS_ONLY {}\n",
                 "#define HEADER_COLUMNS {}\n#define HIGH_WORD {}\n#define GROUP_ARGS {}\n",
                 "#define RANK_QUADS {}\n#define COMPACT_TICKETS {}\n#define SCREEN_GROUP_THREADS {}\n",
-                "#define RANK_LAYOUT {}\n#define RECOVER_THREE {}\n#define SUPPORT_WORDS {}\n{}",
+                "#define RANK_LAYOUT {}\n#define RECOVER_THREE {}\n#define SUPPORT_WORDS {}\n{}{}",
             ),
             u8::from(global),
             u8::from(split),
@@ -364,6 +364,7 @@ impl Screen {
             tuning.ranks as u8,
             u8::from(recover),
             SUPPORT_WORDS,
+            BLAKE3_SHADER,
             include_str!("../../../../pow/gpu/kep1_screen.metal")
         );
         device.new_library_with_source(&src, &CompileOptions::new())

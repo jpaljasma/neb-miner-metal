@@ -80,3 +80,7 @@ required-features = ["metal-bench"]
 [[example]]
 name = "metal_table_handoff"
 required-features = ["metal"]
+
+[[example]]
+name = "metal_combined_finish"
+required-features = ["metal"]
