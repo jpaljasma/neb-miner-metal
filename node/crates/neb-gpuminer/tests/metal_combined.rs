@@ -24,31 +24,131 @@ fn predecessor(mut ticket: [u8; 32]) -> [u8; 32] {
     panic!("test ticket is zero");
 }
 
-#[test]
-fn metal_combiner_checks_slots_ranges_and_order() {
-    assert!(MetalCombiner::new(0).is_err());
-    assert!(MetalCombiner::new(BATCH + 1).is_err());
-    let mut combiner = MetalCombiner::new(2).unwrap();
-    let header = [0x89; 80];
-    let nonce = u32::MAX;
-    let digests = [[0x19; 32], [0xd4; 32]];
-    let exact = combined_ticket(&digests, key(&header, nonce).as_bytes());
-    assert!(combiner.buffer(2).is_err());
-    assert!(combiner.run(&header, nonce, 1, 2, &exact).is_err());
-
-    for (count, slots, bound, expected) in [
-        (1, 2, exact, Some(vec![nonce])),
-        (1, 2, predecessor(exact), Some(vec![])),
-        (2, 2, [0xff; 32], None),
-        (1, 1, [0xff; 32], None),
-    ] {
-        for (slot, digest) in digests.into_iter().enumerate() {
-            combiner.buffer(slot).unwrap().into_host().unwrap()[0] = digest;
+fn write_inputs(combiner: &mut MetalCombiner, nonce: u32, count: u32, swapped: bool) {
+    for slot in (0..2).rev() {
+        let out = combiner.buffer(slot).unwrap().into_host().unwrap();
+        for (i, digest) in out[..count as usize].iter_mut().enumerate() {
+            *digest = input_digest(nonce + i as u32, if swapped { 1 - slot } else { slot });
         }
-        let actual = combiner.run(&header, nonce, count, slots, &bound).map(|(hits, _)| hits).ok();
-        assert_eq!(actual, expected);
     }
-    assert!(combiner.run(&header, nonce, 1, 2, &[0xff; 32]).is_err());
+}
+
+fn input_digest(nonce: u32, slot: usize) -> [u8; 32] {
+    let mut input = [0; 5];
+    input[..4].copy_from_slice(&nonce.to_le_bytes());
+    input[4] = slot as u8;
+    *blake3::hash(&input).as_bytes()
+}
+
+fn oracle_ticket(header: &[u8; 80], nonce: u32, swapped: bool) -> [u8; 32] {
+    let [mut first, mut second] = [input_digest(nonce, 0), input_digest(nonce, 1)];
+    if swapped {
+        std::mem::swap(&mut first, &mut second);
+    }
+    combined_ticket(&[first, second], key(header, nonce).as_bytes())
+}
+
+fn assert_hits(
+    combiner: &mut MetalCombiner,
+    header: &[u8; 80],
+    start: u32,
+    count: u32,
+    bound: &[u8; 32],
+    swapped: bool,
+    expected: &[u32],
+) {
+    write_inputs(combiner, start, count, swapped);
+    let (hits, total) = combiner.run(header, start, count, 2, bound).unwrap();
+    assert_eq!(total, expected.len(), "total hits at start {start} count {count}");
+    assert_eq!(hits, expected, "hits at start {start} count {count}");
+}
+
+fn check_combiner_contract(make: fn(u32) -> Result<MetalCombiner, String>) {
+    assert!(make(0).is_err());
+    assert!(make(BATCH + 1).is_err());
+    let mut combiner = make(BATCH).unwrap();
+    assert_eq!(combiner.capacity(), BATCH);
+    assert_eq!(combiner.slots(), 2);
+
+    // A non-uniform 80-byte header tests both message blocks. The final four
+    // bytes deliberately differ from the supplied nonces.
+    let header = std::array::from_fn(|i| (i as u8).wrapping_mul(179).wrapping_add(26));
+    let start = u32::MAX - 66;
+    let all = [0xff; 32];
+    let none = [0; 32];
+    assert!(combiner.buffer(2).is_err());
+    assert!(combiner.run(&header, start, 1, 2, &all).is_err());
+    combiner.buffer(0).unwrap();
+    assert!(combiner.run(&header, start, 1, 2, &all).is_err());
+    combiner.buffer(1).unwrap();
+    assert!(combiner.run(&header, start, 1, 2, &all).is_err());
+    for (nonce, count, slots) in [(start, 1, 1), (start, 1, 3), (0, BATCH + 1, 2), (u32::MAX, 2, 2)] {
+        write_inputs(&mut combiner, start, 1, false);
+        assert!(combiner.run(&header, nonce, count, slots, &all).is_err());
+        assert!(combiner.run(&header, start, 1, 2, &all).is_err());
+    }
+    write_inputs(&mut combiner, start, 1, false);
+    assert_eq!(combiner.run(&header, start, 0, 2, &all).unwrap(), (vec![], 0));
+    assert!(combiner.run(&header, start, 1, 2, &all).is_err());
+    assert_eq!(combiner.run(&header, u32::MAX, 0, 2, &all).unwrap(), (vec![], 0));
+
+    let full_start = 0x13_5700;
+    let full_range: Vec<_> = (full_start..full_start + BATCH).collect();
+    assert_hits(&mut combiner, &header, full_start, BATCH, &all, false, &full_range);
+    assert_hits(&mut combiner, &header, start, 67, &none, false, &[]);
+    let middle = oracle_ticket(&header, start + 33, false);
+    let admitted: Vec<_> =
+        (start..=u32::MAX).filter(|&nonce| Target(middle).admits(&oracle_ticket(&header, nonce, false))).collect();
+    assert!(admitted.len() < 67 && admitted.contains(&(start + 33)));
+    assert_hits(&mut combiner, &header, start, 67, &middle, false, &admitted);
+    assert!(combiner.run(&header, start, 1, 2, &all).is_err());
+
+    for (case, nonce) in [0, 1, 0x12_3456, 0x789a_bcde, start, u32::MAX].into_iter().enumerate() {
+        let mut header = header;
+        header[0] ^= case as u8;
+        header[64] ^= case as u8;
+        for swapped in [false, true] {
+            let ticket = oracle_ticket(&header, nonce, swapped);
+            assert_hits(&mut combiner, &header, nonce, 1, &ticket, swapped, &[nonce]);
+            assert_hits(&mut combiner, &header, nonce, 1, &predecessor(ticket), swapped, &[]);
+        }
+        let ordered = oracle_ticket(&header, nonce, false);
+        let reversed = oracle_ticket(&header, nonce, true);
+        assert_ne!(ordered, reversed);
+        let ordered_is_smaller = Target(reversed).admits(&ordered);
+        let smaller = if ordered_is_smaller { ordered } else { reversed };
+        assert_hits(&mut combiner, &header, nonce, 1, &smaller, ordered_is_smaller, &[]);
+    }
+
+    // Match every more significant byte while making lower bytes favor the
+    // opposite outcome. Equality and predecessor together constrain all 256 bits.
+    let nonce = u32::MAX;
+    let exact = oracle_ticket(&header, nonce, false);
+    for (i, digit) in exact.into_iter().enumerate() {
+        if let Some(digit) = digit.checked_sub(1) {
+            let mut lower = exact;
+            lower[i] = digit;
+            lower[..i].fill(0xff);
+            assert_hits(&mut combiner, &header, nonce, 1, &lower, false, &[]);
+        }
+        if let Some(digit) = digit.checked_add(1) {
+            let mut upper = exact;
+            upper[i] = digit;
+            upper[..i].fill(0);
+            assert_hits(&mut combiner, &header, nonce, 1, &upper, false, &[nonce]);
+        }
+    }
+}
+
+#[test]
+fn host_combiner_matches_combined_ticket_reference() {
+    check_combiner_contract(MetalCombiner::host_reference);
+}
+
+#[test]
+#[ignore = "requires a Metal device"]
+fn gpu_combiner_matches_combined_ticket_reference() {
+    check_combiner_contract(MetalCombiner::gpu_only);
 }
 
 #[test]
@@ -89,8 +189,11 @@ fn metal_combined_digests_and_targets_match_reference() {
 
     // Compare the last nonce of one Metal dispatch with the first nonces of
     // the next so a raw-output offset regression cannot hide in a tiny batch.
-    let mut across_dispatch = vec![[0; 32]; 2051];
-    kepler.digests(&header, 1, 31, across_dispatch.len() as u32, DigestBuffer::Host(&mut across_dispatch)).unwrap();
+    let mut combiner = MetalCombiner::gpu_only(2051).unwrap();
+    let output = combiner.buffer(1).unwrap();
+    assert!(matches!(&output, DigestBuffer::Metal(_)));
+    kepler.digests(&header, 1, 31, 2051, output).unwrap();
+    let across_dispatch = combiner.buffer(1).unwrap().into_host().unwrap();
     for i in [0, 2047, 2048, 2050] {
         let key = key(&header, 31 + i as u32);
         let want = ref_buf.slot_digest(&models[0], &*datasets[0], key.as_bytes(), 1);
@@ -111,7 +214,6 @@ fn metal_combined_digests_and_targets_match_reference() {
             combined_ticket(&[d0, d1], key.as_bytes())
         })
         .collect();
-    let mut combiner = MetalCombiner::new(count).unwrap();
     let mut scan = CombinedScan { scanners: vec![(1, &mut kepler), (0, &mut tess)], combiner: &mut combiner };
     let maximum = u32::MAX;
     let exact = tickets[count as usize - 1];
@@ -122,4 +224,5 @@ fn metal_combined_digests_and_targets_match_reference() {
     assert_eq!(scan.scan(&header, start, count, &filter.0).unwrap(), expected);
     assert_eq!(scan.scan(&header, start, count, &[0xff; 32]).unwrap(), (start..=maximum).collect::<Vec<_>>());
     assert!(scan.scan(&header, start, count + 1, &[0xff; 32]).is_err());
+    assert!(scan.scan(&header, 0, 2052, &[0xff; 32]).is_err());
 }

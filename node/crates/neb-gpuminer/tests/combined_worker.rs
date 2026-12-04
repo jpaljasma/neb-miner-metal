@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use neb_block::Target;
 use neb_chain::demo;
-use neb_gpuminer::{Combiner, DigestBuffer, Fallback, Lane, Scanner, spawn_worker_combined};
+use neb_gpuminer::{AUDIT_BATCHES, Combiner, DigestBuffer, Fallback, Lane, Scanner, spawn_worker_combined};
 use neb_node::params::NetworkParams;
 use neb_node::style::{ColorMode, Live, Log};
 use neb_node::{Node, NodeConfig};
@@ -291,19 +291,197 @@ fn a_combined_device_error_retries_the_reserved_range_on_the_fallback() {
     assert_eq!(mine_through_the_height(Some(1), 0x34, Some(BatchFault::ScanError)), 1);
 }
 
+#[derive(Clone, Copy)]
+enum FinishFault {
+    FalseHit,
+    MissingHits,
+}
+
+struct FaultyCombiner {
+    host: HostCombiner,
+    fault: Option<FinishFault>,
+    fault_start: u32,
+    recoveries: Arc<AtomicU32>,
+    ranges: RecordedRanges,
+}
+
+impl Combiner for FaultyCombiner {
+    fn capacity(&self) -> u32 {
+        self.host.capacity()
+    }
+
+    fn slots(&self) -> usize {
+        self.host.slots()
+    }
+
+    fn has_host_fallback(&self) -> bool {
+        self.fault.is_some()
+    }
+
+    fn fallback_to_host(&mut self) -> bool {
+        if self.fault.take().is_none() {
+            return false;
+        }
+        self.recoveries.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn buffer(&mut self, slot: usize) -> Result<DigestBuffer<'_>, String> {
+        self.host.buffer(slot)
+    }
+
+    fn run(
+        &mut self,
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+        k: usize,
+        bound: &[u8; 32],
+    ) -> Result<(Vec<u32>, usize), String> {
+        self.ranges.lock().unwrap().push((start, count));
+        if count > 1 && start == self.fault_start {
+            match self.fault {
+                Some(FinishFault::FalseHit) => return Ok((vec![start], 1)),
+                Some(FinishFault::MissingHits) => return Ok((Vec::new(), 0)),
+                None => {}
+            }
+        }
+        self.host.run(header, start, count, k, bound)
+    }
+}
+
+fn check_finisher_recovery(fault: FinishFault) {
+    use neb_work::model_frame;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    const BATCH: u32 = 2;
+    let fault_batch = match fault {
+        FinishFault::FalseHit => 0,
+        FinishFault::MissingHits => AUDIT_BATCHES as u32 - 1,
+    };
+    // Leave one more batch after the faulty one to exercise continued host use.
+    let count = (fault_batch + 2) * BATCH;
+    let start = u32::MAX - count + 1;
+    let fault_start = start + fault_batch * BATCH;
+    let recoveries = Arc::new(AtomicU32::new(0));
+    let ranges = RecordedRanges::default();
+    let mismatches = Arc::new(AtomicU64::new(0));
+    let fallbacks = Arc::new(AtomicU64::new(0));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let miner = neb_cpuminer::start_with(listener.local_addr().unwrap(), "combined-finisher-test", {
+        let (recoveries, ranges) = (recoveries.clone(), ranges.clone());
+        let (mismatches, fallbacks, attempts) = (mismatches.clone(), fallbacks.clone(), attempts.clone());
+        move |session| {
+            let session = session.clone();
+            vec![std::thread::spawn(move || {
+                session.wait_for_job_change(None, Duration::from_secs(3));
+                let unit = session.current().unwrap();
+                assert!(unit.combined());
+                assert_eq!(unit.take_nonces(start), Some((0, start)));
+                let dataset = Arc::new(SyntheticDataset::new()) as SharedDataset;
+                let lanes = (0..2)
+                    .map(|_| {
+                        let mut scanner = DigestScanner::new(&dataset, false, BATCH);
+                        scanner.rolls = true;
+                        Lane { dataset: dataset.clone(), scanner: Box::new(scanner), fallback: None }
+                    })
+                    .collect();
+                let combiner = FaultyCombiner {
+                    host: HostCombiner { digests: vec![vec![[0; 32]; BATCH as usize]; 2] },
+                    fault: Some(fault),
+                    fault_start,
+                    recoveries,
+                    ranges,
+                };
+                spawn_worker_combined(session, lanes, Some(Box::new(combiner)), attempts, mismatches, fallbacks)
+                    .join()
+                    .unwrap();
+            })]
+        }
+    })
+    .unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(frame(&mut peer)[0], 1);
+    let expect_shares = matches!(fault, FinishFault::MissingHits);
+    let job = adapter_job(if expect_shares { [255; 32] } else { [0; 32] });
+    let mut offer = model_frame(0, &Model::from_seed(&[1; 32]));
+    offer.extend(model_frame(1, &Model::from_seed(&[2; 32])));
+    offer.extend(job.encode());
+    peer.write_all(&offer).unwrap();
+    if expect_shares {
+        for nonce in start..=u32::MAX {
+            let share = frame(&mut peer);
+            assert_eq!(share[0], 6);
+            assert_eq!(&share[1..9], &job.id.to_le_bytes());
+            assert_eq!(&share[9..], &nonce.to_le_bytes());
+        }
+    }
+    let roll = frame(&mut peer);
+    assert_eq!(roll[0], 8);
+    assert_eq!(&roll[1..], &job.id.to_le_bytes());
+    let stats = miner.stats().clone();
+    miner.stop();
+
+    let mut expected: Vec<_> = (0..count / BATCH).map(|batch| (start + batch * BATCH, BATCH)).collect();
+    expected.insert(fault_batch as usize, (fault_start, BATCH));
+    assert_eq!(*ranges.lock().unwrap(), expected, "only the faulty reservation is retried");
+    assert_eq!(recoveries.load(Ordering::Relaxed), 1);
+    assert_eq!(fallbacks.load(Ordering::Relaxed), 0, "scanner lanes are unchanged");
+    assert_eq!(mismatches.load(Ordering::Relaxed), u64::from(!expect_shares));
+    assert_eq!(attempts.load(Ordering::Relaxed), u64::from(count));
+    assert_eq!(stats.gpu_slots[neb_cpuminer::COMBINED_GPU_SLOT].evaluated.load(Ordering::Relaxed), u64::from(count));
+}
+
+#[test]
+fn a_refused_combined_share_retries_with_the_host_finisher() {
+    check_finisher_recovery(FinishFault::FalseHit);
+}
+
+#[test]
+fn an_audit_of_the_combined_batch_recovers_missing_shares() {
+    check_finisher_recovery(FinishFault::MissingHits);
+}
+
+fn frame(peer: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+
+    let mut size = [0; 4];
+    peer.read_exact(&mut size).unwrap();
+    let mut message = vec![0; u32::from_le_bytes(size) as usize];
+    peer.read_exact(&mut message).unwrap();
+    message
+}
+
+fn adapter_job(share_target: [u8; 32]) -> neb_work::Job {
+    neb_work::Job {
+        id: 17,
+        clean: true,
+        version: 1,
+        parent: [0; 32],
+        time_start: 1,
+        time_window: 1,
+        bits: 0x1d00ffff,
+        target: [0; 32],
+        share_target,
+        coinbase_prefix: vec![],
+        coinbase_suffix: vec![],
+        extranonce_size: 1,
+        branch: vec![],
+        tx_count: 1,
+        shares_root: [0; 32],
+        height: 1,
+        expiry: 2,
+    }
+}
+
 #[test]
 fn an_adapter_combined_job_rolls_once_after_the_last_nonce() {
-    use neb_work::{Job, model_frame};
+    use neb_work::model_frame;
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-
-    fn frame(peer: &mut TcpStream) -> Vec<u8> {
-        let mut size = [0; 4];
-        peer.read_exact(&mut size).unwrap();
-        let mut message = vec![0; u32::from_le_bytes(size) as usize];
-        peer.read_exact(&mut message).unwrap();
-        message
-    }
+    use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let miner = neb_cpuminer::start_with(listener.local_addr().unwrap(), "combined-roll-test", |session| {
@@ -338,25 +516,7 @@ fn an_adapter_combined_job_rolls_once_after_the_last_nonce() {
     let (mut peer, _) = listener.accept().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     assert_eq!(frame(&mut peer)[0], 1);
-    let job = Job {
-        id: 17,
-        clean: true,
-        version: 1,
-        parent: [0; 32],
-        time_start: 1,
-        time_window: 1,
-        bits: 0x1d00ffff,
-        target: [0; 32],
-        share_target: [255; 32],
-        coinbase_prefix: vec![],
-        coinbase_suffix: vec![],
-        extranonce_size: 1,
-        branch: vec![],
-        tx_count: 1,
-        shares_root: [0; 32],
-        height: 1,
-        expiry: 2,
-    };
+    let job = adapter_job([255; 32]);
     let mut offer = model_frame(0, &Model::from_seed(&[1; 32]));
     offer.extend(model_frame(1, &Model::from_seed(&[2; 32])));
     offer.extend(job.encode());

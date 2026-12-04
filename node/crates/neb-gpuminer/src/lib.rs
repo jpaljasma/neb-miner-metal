@@ -172,6 +172,8 @@ pub trait Scanner: Send {
 /// A combiner's exclusive destination for the gradient digests of one slot, in nonce order.
 pub enum DigestBuffer<'a> {
     Host(&'a mut [[u8; 32]]),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal(metal_scanner::MetalDigestBuffer<'a>),
     #[cfg(feature = "cuda")]
     Cuda(CudaDigestBuffer<'a>),
 }
@@ -180,6 +182,8 @@ impl<'a> DigestBuffer<'a> {
     pub fn into_host(self) -> Result<&'a mut [[u8; 32]], String> {
         match self {
             Self::Host(digests) => Ok(digests),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(buffer) => Ok(buffer.into_host()),
             #[cfg(feature = "cuda")]
             Self::Cuda(_) => Err("host digests require a host combiner".into()),
         }
@@ -188,6 +192,8 @@ impl<'a> DigestBuffer<'a> {
     fn capacity(&self) -> usize {
         match self {
             Self::Host(digests) => digests.len(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(buffer) => buffer.capacity(),
             #[cfg(feature = "cuda")]
             Self::Cuda(buffer) => buffer.capacity as usize,
         }
@@ -209,6 +215,14 @@ pub trait Combiner: Send {
     fn capacity(&self) -> u32;
     /// Slots it has a buffer for.
     fn slots(&self) -> usize;
+    /// Whether this finisher can retry a faulty batch on the host.
+    fn has_host_fallback(&self) -> bool {
+        false
+    }
+    /// Permanently switch to the host finisher if available. Return true if switched.
+    fn fallback_to_host(&mut self) -> bool {
+        false
+    }
     /// Where a scanner of the same device writes the digests of `slot`.
     fn buffer(&mut self, slot: usize) -> Result<DigestBuffer<'_>, String>;
     /// The nonces in `start..start + count` whose ticket over the digests of the slots `0..k` is not above `bound`:
@@ -799,10 +813,20 @@ pub fn spawn_worker_combined(
                     }
                     mismatches.fetch_add(refused, Ordering::Relaxed);
                     let mut fault = refused > 0;
-                    if guarded && !fault && (combined_batches + 1).is_multiple_of(AUDIT_BATCHES) {
+                    if !fault
+                        && (combined_batches + 1).is_multiple_of(AUDIT_BATCHES)
+                        && (guarded || scan.combiner.has_host_fallback())
+                    {
                         let nonce = start + count / 2;
                         let want = reference(&mut buffers, nonce);
-                        fault = !probe_ticket(&mut scan, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false);
+                        let reported = confirmed.iter().any(|&(hit, _)| hit == nonce);
+                        fault = reported != unit.share_target.admits(&want);
+                        if guarded && !fault {
+                            fault = !probe_ticket(&mut scan, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false);
+                        }
+                    }
+                    if fault && scan.combiner.fallback_to_host() {
+                        continue;
                     }
                     if !fault || !guarded {
                         break;

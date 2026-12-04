@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use crate::{DigestBuffer, Scanner};
 #[path = "metal_combined.rs"]
 mod metal_combined;
-pub use metal_combined::MetalCombiner;
+pub use metal_combined::{MetalCombiner, MetalDigestBuffer};
 #[path = "metal_ahead.rs"]
 mod metal_ahead;
 #[path = "metal_indices.rs"]
@@ -43,6 +43,7 @@ const ROW: usize = 3634;
 const STRIDE: usize = ROW.next_multiple_of(4);
 // Support words by layer: 1,360 convolution weights, then 32×768 and 2×32 dense weights.
 const SUPPORT_WORDS: usize = 1360usize.div_ceil(32) + 32 * 24 + 2;
+const BLAKE3_SHADER: &str = include_str!("../../../../pow/gpu/blake3.metal");
 const SHADER: &str = include_str!("../../../../pow/gpu/kep1.metal");
 // Exact short-vector products, closed-form zero salt and 256 threads per nonce.
 const DEFAULT_VARIANT: u8 = 4 | 8 | 16;
@@ -581,7 +582,7 @@ impl MetalScanner {
     /// Returns every ticket in nonce order, including misses, for parity tests
     /// and target filtering. Host and device access the shared buffers in turns.
     pub fn tickets(&mut self, header: &[u8; 80], start: u32, count: u32) -> Result<&[[u8; 32]], String> {
-        self.exhaustive_range::<false>(header, 0, start, count, &mut [])?;
+        self.exhaustive_range::<false>(header, 0, start, count, DigestBuffer::Host(&mut []))?;
         Ok(&self.keys[..count as usize])
     }
 
@@ -591,17 +592,23 @@ impl MetalScanner {
         slot: usize,
         start: u32,
         count: u32,
-        output: &mut [[u8; 32]],
+        output: DigestBuffer<'_>,
     ) -> Result<(), String> {
         if count as usize > self.keys.len() || u64::from(start) + u64::from(count) > 1u64 << 32 {
             return Err("nonce range exceeds the batch or nonce space".into());
         }
-        if RAW_DIGESTS && (slot >= MAX_SLOTS || output.len() < count as usize) {
+        if RAW_DIGESTS && (slot >= MAX_SLOTS || output.capacity() < count as usize) {
             return Err("invalid combined slot or undersized digest buffer".into());
         }
         if count == 0 {
             return Ok(());
         }
+        let (digest_buffer, mut host_output) = match output {
+            DigestBuffer::Metal(out) if out.buffer.device().registry_id() == self.device.registry_id() => {
+                (&*out.buffer, None)
+            }
+            output => (&self.digests, Some(output.into_host()?)),
+        };
         let rows = self.rows.as_mut().ok_or("upload a model before scanning")?;
         #[cfg(feature = "metal-bench")]
         let combo_replay = if self.host_mask & 64 != 0 {
@@ -674,7 +681,7 @@ impl MetalScanner {
                 enc.set_compute_pipeline_state(&self.pipeline);
                 enc.set_buffer(0, Some(&rows.buffer), 0);
                 enc.set_buffer(1, Some(&self.indices), (offset * 64) as u64);
-                enc.set_buffer(2, Some(&self.digests), (offset * 32) as u64);
+                enc.set_buffer(2, Some(digest_buffer), (offset * 32) as u64);
                 if self.host_mask & 4 != 0 {
                     enc.set_buffer(3, rows.singles.as_deref(), 0);
                 }
@@ -708,9 +715,12 @@ impl MetalScanner {
                     self.gpu_seconds += (end - begin.max(gpu_end)).max(0.0);
                     gpu_end = gpu_end.max(end);
                 }
+                let Some(output) = host_output.as_deref_mut() else {
+                    continue;
+                };
                 // SAFETY: this command finished writing its disjoint digest range.
                 let digests = unsafe {
-                    std::slice::from_raw_parts(self.digests.contents().cast::<[u8; 32]>().add(offset), chunk.len())
+                    std::slice::from_raw_parts(digest_buffer.contents().cast::<[u8; 32]>().add(offset), chunk.len())
                 };
                 if RAW_DIGESTS {
                     output[offset..offset + digests.len()].copy_from_slice(digests);
@@ -1253,7 +1263,7 @@ impl Scanner for MetalScanner {
         count: u32,
         out: DigestBuffer<'_>,
     ) -> Result<(), String> {
-        self.exhaustive_range::<true>(header, slot, start, count, out.into_host()?)
+        self.exhaustive_range::<true>(header, slot, start, count, out)
     }
 
     fn matches_ticket(&mut self, header: &[u8; 80], nonce: u32, reference: &[u8; 32]) -> Result<bool, String> {

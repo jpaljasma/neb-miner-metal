@@ -15,11 +15,13 @@ On a Mac with an available Metal device, set `NEB_MAINNET_DATASET` to the pinned
 
 ```sh
 cargo test --manifest-path node/Cargo.toml --locked --release -p neb-gpuminer --features metal \
-  --test metal_combined -- --ignored --exact metal_combined_digests_and_targets_match_reference
+  --test metal_combined -- --ignored --test-threads=1
 cargo test --manifest-path node/Cargo.toml --locked --release -p neb-gpuminer --features metal \
   --lib -- --ignored --exact metal_scanner::tests::the_same_weights_restore_screening_after_combined_work
 ```
 
-The first device test checks slot digests against the C reference with swapped dataset order, a changed model, multiple dispatches and the maximum nonce. The second checks that a slot returning to single-model work restores its screening path. A combined job uses exhaustive Metal digests and a host-side 96-byte BLAKE3 finish. The worker verifies each reported share on the CPU and counts the complete ticket once.
+The device tests check the 96-byte BLAKE3 finish against the CPU reference at exact target equality, just below the target, and at the end of the nonce range. They also compare slot digests against the C reference with swapped dataset order, a changed model and a batch spanning multiple dispatches. The last command checks that a slot returning to single-model work restores its screening path.
+
+On combined jobs, both exhaustive scanners write their digests into shared Metal buffers. The finisher compares all 256 bits of the ticket against the target and returns the qualifying nonces. The worker checks every reported share on the CPU. If Metal cannot initialize or complete the finish, the CPU can finish the same digests. [M1 Max combined-ticket benchmark](../pow/bench/results/2026-12-04-combined-finish/README.md)
 
 On the M1 Max, a localhost work-service replay fed the release binary jobs at 30,419, 30,420, and 30,421. Returned shares in the tested nonce prefixes matched the independent Python oracle for the legacy ticket followed by the combined ticket, including a change to one model. A separate localhost `neb-pool/1` peer reconstructed the coinbase and header from the submitted extranonce, time and nonce and accepted a verified combined share. Both smoke tests completed with zero worker mismatches or fallbacks. Production Suprnova post-activation submissions and device execution on CUDA require separate validation.
