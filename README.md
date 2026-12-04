@@ -8,9 +8,21 @@ We’d like to contribute this backend to NEB. A starting point for upstream rev
 
 The mining rule changes at **mainnet height 30,420** (testnet3 height 200). Until then, each job uses one model. From activation, Metal computes a gradient digest for each model and nonce, with a separate ChaCha8 stream per slot. The GPU reads the two digests from unified memory, hashes them with the header key, and checks the full target. The CPU independently verifies each candidate before submission. Together the two models produce one ticket per nonce. [Upstream release](https://github.com/SilasEigen/neb/releases/tag/v1.1.0) · [Combined ticket specification](spec/combined-ticket.md) · [Metal compatibility checks](docs/metal-combined-ticket.md)
 
-On the 32-core M1 Max, the Metal finish raised throughput from **623,765 to 780,098 completed combined tickets/s** on two held-out trained jobs. The paired gain was **25.10%** (95% CI **23.71% to 26.50%**) at 16,384 nonces per batch, including both model scans. Through the full worker, with frequent shares to verify and submit over loopback, steady throughput rose **4.05%** and **6.32%** on the two model pairs. Both binaries returned the same 3,089 shares and 48 test solutions. The Kepler and TESS tables below use the earlier single-model rule. [Paired measurements and reproduction instructions](pow/bench/results/2026-12-04-combined-finish/README.md)
-
 For a direct connection, use a 1.1.0-compatible node. For pool mining, the adapter recognizes the documented mainnet `neb-pool/1` jobs that identify both sets of weights. Suprnova’s published positional protocol currently describes a single model. At or above the activation height the adapter refuses a single-model job and waits for compatible work. Suprnova’s post-upgrade production wire format and credited shares still need confirmation. [Pool specification](spec/pool.md) · [Suprnova protocol](https://neb.suprnova.cc/CoinInfos.html#stratum)
+
+## Combined-ticket benchmarks on M1 Max
+
+Offline measurements on the 32-core M1 Max GPU used two held-out trained Kepler and TESS model pairs. The worker rows include steady-state CPU share verification and loopback submission at a deliberately frequent share target. The warm batch rows include both model scans and the BLAKE3 finish. The finish-only row starts with both model digests already computed.
+
+| Workload | CPU finish (tickets/s) | Metal finish (tickets/s) | Paired speedup (95% CI) |
+| --- | ---: | ---: | ---: |
+| Full worker, HF 15,899 | 146,819 | **152,769** | +4.05% (+2.99% to +5.12%) |
+| Full worker, RPC 23,163 | 154,761 | **164,534** | +6.32% (+2.67% to +10.09%) |
+| Warm full batch, 16,384 nonces | 623,765 | **780,098** | +25.10% (+23.71% to +26.50%) |
+| Warm partial batch, 2,051 nonces | 378,939 | **421,414** | +11.09% (+3.29% to +19.49%) |
+| Finish only, digests precomputed | 3,247,418 | **56,254,225** | 17.34× (16.57× to 18.15×) |
+
+Each worker binary completed **786,432 tickets across 48 offline jobs** and returned the same **3,089 CPU-verified shares and 48 test solutions**. The Kepler and TESS benchmarks below use the earlier single-model rule. [Benchmark methods and reproduction steps](pow/bench/results/2026-12-04-combined-finish/README.md) · [Batch measurements](pow/bench/results/2026-12-04-combined-finish/blocks.csv) · [Worker measurements](pow/bench/results/2026-12-04-combined-finish/worker.csv)
 
 ## Dense exhaustive mining on M1 Max
 
