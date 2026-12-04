@@ -93,13 +93,17 @@ fn compact_exhaustive(device: &Device, wide: bool, accumulation: DenseAccumulati
     Ok(pipeline)
 }
 
+fn is_m1_max(device: &metal::DeviceRef) -> bool {
+    device.name() == "Apple M1 Max" && device.supports_family(MTLGPUFamily::Apple7)
+}
+
 fn preferred_compact_exhaustive(
     device: &Device,
     wide: bool,
     allow_fp16: bool,
 ) -> Result<(Pipeline, DenseAccumulation), String> {
     if allow_fp16 {
-        if device.name() == "Apple M1 Max" && device.supports_family(MTLGPUFamily::Apple7) {
+        if is_m1_max(device) {
             match compact_exhaustive(device, wide, DenseAccumulation::Matrix) {
                 Ok(pipeline) => return Ok((pipeline, DenseAccumulation::Matrix)),
                 Err(reason) => eprintln!("Metal exhaustive matrix unavailable: {reason}"),
@@ -257,6 +261,8 @@ struct ModelRows {
     weights: Vec<i8>,
     combined: bool,
     singles: Option<Buffer>,
+    combined_live: std::cell::OnceCell<Option<Buffer>>,
+    retry_host_inputs: bool,
     live: Vec<bool>,
     combos: Option<Combos>,
 }
@@ -603,6 +609,24 @@ impl MetalScanner {
         if count == 0 {
             return Ok(());
         }
+        let mut output = output;
+        if RAW_DIGESTS
+            && self.combined
+            && self.host_mask & !(8 | 32) == 0
+            && let DigestBuffer::Metal(out) = &mut output
+            && out.buffer.device().registry_id() == self.device.registry_id()
+            && let Some(inputs) = &mut out.inputs
+            && self.rows.as_ref().is_some_and(|m| !m.retry_host_inputs || !inputs.allow_fallback)
+        {
+            match inputs.digest(self, header, slot, start, count, out.buffer) {
+                Ok(()) => return Ok(()),
+                Err(error) if inputs.allow_fallback => {
+                    eprintln!("Metal combined input dispatch failed, retrying with host inputs: {error}");
+                    self.rows.as_mut().expect("prepared model").retry_host_inputs = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let (digest_buffer, mut host_output) = match output {
             DigestBuffer::Metal(out) if out.buffer.device().registry_id() == self.device.registry_id() => {
                 (&*out.buffer, None)
@@ -631,6 +655,7 @@ impl MetalScanner {
         let n = self.dataset.n();
         autoreleasepool(|| {
             let mut pending = Vec::with_capacity(keys.len().div_ceil(self.dispatch_size));
+            let mut submit_error = None;
             for (i, chunk) in keys.chunks_mut(self.dispatch_size).enumerate() {
                 let offset = i * self.dispatch_size;
                 // SAFETY: this chunk is within the shared buffer sized with keys.
@@ -676,8 +701,15 @@ impl MetalScanner {
                         idx[0] |= (live as u32) << 24;
                     }
                 }
-                let command = self.queue.new_command_buffer();
-                let enc = command.new_compute_command_encoder();
+                let pair = metal_combined::checked_command(&self.queue)
+                    .and_then(|command| metal_combined::checked_encoder(command).map(|encoder| (command, encoder)));
+                let (command, enc) = match pair {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        submit_error = Some(error);
+                        break; // drain commands already using these buffers
+                    }
+                };
                 enc.set_compute_pipeline_state(&self.pipeline);
                 enc.set_buffer(0, Some(&rows.buffer), 0);
                 enc.set_buffer(1, Some(&self.indices), (offset * 64) as u64);
@@ -727,6 +759,9 @@ impl MetalScanner {
                 } else {
                     finish_tickets(platform, chunk, digests, self.host_mask & 2 != 0);
                 }
+            }
+            if let Some(error) = submit_error {
+                return Err(error);
             }
             if let Some(status) = failed {
                 return Err(format!("Metal dispatch failed: {status:?}"));
@@ -1499,7 +1534,16 @@ impl Scanner for MetalScanner {
         }
         weights.clear();
         weights.extend_from_slice(model.weights());
-        self.rows = Some(ModelRows { buffer, weights, combined: self.combined, singles, live, combos: None });
+        self.rows = Some(ModelRows {
+            buffer,
+            weights,
+            combined: self.combined,
+            singles,
+            combined_live: Default::default(),
+            retry_host_inputs: false,
+            live,
+            combos: None,
+        });
         self.use_screen = false;
         self.retry_screen = None;
         if try_screen {
@@ -1528,6 +1572,30 @@ mod tests {
     use super::*;
     use neb_pow::shares::{ShareBuffers, SyntheticDataset2};
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires an M1 Max Metal device"]
+    fn missing_compact_bitmap_replays_the_same_digests() {
+        use crate::Combiner;
+        let arch = Arch::Kep1;
+        let dataset = Arc::new(SyntheticDataset2::new(arch));
+        let model = Model::from_parts(arch, &vec![0; arch.weights()], &vec![0; arch.weights()]).unwrap();
+        let mut scanner = MetalScanner::for_slot(dataset, 0).unwrap();
+        scanner.set_combined_mode(true).unwrap();
+        scanner.set_weights(&model).unwrap();
+        assert!(scanner.rows.as_ref().unwrap().combined_live.set(None).is_ok());
+        let mut permissive = MetalCombiner::new(3).unwrap();
+        permissive.set_job_target(&[0; 32]);
+        let mut expected = [[0; 32]; 3];
+        let header = [0x53; 80];
+        let start = u32::MAX - 2;
+        scanner.digests(&header, 1, start, 3, DigestBuffer::Host(&mut expected)).unwrap();
+        scanner.digests(&header, 1, start, 3, permissive.buffer(1).unwrap()).unwrap();
+        assert_eq!(permissive.buffer(1).unwrap().into_host().unwrap(), &expected);
+        assert!(scanner.rows.as_ref().unwrap().retry_host_inputs);
+        let mut strict = MetalCombiner::prepared_inputs(3).unwrap();
+        assert!(scanner.digests(&header, 1, start, 3, strict.buffer(1).unwrap()).is_err());
+    }
 
     #[test]
     #[ignore = "requires a Metal device"]

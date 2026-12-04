@@ -10,6 +10,7 @@ license.workspace = true
 cuda = []
 metal = ["dep:metal", "dep:objc", "dep:neb-sky"]
 metal-bench = ["metal"]
+metal-input-replay = ["metal"]
 
 [[bin]]
 name = "neb-miner-metal"
