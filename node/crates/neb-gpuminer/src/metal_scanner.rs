@@ -20,6 +20,8 @@ mod metal_ahead;
 #[path = "metal_indices.rs"]
 mod metal_indices;
 pub use metal_ahead::TessAhead;
+#[path = "metal_anchor.rs"]
+mod metal_anchor;
 #[path = "metal_screen.rs"]
 mod metal_screen;
 #[cfg(feature = "metal-bench")]
@@ -242,6 +244,12 @@ fn shared_buffer(device: &metal::DeviceRef, len: usize) -> Result<Buffer, String
     Ok(buffer)
 }
 
+fn valid_sorted_hits(hits: &[u32], start: u32, count: u32) -> bool {
+    hits.first().is_none_or(|&nonce| nonce >= start)
+        && hits.last().is_none_or(|&nonce| nonce - start < count)
+        && hits.windows(2).all(|pair| pair[0] < pair[1])
+}
+
 fn mapped_single_lookup(
     device: &Device,
     table: &Table<impl AsRef<[u8]> + Sync>,
@@ -322,6 +330,7 @@ fn turnover_tables(
 }
 
 struct Combos {
+    anchors: metal_anchor::AnchorRoute,
     split_diagonal: bool,
     global_pair_rate: Option<f64>,
     global_capacity_floor: u32,
@@ -456,6 +465,7 @@ struct PreloadedScreen {
     fresh_pairs: Pipeline,
 }
 pub struct MetalScanner {
+    allow_anchors: bool,
     recover_triples: bool,
     skip_unchanged: bool,
     pair_style: PairBuilder,
@@ -510,6 +520,7 @@ impl MetalScanner {
     pub fn for_slot(dataset: SharedDataset, slot: usize) -> Result<Self, String> {
         let mut scanner = Self::open(dataset)?;
         scanner.compact_tickets = slot == 1;
+        scanner.allow_anchors = slot == 0 && scanner.dataset.n() == 13_404 && is_m1_max(&scanner.device);
         if slot == 1 {
             scanner.pair_style = PairBuilder::TwoRows;
             // Submit TESS hits sooner on short jobs while retaining audits per screened nonce.
@@ -541,6 +552,7 @@ impl MetalScanner {
         let queue = device.new_command_queue();
         Ok(Self {
             device,
+            allow_anchors: false,
             recover_triples: false,
             skip_unchanged: false,
             pair_style: PairBuilder::DirectMaskedTwoRows,
@@ -1073,6 +1085,7 @@ impl MetalScanner {
             idle.powi(14) * (idle * idle + 16.0 * live * idle + 120.0 * live * live)
         });
         rows.combos = Some(Combos {
+            anchors: metal_anchor::AnchorRoute::Pending,
             // The two-word exit won in this Kepler density band; denser models favored four-word checks.
             split_diagonal: !self.compact_tickets && 3 * n >= rows.live.len() && 8 * n <= 3 * rows.live.len(),
             global_pair_rate,
@@ -1349,9 +1362,17 @@ impl Scanner for MetalScanner {
         let rows = self.rows.as_mut().unwrap();
         rows.combos.as_mut().unwrap().advance(&self.queue, &rows.buffer)?;
         self.screened_since_audit += u64::from(count);
-        if self.screened_since_audit >= 512 * u64::from(SCREEN_CAP) {
+        let audit_due = self.screened_since_audit >= 512 * u64::from(SCREEN_CAP);
+        if audit_due {
             self.screened_since_audit %= 512 * u64::from(SCREEN_CAP);
             self.audit_screen(model, header, start, count.min(16))?;
+        }
+        if self.allow_anchors
+            && !self.combined
+            && !self.recover_triples
+            && let Some((hits, evaluated)) = self.anchored_range(model, header, start, count, bound, audit_due)
+        {
+            return Ok((Cow::Owned(hits), evaluated));
         }
         let result = self.productive_range(header, start, count, bound)?;
         Ok((Cow::Borrowed(result.hits), result.evaluated))

@@ -6,7 +6,7 @@ use neb_pow::shares::combined_ticket;
 use objc::{msg_send, rc::autoreleasepool, sel, sel_impl};
 use std::ptr::NonNull;
 
-use super::{BLAKE3_SHADER, CHUNK_START, HASH_IV, shared_buffer};
+use super::{BLAKE3_SHADER, CHUNK_START, HASH_IV, shared_buffer, valid_sorted_hits};
 use crate::{BATCH, Combiner, DigestBuffer};
 
 const SLOTS: usize = 2;
@@ -414,7 +414,7 @@ impl MetalInputs {
 pub(super) fn checked_command(queue: &CommandQueue) -> Result<&metal::CommandBufferRef, String> {
     // SAFETY: commandBuffer returns an autoreleased MTLCommandBuffer or nil.
     let raw: *mut metal::MTLCommandBuffer = unsafe { msg_send![&**queue, commandBuffer] };
-    let ptr = NonNull::new(raw).ok_or("Metal could not create the combined command buffer")?;
+    let ptr = NonNull::new(raw).ok_or("Metal could not create the command buffer")?;
     // SAFETY: callers use this reference only inside their autorelease pool.
     Ok(unsafe { metal::CommandBufferRef::from_ptr(ptr.as_ptr()) })
 }
@@ -423,7 +423,7 @@ pub(super) fn checked_command(queue: &CommandQueue) -> Result<&metal::CommandBuf
 pub(super) fn checked_encoder(command: &metal::CommandBufferRef) -> Result<&metal::ComputeCommandEncoderRef, String> {
     // SAFETY: computeCommandEncoder returns an autoreleased encoder or nil.
     let raw: *mut metal::MTLComputeCommandEncoder = unsafe { msg_send![command, computeCommandEncoder] };
-    let ptr = NonNull::new(raw).ok_or("Metal could not create the combined compute encoder")?;
+    let ptr = NonNull::new(raw).ok_or("Metal could not create the compute encoder")?;
     // SAFETY: callers use this reference only inside their autorelease pool.
     Ok(unsafe { metal::ComputeCommandEncoderRef::from_ptr(ptr.as_ptr()) })
 }
@@ -595,10 +595,7 @@ impl MetalFinish {
             // thread can pass the bound, and the buffer has space for every nonce.
             let mut hits = unsafe { std::slice::from_raw_parts(self.hits.contents().cast(), found as usize) }.to_vec();
             hits.sort_unstable();
-            if hits.first().is_some_and(|&nonce| nonce < start)
-                || hits.last().is_some_and(|&nonce| nonce - start >= count)
-                || hits.windows(2).any(|pair| pair[0] == pair[1])
-            {
+            if !valid_sorted_hits(&hits, start, count) {
                 return Err("Metal combined finisher returned invalid nonces".into());
             }
             Ok(hits)
