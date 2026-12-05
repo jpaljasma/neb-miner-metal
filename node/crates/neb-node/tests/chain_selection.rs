@@ -22,6 +22,14 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
+fn retire_data_dir(dir: &Path) {
+    // The snapshot worker can still write to the original path after the node is dropped.
+    // Rename first so no new directory entry can appear while remove_dir_all walks it.
+    let retired = dir.with_extension("retired");
+    fs::rename(dir, &retired).unwrap();
+    fs::remove_dir_all(retired).unwrap();
+}
+
 fn test_network() -> NetworkParams {
     NetworkParams {
         name: "test",
@@ -168,7 +176,7 @@ fn a_longer_lighter_branch_does_not_replace_a_heavier_one() {
     }
     assert_eq!(node.tip_id(), blocks.last().unwrap().id());
     drop(node);
-    fs::remove_dir_all(&dir).unwrap();
+    retire_data_dir(&dir);
 }
 
 // A shorter branch with more cumulative work wins, and the choice is
@@ -214,7 +222,7 @@ fn a_shorter_heavier_branch_replaces_a_taller_lighter_one() {
     assert_eq!(node.height(), 12);
     assert_eq!(node.tip_id(), tip);
     drop(node);
-    fs::remove_dir_all(&dir).unwrap();
+    retire_data_dir(&dir);
 }
 
 // A stored block whose parent is not stored makes `Node::open` fail with `NodeError::Store`.

@@ -406,11 +406,10 @@ impl Screen {
     pub(super) fn anchor_pipelines(
         device: &metal::DeviceRef,
         rows: u32,
-        split: bool,
     ) -> Result<(ComputePipelineState, ComputePipelineState), String> {
         let tuning = PairTuning::production(false, rows);
         let library =
-            Self::compile_library(device, false, pair_mode(false), tuning, false, split, TicketStaging::Anchors)?;
+            Self::compile_library(device, false, pair_mode(false), tuning, false, true, TicketStaging::Anchors)?;
         Ok((
             Self::checked_pipeline(device, &library, "lookup_screen", tuning.threads)?,
             Self::checked_pipeline(device, &library, "finish_tickets", tuning.threads)?,
