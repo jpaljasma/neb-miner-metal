@@ -173,6 +173,13 @@ impl ComboRanks {
         Self::mapped_ids(&self.ids, self.live_count)
     }
 
+    pub(super) fn checked_live_ids(&self) -> Result<&[u32], String> {
+        if self.live_count as u64 > self.ids.length() / size_of::<u32>() as u64 {
+            return Err("short Metal live-row index".into());
+        }
+        Ok(self.live_ids())
+    }
+
     fn mapped_ids(ids: &Buffer, live_count: usize) -> &[u32] {
         // SAFETY: preparation initialized these IDs for read-only CPU and GPU access.
         unsafe { std::slice::from_raw_parts(ids.contents().cast::<u32>(), live_count) }
@@ -201,7 +208,7 @@ impl ComboRanks {
 
 // Finish three independent BLAKE3 columns on the host. Column 1 stops just
 // before message word 3 (the nonce) enters the second half of its G function.
-fn prepare_header(args: &mut ScreenArgs, header: &[u8; 76], columns: bool) {
+pub(super) fn prepare_header(args: &mut ScreenArgs, header: &[u8; 76], columns: bool) {
     let mut cv = HASH_IV;
     blake3::platform::Platform::detect().compress_in_place(
         &mut cv,
@@ -258,6 +265,13 @@ pub struct Screen {
     records: Buffer,
 }
 
+#[derive(Clone, Copy)]
+enum TicketStaging {
+    Direct,
+    Pairs,
+    Anchors,
+}
+
 struct GlobalScreen {
     selector: ComputePipelineState,
     split_selector: Option<ComputePipelineState>,
@@ -265,7 +279,7 @@ struct GlobalScreen {
     tickets: Buffer,
 }
 
-const GLOBAL_TICKET_BYTES: usize = 40;
+pub(super) const GLOBAL_TICKET_BYTES: usize = 40;
 // Covers an entire settled TESS batch, even if every nonce qualifies.
 // The Kepler path falls back if it would need more than 320 MiB of scratch.
 const MAX_GLOBAL_TICKETS: u32 = SETTLED_SCREEN_CAP / 2;
@@ -283,7 +297,7 @@ fn ticket_headroom(expected: u32) -> u32 {
     expected + expected / 10 + PROBE_CAP
 }
 
-fn productive_ticket_capacity(count: u32, rate: f64, floor: u32) -> u32 {
+pub(super) fn productive_ticket_capacity(count: u32, rate: f64, floor: u32) -> u32 {
     let expected = (rate * f64::from(count)).ceil() as u32;
     let capacity = ticket_headroom(expected).max(floor).min(count);
     if capacity <= MAX_GLOBAL_TICKETS { capacity } else { 0 }
@@ -328,7 +342,7 @@ impl Screen {
         recover: bool,
         split: bool,
     ) -> Result<ComputePipelineState, String> {
-        let lib = Self::compile_library(device, check, mask, tuning, recover, split, false)?;
+        let lib = Self::compile_library(device, check, mask, tuning, recover, split, TicketStaging::Direct)?;
         Self::checked_pipeline(device, &lib, "lookup_screen", tuning.threads)
     }
 
@@ -339,17 +353,18 @@ impl Screen {
         tuning: PairTuning,
         recover: bool,
         split: bool,
-        global: bool,
+        staging: TicketStaging,
     ) -> Result<metal::Library, String> {
         let src = format!(
             concat!(
-                "#define GLOBAL_TICKETS {}\n#define SPLIT_LAST {}\n#define DEFER_DIAGONALS {}\n#define CHECK_RECORDS {}\n",
+                "#define ANCHOR_THREE {}\n#define GLOBAL_TICKETS {}\n#define SPLIT_LAST {}\n#define DEFER_DIAGONALS {}\n#define CHECK_RECORDS {}\n",
                 "#define SCALAR_CHACHA {}\n#define PAIRS_ONLY {}\n",
                 "#define HEADER_COLUMNS {}\n#define HIGH_WORD {}\n#define GROUP_ARGS {}\n",
                 "#define RANK_QUADS {}\n#define COMPACT_TICKETS {}\n#define SCREEN_GROUP_THREADS {}\n",
                 "#define RANK_LAYOUT {}\n#define RECOVER_THREE {}\n#define SUPPORT_WORDS {}\n{}{}",
             ),
-            u8::from(global),
+            u8::from(matches!(staging, TicketStaging::Anchors)),
+            u8::from(!matches!(staging, TicketStaging::Direct)),
             u8::from(split),
             u8::from(tuning.deferred_diagonals),
             u8::from(check),
@@ -384,6 +399,24 @@ impl Screen {
         Ok(pipeline)
     }
 
+    pub(super) fn global_available(&self) -> bool {
+        !self.global_unavailable
+    }
+
+    pub(super) fn anchor_pipelines(
+        device: &metal::DeviceRef,
+        rows: u32,
+        split: bool,
+    ) -> Result<(ComputePipelineState, ComputePipelineState), String> {
+        let tuning = PairTuning::production(false, rows);
+        let library =
+            Self::compile_library(device, false, pair_mode(false), tuning, false, split, TicketStaging::Anchors)?;
+        Ok((
+            Self::checked_pipeline(device, &library, "lookup_screen", tuning.threads)?,
+            Self::checked_pipeline(device, &library, "finish_tickets", tuning.threads)?,
+        ))
+    }
+
     fn prepare_global(&mut self, device: &metal::DeviceRef, capacity: u32) -> Result<(), String> {
         let bytes = capacity as usize * GLOBAL_TICKET_BYTES;
         if let Some(global) = &mut self.global {
@@ -393,11 +426,11 @@ impl Screen {
         } else {
             let mode = pair_mode(false);
             let tuning = self.tuning;
-            let lib = Self::compile_library(device, false, mode, tuning, false, false, true)?;
+            let lib = Self::compile_library(device, false, mode, tuning, false, false, TicketStaging::Pairs)?;
             let selector = Self::checked_pipeline(device, &lib, "lookup_screen", tuning.threads)?;
             let finish = Self::checked_pipeline(device, &lib, "finish_tickets", tuning.threads)?;
             let split_selector = if self.allow_early_pair {
-                let lib = Self::compile_library(device, false, mode, tuning, false, true, true)?;
+                let lib = Self::compile_library(device, false, mode, tuning, false, true, TicketStaging::Pairs)?;
                 Some(Self::checked_pipeline(device, &lib, "lookup_screen", tuning.threads)?)
             } else {
                 None
@@ -709,8 +742,8 @@ impl Screen {
         #[cfg(feature = "metal-bench")]
         let mut gpu_s = 0.0;
         let dispatch = autoreleasepool(|| {
-            let cmd = queue.new_command_buffer();
-            let enc = cmd.new_compute_command_encoder();
+            let cmd = metal_combined::checked_command(queue)?;
+            let enc = metal_combined::checked_encoder(cmd)?;
             let pipeline = global.map_or(pipeline, |g| {
                 if tables.split_diagonal { g.split_selector.as_ref().unwrap_or(&g.selector) } else { &g.selector }
             });
@@ -738,7 +771,7 @@ impl Screen {
             enc.end_encoding();
             if let Some(global) = global {
                 // The tracked buffers carry stage one's candidates and count into the second encoder.
-                let finish = cmd.new_compute_command_encoder();
+                let finish = metal_combined::checked_encoder(cmd)?;
                 finish.set_compute_pipeline_state(&global.finish);
                 if let Some(buffer) = mapped {
                     finish.set_buffer(0, Some(buffer), 0);

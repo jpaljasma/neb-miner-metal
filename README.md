@@ -36,6 +36,8 @@ The CPU also writes the model’s dense factors straight into the GPU-visible ta
 
 ## Two-pass Metal benchmark on M1 Max
 
+For single-model Kepler jobs with **1.5%–1.7% two-row eligibility**, the M1 Max can recover additional verified tickets from three live rows after the pair table qualifies. On the block 23,760 replay, 64 selected rows recovered **11 extra verified shares** across two warmed headers. The two setup-inclusive worker comparisons averaged **+0.23%**; the sustained scanner was **2.51% slower** (90% CI −3.88% to −1.30%). [Three-row measurements and method](pow/bench/results/2026-12-04-kepler-three-row/README.md)
+
 The 32-core M1 Max crossed **100 MH/s on Kepler** and **500 MH/s on TESS** over complete nonce ranges. One GPU dispatch selects tickets and writes them into unified memory. A second dispatch hashes them together. The CPU still verifies every share.
 
 | Fresh trained job | Previous release | Two-pass average | Five-second peak | Measured time |

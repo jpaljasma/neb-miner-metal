@@ -21,6 +21,15 @@ inline uint triple_index(uint c) { return c*(c+1)*(c+2)/6; }
 // The reference and three-row paths need the complete ChaCha block in its original order.
 #define DEFER_PAIR (DEFER_DIAGONALS && RANK_LAYOUT && PAIRS_ONLY && SCALAR_CHACHA && !CHECK_RECORDS && !RECOVER_THREE)
 
+#if ANCHOR_THREE
+#if !DEFER_PAIR || !GLOBAL_TICKETS || RANK_LAYOUT != 1
+#error Anchor triples require deferred global tickets with 32-bit rank tags.
+#endif
+constant uint anchor_rank_mask = 0xffffu;
+constant uint anchor_ordinal_mask = 63u;
+constant uint anchor_entry_mask = 0xffffffu;
+#endif
+
 #if RANK_LAYOUT == 2
 typedef ushort RankWord;
 constant uint live_tag = 1u << 15;
@@ -56,6 +65,11 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
                           #if GLOBAL_TICKETS
                           device GlobalTicket *tickets [[buffer(9)]],
                           constant uint &ticket_capacity [[buffer(10)]],
+                          #endif
+                          #if ANCHOR_THREE
+                          device const uint *anchors [[buffer(11)]],
+                          device const uint *masks [[buffer(13)]],
+                          constant uint &pair_capacity [[buffer(14)]],
                           #endif
                           uint i [[thread_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]],
@@ -107,8 +121,8 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
     #endif
     uint live=0, row=0, ids[3]={};
     #if RANK_LAYOUT && PAIRS_ONLY
-    // Idle rows contribute zero. Below three tags, the low bits hold the sum of
-    // at most two ranks; subtracting the largest also handles a repeated row.
+    // Idle rows contribute zero. The low bits sum the ranks of eligible rows.
+    // Subtracting the largest tag's rank also handles repeated rows.
     uint rank_sum=0, largest=0;
     #pragma clang loop unroll(full)
     for(uint j=0;j<4;j++) {
@@ -145,12 +159,39 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
         largest=max(largest,max(max(tagged.x,tagged.y),max(tagged.z,tagged.w)));
         #endif
     }
+    #if ANCHOR_THREE
+    // Regular rows contribute four units and anchors contribute three. The
+    // rank and ordinal sums of up to three tags fit below one unit. Only a
+    // triple with one anchor has eleven units. The two regular tags are larger
+    // than the anchor tag, so the largest gives the pair's higher rank.
+    uint units = rank_sum / (live_tag / 4u);
+    uint high = largest & anchor_rank_mask;
+    uint rank_total = rank_sum & anchor_rank_mask;
+    uint triple_address = 0;
+    if (units == 11u) {
+        uint ordinal = (rank_sum >> 16) & anchor_ordinal_mask;
+        uint anchor = anchors[ordinal];
+        uint low = rank_total - high - anchor;
+        live = (masks[high] & masks[low] & masks[anchor]) == 0u ? 3u : 4u;
+        triple_address = (ordinal << 24) | (triangular_index(high) + low);
+    } else if (units >= 9u) {
+        live = 4u;
+    } else {
+        live = (units + 3u) / 4u;
+        if (live == 1u) row = live_rows[high];
+        if (live == 2u) {
+            ids[1] = high;
+            ids[0] = rank_total - high;
+        }
+    }
+    #else
     live=rank_sum/live_tag;
     if(live==1) row=live_rows[largest-live_tag];
     if(live==2) {
         ids[1]=largest-live_tag;
         ids[0]=(rank_sum & (live_tag-1u))-ids[1];
     }
+    #endif
     #elif RANK_QUADS && PAIRS_ONLY
     ids[0]=0xffffffffu;
     #pragma clang loop unroll(full)
@@ -236,6 +277,25 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
         }
     }
     #endif
+    #if ANCHOR_THREE
+    // Each queue is bounded by its physical region even when its counter
+    // exceeds capacity. The primary queue grows from the start, the triple
+    // queue from the end.
+    uint triple_vote = uint(static_cast<simd_vote::vote_t>(simd_ballot(live == 3u)));
+    if (triple_vote) {
+        uint first = 0;
+        if (lane == 0) {
+            first = atomic_fetch_add_explicit(counts + 2, popcount(triple_vote), memory_order_relaxed);
+        }
+        first = simd_broadcast_first(first);
+        uint offset = first + popcount(triple_vote & ((1u << lane) - 1u));
+        if (live == 3u && offset < ticket_capacity - pair_capacity) {
+            tickets[ticket_capacity - offset - 1u] = {
+                packed_uint4(key.lo), packed_uint4(key.hi), nonce, triple_address
+            };
+        }
+    }
+    #endif
     #if DEFER_PAIR
     uint vote=uint(static_cast<simd_vote::vote_t>(simd_ballot(eligible)));
     uint evaluated=popcount(vote);
@@ -248,7 +308,12 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
     if(lane==0) base=atomic_fetch_add_explicit(counts,evaluated,memory_order_relaxed);
     base=simd_broadcast_first(base);
     uint index=base+popcount(vote & ((1u<<lane)-1u));
-    if(eligible && index<ticket_capacity) {
+    #if ANCHOR_THREE
+    uint capacity = pair_capacity;
+    #else
+    uint capacity = ticket_capacity;
+    #endif
+    if(eligible && index<capacity) {
         uint address=live<2 ? uint(digest-single) : (uint(digest-combos)|0x80000000u);
         tickets[index]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,address};
     }
@@ -329,12 +394,66 @@ kernel void finish_tickets(constant const uint *args [[buffer(0)]],
                            device atomic_uint *counts [[buffer(4)]],
                            device uint *hits [[buffer(5)]],
                            device const GlobalTicket *tickets [[buffer(9)]],
+                           #if ANCHOR_THREE
+                           device const uint *live_rows [[buffer(7)]],
+                           constant uint &ticket_capacity [[buffer(10)]],
+                           device const uint *anchors [[buffer(11)]],
+                           device const char *tail [[buffer(12)]],
+                           constant uint &pair_capacity [[buffer(14)]],
+                           #endif
                            uint i [[thread_position_in_grid]]) {
+    #if ANCHOR_THREE
+    if (i >= ticket_capacity) return;
+    bool triple = i >= pair_capacity;
+    if (triple) {
+        if (ticket_capacity - i > atomic_load_explicit(counts + 2, memory_order_relaxed)) return;
+    } else if (i >= atomic_load_explicit(counts, memory_order_relaxed)) {
+        return;
+    }
+    #else
     if(i>=atomic_load_explicit(counts,memory_order_relaxed)) return;
+    #endif
     GlobalTicket item=tickets[i];
-    device const uint *digest=(item.digest_word>>31 ? combos : single)+(item.digest_word&0x7fffffffu);
     uint block[16];
-    for(uint j=0;j<8;j++) block[j]=digest[j];
+    #if ANCHOR_THREE
+    if (triple) {
+        uint entry = item.digest_word & anchor_entry_mask;
+        uint b = uint((sqrt(float(8u * entry + 1u)) - 1.0f) * 0.5f);
+        while (triangular_index(b) > entry) --b;
+        while (triangular_index(b + 1u) <= entry) ++b;
+        uint a = entry - triangular_index(b);
+        uint c = anchors[(item.digest_word >> 24) & anchor_ordinal_mask];
+        uint ac = triangular_index(max(a, c)) + min(a, c);
+        uint bc = triangular_index(max(b, c)) + min(b, c);
+        uint sa = 9u * (live_rows[a] + 1u) + 1u;
+        uint sb = 9u * (live_rows[b] + 1u) + 1u;
+        uint sc = 9u * (live_rows[c] + 1u) + 1u;
+        for (uint j = 0; j < 8; ++j) {
+            // Layers 1-4 have zero anchor gradients. In layer 5 no output
+            // is active in all three rows, so each weight has at most two
+            // contributions. The pair/single inclusion-exclusion is exact.
+            uint v = combos[8u * entry + j] + combos[8u * ac + j] + combos[8u * bc + j]
+                + single[1u + j] - single[sa + j] - single[sb + j] - single[sc + j];
+            for (uint f = j; f < 64; f += 8) {
+                // Layer 6 products are signed four-bit factors multiplied
+                // together. The three products fit within the gradient clip.
+                // Correct the inclusion-exclusion to fold all three at once.
+                int ga = tail[64u * a + f];
+                int gb = tail[64u * b + f];
+                int gc = tail[64u * c + f];
+                uint salt = 7919u * 6u + f;
+                v += (uint(ga + gb + gc) ^ salt) - (uint(ga + gb) ^ salt);
+                v += (uint(ga) ^ salt) + (uint(gb) ^ salt) + (uint(gc) ^ salt)
+                    - (uint(ga + gc) ^ salt) - (uint(gb + gc) ^ salt) - salt;
+            }
+            block[j] = v;
+        }
+    } else
+    #endif
+    {
+        device const uint *digest=(item.digest_word>>31 ? combos : single)+(item.digest_word&0x7fffffffu);
+        for(uint j=0;j<8;j++) block[j]=digest[j];
+    }
     for(uint j=0;j<4;j++) {block[8+j]=item.key_lo[j];block[12+j]=item.key_hi[j];}
     Hash ticket=compress({iv_lo,iv_hi},block,64,11,args);
     for(int j=7;j>=0;j--) {
