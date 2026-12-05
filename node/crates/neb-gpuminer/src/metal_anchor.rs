@@ -142,7 +142,7 @@ impl AnchorScreen {
         // mapping remains immutable through construction.
         let packed = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>(), bytes) };
         let c = Classification::build(packed, n, ids)?;
-        let (select, finish) = Screen::anchor_pipelines(device, n as u32, combos.split_diagonal)?;
+        let (select, finish) = Screen::anchor_pipelines(device, n as u32)?;
         Ok(Self {
             select,
             finish,

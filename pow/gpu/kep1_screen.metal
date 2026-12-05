@@ -281,36 +281,31 @@ kernel void lookup_screen(constant const uint *input_args [[buffer(0)]],
     // Each queue is bounded by its physical region even when its counter
     // exceeds capacity. The primary queue grows from the start, the triple
     // queue from the end.
-    uint triple_vote = uint(static_cast<simd_vote::vote_t>(simd_ballot(live == 3u)));
-    if (triple_vote) {
-        uint first = 0;
-        if (lane == 0) {
-            first = atomic_fetch_add_explicit(counts + 2, popcount(triple_vote), memory_order_relaxed);
-        }
-        first = simd_broadcast_first(first);
-        uint offset = first + popcount(triple_vote & ((1u << lane) - 1u));
-        if (live == 3u && offset < ticket_capacity - pair_capacity) {
+    if (live == 3u) {
+        uint offset = atomic_fetch_add_explicit(counts + 2, 1u, memory_order_relaxed);
+        if (offset < ticket_capacity - pair_capacity) {
             tickets[ticket_capacity - offset - 1u] = {
                 packed_uint4(key.lo), packed_uint4(key.hi), nonce, triple_address
             };
         }
     }
-    #endif
-    #if DEFER_PAIR
+    #elif DEFER_PAIR
     uint vote=uint(static_cast<simd_vote::vote_t>(simd_ballot(eligible)));
     uint evaluated=popcount(vote);
     #else
     uint evaluated=simd_sum(uint(eligible));
     #endif
     #if GLOBAL_TICKETS
+    #if ANCHOR_THREE
+    if (!eligible) return;
+    uint index = atomic_fetch_add_explicit(counts, 1u, memory_order_relaxed);
+    uint capacity = pair_capacity;
+    #else
     if(!evaluated) return;
     uint base=0;
     if(lane==0) base=atomic_fetch_add_explicit(counts,evaluated,memory_order_relaxed);
     base=simd_broadcast_first(base);
     uint index=base+popcount(vote & ((1u<<lane)-1u));
-    #if ANCHOR_THREE
-    uint capacity = pair_capacity;
-    #else
     uint capacity = ticket_capacity;
     #endif
     if(eligible && index<capacity) {
