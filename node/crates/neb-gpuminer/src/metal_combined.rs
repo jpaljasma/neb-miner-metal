@@ -227,6 +227,9 @@ impl Combiner for MetalCombiner {
                         }
                         Err(error) if *allow_fallback => {
                             eprintln!("neb-miner-metal: combined finisher failed, using the CPU: {error}");
+                            // The deferred digests of this batch are still queued behind the command
+                            // that failed. They must end before the CPU reads the digest buffers.
+                            gpu.drain()?;
                             *finish = None;
                         }
                         Err(error) => return Err(error),
@@ -287,12 +290,32 @@ impl InputRange {
 
 pub(super) struct MetalInputs {
     keys: Buffer,
+    // One queue with the finisher, so every command of a batch runs in submission order and one wait
+    // at the finisher drains the whole batch (as the CUDA worker's chunk of launches does).
+    queue: CommandQueue,
     pipeline: ComputePipelineState,
     current: Option<InputRange>,
     prepared_finish: ComputePipelineState,
     finish_threads: u64,
     announced: bool,
+    // Committed input and digest commands whose status the next batch checks.
+    deferred: Vec<metal::CommandBuffer>,
     pub(super) allow_fallback: bool,
+}
+
+impl MetalInputs {
+    /// Completion of the commands this batch structure left unsynchronized. Called before the next
+    /// batch writes shared Metal buffers: normally they finished long ago behind the finisher's wait,
+    /// and a status other than completed still reaches the host-input fallback.
+    fn check_deferred(&mut self) -> Result<(), String> {
+        for command in self.deferred.drain(..) {
+            command.wait_until_completed();
+            if command.status() != MTLCommandBufferStatus::Completed {
+                return Err(format!("Metal combined batch failed: {:?}", command.status()));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn header_args(header: &[u8; 80], start: u32, count: u32) -> [u32; 13] {
@@ -315,7 +338,8 @@ fn header_args(header: &[u8; 80], start: u32, count: u32) -> [u32; 13] {
 }
 
 impl MetalInputs {
-    fn new(device: &metal::DeviceRef, capacity: u32, allow_fallback: bool) -> Result<Self, String> {
+    fn new(queue: &CommandQueue, capacity: u32, allow_fallback: bool) -> Result<Self, String> {
+        let device = queue.device();
         let source = ["#define PREPARED_KEYS 1\n", BLAKE3_SHADER, FINISH_SHADER, INPUT_SHADER].concat();
         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
         let finish = library.get_function("finish_combined", None)?;
@@ -330,11 +354,13 @@ impl MetalInputs {
         }
         Ok(Self {
             keys: shared_buffer(device, capacity as usize * 32)?,
+            queue: queue.clone(),
             pipeline,
             current: None,
             prepared_finish,
             finish_threads,
             announced: false,
+            deferred: Vec::new(),
             allow_fallback,
         })
     }
@@ -347,6 +373,8 @@ impl MetalInputs {
         count: u32,
         output: &Buffer,
     ) -> Result<(), String> {
+        // A deferred command of the previous batch may still read the buffers written here.
+        self.check_deferred()?;
         let model = scanner.rows.as_ref().ok_or("upload a model before scanning")?;
         let live = if scanner.host_mask & 8 != 0 {
             // The incumbent CPU path already retains its live row flags. Map them once on the
@@ -372,8 +400,8 @@ impl MetalInputs {
         args[15] = u32::from(self.current.as_ref() == Some(&job));
         args[16] = u32::from(live.is_some());
         self.current = None;
-        autoreleasepool(|| {
-            let cmd = checked_command(&scanner.queue)?;
+        let command = autoreleasepool(|| -> Result<metal::CommandBuffer, String> {
+            let cmd = checked_command(&self.queue)?;
             let prepare = checked_encoder(cmd)?;
             prepare.set_compute_pipeline_state(&self.pipeline);
             prepare.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
@@ -394,17 +422,17 @@ impl MetalInputs {
             digest.dispatch_thread_groups(MTLSize::new(u64::from(count), 1, 1), MTLSize::new(scanner.width, 1, 1));
             digest.end_encoding();
             cmd.commit();
-            cmd.wait_until_completed();
-            if cmd.status() != MTLCommandBufferStatus::Completed {
-                return Err(format!("Metal combined indices or digest failed: {:?}", cmd.status()));
-            }
-            self.current = Some(job);
-            if !self.announced {
-                eprintln!("neb-miner-metal: combined digest inputs use Metal");
-                self.announced = true;
-            }
-            Ok(())
-        })
+            // No wait here: the other slot's work and the ticket finisher follow on this queue, and
+            // the finisher's one wait covers the batch. `check_deferred` reports the status next time.
+            Ok(cmd.to_owned())
+        })?;
+        self.deferred.push(command);
+        self.current = Some(job);
+        if !self.announced {
+            eprintln!("neb-miner-metal: combined digest inputs use Metal");
+            self.announced = true;
+        }
+        Ok(())
     }
 }
 
@@ -482,7 +510,8 @@ impl MetalFinish {
             return Ok(());
         }
         if enabled && self.inputs.is_none() {
-            match autoreleasepool(|| MetalInputs::new(self.queue.device(), capacity, allow_fallback)) {
+            let queue = self.queue.clone();
+            match autoreleasepool(|| MetalInputs::new(&queue, capacity, allow_fallback)) {
                 Ok(inputs) => self.inputs = Some(inputs),
                 Err(error) if allow_fallback => {
                     eprintln!("Metal combined input setup failed, using host inputs: {error}")
@@ -523,6 +552,21 @@ impl MetalFinish {
             }
         }
         Ok(())
+    }
+
+    /// One empty submission on this queue, so every command submitted before it has reached a terminal
+    /// state. The batch already waits at `dispatch`; this only covers a submission that never waited.
+    fn drain(&self) -> Result<(), String> {
+        autoreleasepool(|| {
+            let command = checked_command(&self.queue)?;
+            command.commit();
+            command.wait_until_completed();
+            let status = command.status();
+            if status != MTLCommandBufferStatus::Completed {
+                return Err(format!("Metal combined queue failed: {status:?}"));
+            }
+            Ok(())
+        })
     }
 
     fn run(

@@ -242,9 +242,17 @@ class PoolJob:
 def legacy_job(params, difficulty):
     if not isinstance(params, (list, tuple)) or len(params) != 15 or difficulty is None:
         raise ValueError("incomplete positional NEB job")
-    job_id, parent, prefix, suffix, branch, version, bits, timestamp, clean, height, digest, slot, count, root, end = params
+    job_id, parent, prefix, suffix, branch, version, bits, timestamp, clean, height, weights, slots, count, root, end = params
     if u32(height) >= MAINNET_COMBINED_FROM:
-        raise Reconnect("positional Suprnova job lacks the required combined model set")
+        # Since activation the same two positions hold the whole combined set: a list of weights
+        # hashes and the dataset slots they belong to. The ticket takes one ChaCha8 stream per
+        # slot in this order, so the pair must arrive with slot 0 first.
+        if not isinstance(weights, list) or slots != [0, 1]:
+            raise Reconnect("positional Suprnova job lacks the required combined model set")
+        models = tuple(map(model_ref, slots, weights))
+    else:
+        # Before activation a positional job names one model: its hash and its slot.
+        models = (model_ref(slots, weights),)
     bits, start, end = (u32(int(x, 16)) for x in (bits, timestamp, end))
     target = (bits & 0xffffff) << (bits >> 24)
     scaled = round(difficulty * 1_000_000)
@@ -252,7 +260,7 @@ def legacy_job(params, difficulty):
         raise ValueError("invalid difficulty or branch length")
     return PoolJob(job_id, hash_bytes(parent), bytes.fromhex(prefix), bytes.fromhex(suffix),
                    tuple(map(hash_bytes, branch)), u32(int(version, 16)), bits, start, u32(end - start), bool(clean),
-                   height, (model_ref(slot, digest),), u32(int(count, 16)), hash_bytes(root), end,
+                   height, models, u32(int(count, 16)), hash_bytes(root), end,
                    target, U256_MAX * 1_000_000 // scaled, difficulty, timestamp)
 
 

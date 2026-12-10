@@ -197,9 +197,27 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.to_worker.sent.get(), 1)  # model
         await asyncio.wait_for(self.to_worker.sent.get(), 1)  # job
 
-    def notify(self, job_id, clean, height=12):
+    def notify(self, job_id, clean, height=12, weights="ab"*32, slots=0):
         self.send(method="mining.notify", params=[job_id, "01"*32, "", "", [], "00000001",
-            "dd800000", "00000001", clean, height, "ab"*32, 0, "00000001", "02"*32, "00000060"])
+            "dd800000", "00000001", clean, height, weights, slots, "00000001", "02"*32, "00000060"])
+
+    async def positional_models(self):
+        """A positional session holding both mainnet models, as Suprnova sends them after activation."""
+        self.send(id=1, result=[[], "12"*8, 8], error=None)
+        self.assertEqual((await self.recv_pool())["params"][0], self.login)
+        self.send(id=2, result=True, error=None)
+        self.send(method="mining.set_difficulty", params=[1000000])
+        self.send(method="mining.set_model", params=["ab"*32, 0, "A"*17334+"=="])
+        self.send(method="mining.set_model", params=["cd"*32, 1, "B"*17334+"=="])
+
+    @staticmethod
+    def split_frames(packet):
+        chunks = []
+        while packet:
+            size, = struct.unpack_from("<I", packet)
+            chunks.append(packet[4:4 + size])
+            packet = packet[4 + size:]
+        return chunks
 
     async def official_subscribe(self):
         self.assertEqual(self.subscribe_request["params"], list(pools.SUBSCRIBE_PARAMS))
@@ -293,6 +311,32 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(bridge.Reconnect, "required combined model set"):
             await self.task
         self.assertTrue(self.to_pool.sent.empty())
+        self.assertTrue(self.to_worker.sent.empty())
+
+    async def test_positional_combined_job_after_activation_hands_the_worker_both_models(self):
+        await self.positional_models()
+        height = bridge.MAINNET_COMBINED_FROM + 1
+        self.notify("combined", True, height, weights=["ab"*32, "cd"*32], slots=[0, 1])
+        chunks = self.split_frames(await asyncio.wait_for(self.to_worker.sent.get(), 1))
+        self.assertEqual([c[0] for c in chunks], [7, 7, 2], "both models precede one job frame")
+        for index, digest in enumerate(("ab"*32, "cd"*32)):
+            self.assertEqual(chunks[index][:34], bytes([7, index]) + bytes.fromhex(digest))
+            self.assertEqual(len(chunks[index]), 34 + 13000)
+        self.assertEqual(chunks[2][-8:-4], struct.pack("<I", height), "the job names the fork height")
+        self.assertEqual([r["slot"] for e, r in self.events.events if e == "job"], [bridge.COMBINED_SLOT])
+        self.assertTrue(self.hints.sent.empty(), "a combined job needs no separate TESS prime")
+        self.hit(1, 9)
+        share = await self.recv_pool()
+        self.assertEqual(share["params"][1], "combined")
+        self.send(id=share["id"], result=True)
+        self.assertEqual([r["slot"] for e, r in self.events.events if e == "submitted"], [bridge.COMBINED_SLOT])
+
+    async def test_positional_combined_job_with_reversed_slots_reconnects(self):
+        # The ticket hashes one digest per slot in this order, so an unnormalised pair is refused.
+        await self.positional_models()
+        self.notify("reversed", True, bridge.MAINNET_COMBINED_FROM + 1, weights=["cd"*32, "ab"*32], slots=[1, 0])
+        with self.assertRaisesRegex(bridge.Reconnect, "required combined model set"):
+            await self.task
         self.assertTrue(self.to_worker.sent.empty())
 
     async def test_unknown_weights_cannot_fill_a_combined_job(self):
