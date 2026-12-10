@@ -192,12 +192,16 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(auth["params"][0] == self.login, "payout worker changed")
         self.send(method="mining.set_difficulty", params=[1000000])
         self.send(method="mining.set_model", params=["ab"*32, 0, "A"*17334+"=="])
+        self.send(method="mining.set_model", params=["cd"*32, 1, "B"*17334+"=="])
         self.notify("first", True)
         self.send(id=2, result=True, error=None)
-        await asyncio.wait_for(self.to_worker.sent.get(), 1)  # model
-        await asyncio.wait_for(self.to_worker.sent.get(), 1)  # job
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)  # both models with the job
 
-    def notify(self, job_id, clean, height=12, weights="ab"*32, slots=0):
+    def notify(self, job_id, clean, height=None, weights=None, slots=None):
+        if height is None:
+            height = bridge.MAINNET_COMBINED_FROM + 1
+        if weights is None:
+            weights, slots = ["ab"*32, "cd"*32], [0, 1]
         self.send(method="mining.notify", params=[job_id, "01"*32, "", "", [], "00000001",
             "dd800000", "00000001", clean, height, weights, slots, "00000001", "02"*32, "00000060"])
 
@@ -292,23 +296,30 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.to_pool.sent.empty())
         self.assertTrue(self.hints.sent.empty())
 
-    async def test_official_pre_activation_object_uses_a_single_model(self):
+    async def test_official_pre_activation_object_job_reconnects(self):
         await self.official_subscribe()
         self.object_models()
         job = self.object_fields("pre-fork", height=bridge.MAINNET_COMBINED_FROM-1, slot=1, weights_hash="cd"*32)
         del job["slots"], job["weights_hashes"]
         self.send(method="mining.notify", params=[job])
-        model = await asyncio.wait_for(self.to_worker.sent.get(), 1)
-        self.assertEqual(model[4:38], bytes([7, 1]) + bytes.fromhex("cd"*32))
-        native_job = await asyncio.wait_for(self.to_worker.sent.get(), 1)
-        self.assertEqual(native_job[4], 2)
-        self.assertEqual([r["slot"] for e, r in self.events.events if e == "job"], [1])
+        with self.assertRaisesRegex(bridge.Reconnect, "predates combined activation"):
+            await self.task
+        self.assertTrue(self.to_worker.sent.empty(), "a refused job never reaches the worker")
+        self.assertTrue(self.hints.sent.empty())
 
     async def test_positional_job_at_activation_disconnects_without_reusing_work(self):
         await self.job()
-        self.notify("at-fork", True, bridge.MAINNET_COMBINED_FROM)
+        self.notify("at-fork", True, bridge.MAINNET_COMBINED_FROM, weights="ab"*32, slots=0)
         self.hit(1, 9)
         with self.assertRaisesRegex(bridge.Reconnect, "required combined model set"):
+            await self.task
+        self.assertTrue(self.to_pool.sent.empty())
+        self.assertTrue(self.to_worker.sent.empty())
+
+    async def test_positional_job_below_activation_disconnects_without_reusing_work(self):
+        await self.positional_models()
+        self.notify("pre-fork", True, bridge.MAINNET_COMBINED_FROM - 1, weights="ab"*32, slots=0)
+        with self.assertRaisesRegex(bridge.Reconnect, "predates combined activation"):
             await self.task
         self.assertTrue(self.to_pool.sent.empty())
         self.assertTrue(self.to_worker.sent.empty())
@@ -465,23 +476,6 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d["request"] for d in unknown], [req["id"]])
         self.assertFalse(self.events.slots)
 
-    async def test_early_tess_model_is_advisory_until_matching_job(self):
-        await self.job()
-        key = "cd"*32
-        self.send(method="mining.set_model", params=[key, 1, "A"*17334+"=="])
-        hint = await asyncio.wait_for(self.hints.sent.get(), 1)
-        self.assertEqual(hint, bytes.fromhex(key) + bytes(13000))
-        self.assertTrue(self.to_worker.sent.empty())
-        # A later announcement must not displace a job's still-cached weights.
-        self.send(method="mining.set_model", params=["ef"*32, 1, "A"*17334+"=="])
-        self.send(method="mining.notify", params=["next", "01"*32, "", "", [], "00000001",
-                  "dd800000", "00000001", True, 13, key, 1, "00000001", "02"*32, "00000060"])
-        model = await asyncio.wait_for(self.to_worker.sent.get(), 1)
-        self.assertEqual(model[4:38], bytes([7, 1]) + bytes.fromhex(key))
-        await asyncio.wait_for(self.to_worker.sent.get(), 1)
-        await asyncio.sleep(.12)
-        self.assertTrue(self.hints.sent.empty())
-
     async def test_silent_pool_releases_unacknowledged_share(self):
         with patch.object(bridge,"ACK_TIMEOUT_S",0.02):
             await self.job()
@@ -490,32 +484,6 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(bridge.Reconnect,"acknowledgement timeout"):
                 await asyncio.wait_for(self.task, 1)
         self.assertEqual(sum(e=="unconfirmed" for e,_ in self.events.events),1)
-
-    async def test_logged_tess_submission_records_private_nonce_after_socket_write(self):
-        await self.job()
-        self.hit(1, 3)
-        await self.recv_pool()
-        kepler = next(d for e, d in self.events.events if e == "submitted")
-        self.assertNotIn("nonce", kepler)
-        self.assertNotIn("queued_epoch_us", kepler)
-
-        key = "cd"*32
-        self.send(method="mining.set_model", params=[key, 1, "A"*17334+"=="])
-        self.send(method="mining.notify", params=["tess", "01"*32, "", "", [], "00000001",
-                  "dd800000", "00000001", True, 13, key, 1, "00000001", "02"*32, "00000060"])
-        await asyncio.wait_for(self.to_worker.sent.get(), 1)
-        await asyncio.wait_for(self.to_worker.sent.get(), 1)
-
-        def queue_timestamp():
-            self.assertEqual(self.to_pool.sent.qsize(), 1)
-            return 123_456_789_000
-
-        with patch.object(bridge.time, "time_ns", side_effect=queue_timestamp):
-            self.hit(2, 17)
-            submission = await self.recv_pool()
-        self.assertEqual(submission["params"][-1], "00000011")
-        tess = next(d for e, d in self.events.events if e == "submitted" and d["slot"] == 1)
-        self.assertEqual((tess["sequence"], tess["nonce"], tess["queued_epoch_us"]), (2, 17, 123_456_789))
 
     async def test_blocked_socket_write_times_out_and_pending_share_is_unconfirmed(self):
         await self.job()
@@ -550,7 +518,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.hit(3, 8)
         c = await self.recv_pool()
         self.assertEqual(c["params"][1], "clean")
-        self.assertEqual(self.events.slots[0], 1)
+        self.assertEqual(self.events.slots[bridge.COMBINED_SLOT], 1)
         self.assertEqual([d["code"] for e,d in self.events.events if e=="rejected"], [21])
         self.assertIn("stale_local_hit", [e for e,_ in self.events.events])
 
@@ -585,7 +553,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.send(id=sent["id"], result=True)
         self.notify("second", True)
         await asyncio.wait_for(self.to_worker.sent.get(), 1)
-        self.assertEqual(self.events.slots[0], 1)
+        self.assertEqual(self.events.slots[bridge.COMBINED_SLOT], 1)
         self.hit(1, 72)
         self.hit(2, 73)
         release.set()
@@ -671,7 +639,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.send(id=current["id"], result=True)
         self.notify("next", False)
         await asyncio.wait_for(self.to_worker.sent.get(), 1)
-        self.assertEqual(self.events.slots[0], 2)
+        self.assertEqual(self.events.slots[bridge.COMBINED_SLOT], 2)
         rejected = [r for name, r in self.events.events if name == "rejected"]
         self.assertEqual([(r["code"], r["difficulty"], r["current_job_difficulty"]) for r in rejected],
                          [(23, "1000000", "2000000")])
@@ -689,7 +657,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.events.remaining = lambda: 0
         self.send(id=r["id"], result=True)
         await asyncio.wait_for(self.task, 2)
-        self.assertEqual(self.events.slots[0], 1)
+        self.assertEqual(self.events.slots[bridge.COMBINED_SLOT], 1)
         self.assertNotIn("unconfirmed", [e for e,_ in self.events.events])
 
 
