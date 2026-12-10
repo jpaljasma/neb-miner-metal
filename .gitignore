@@ -11,3 +11,20 @@ __pycache__/
 *.exp
 *.lib
 science/kbonus/data/
+
+# Finder, macOS and Windows metadata
+.DS_Store
+._*
+.AppleDouble
+.AppleDB
+.LSOverride
+.Spotlight-V100
+.Trashes
+.fseventsd
+.TemporaryItems
+.DocumentRevisions-V100
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+Thumbs.db
+ehthumbs.db
+desktop.ini
