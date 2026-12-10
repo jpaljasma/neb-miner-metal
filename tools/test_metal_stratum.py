@@ -239,7 +239,7 @@ class PoolJob:
         return frame(2, payload)
 
 
-def legacy_job(params, difficulty):
+def positional_job(params, difficulty, allow_pre_activation):
     if not isinstance(params, (list, tuple)) or len(params) != 15 or difficulty is None:
         raise ValueError("incomplete positional NEB job")
     job_id, parent, prefix, suffix, branch, version, bits, timestamp, clean, height, weights, slots, count, root, end = params
@@ -250,9 +250,12 @@ def legacy_job(params, difficulty):
         if not isinstance(weights, list) or slots != [0, 1]:
             raise Reconnect("positional Suprnova job lacks the required combined model set")
         models = tuple(map(model_ref, slots, weights))
-    else:
-        # Before activation a positional job names one model: its hash and its slot.
+    elif allow_pre_activation:
+        # Offline replays of captured work still feed single-model templates from below
+        # activation; a live pool cannot send one to a chain past the hard fork.
         models = (model_ref(slots, weights),)
+    else:
+        raise Reconnect("positional Suprnova job predates combined activation")
     bits, start, end = (u32(int(x, 16)) for x in (bits, timestamp, end))
     target = (bits & 0xffffff) << (bits >> 24)
     scaled = round(difficulty * 1_000_000)
@@ -264,21 +267,23 @@ def legacy_job(params, difficulty):
                    target, U256_MAX * 1_000_000 // scaled, difficulty, timestamp)
 
 
+def legacy_job(params, difficulty):
+    """Parse a live positional Suprnova job: the combined model set, at or above activation."""
+    return positional_job(params, difficulty, allow_pre_activation=False)
+
+
 def object_job(params, pool_target):
     if (not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], dict)
             or pool_target is None):
         raise ValueError("incomplete neb-pool/1 job")
     job = params[0]
     height = u32(job["height"])
-    if height >= MAINNET_COMBINED_FROM:
-        if ("slot" in job or "weights_hash" in job or job.get("slots") != [0, 1]
-                or not isinstance(job.get("weights_hashes"), list) or len(job["weights_hashes"]) != 2):
-            raise ValueError("invalid combined model set")
-        models = tuple(map(model_ref, job["slots"], job["weights_hashes"]))
-    else:
-        if "slots" in job or "weights_hashes" in job:
-            raise ValueError("unexpected combined model set before activation")
-        models = (model_ref(job["slot"], job["weights_hash"]),)
+    if height < MAINNET_COMBINED_FROM:
+        raise Reconnect("neb-pool/1 job predates combined activation")
+    if ("slot" in job or "weights_hash" in job or job.get("slots") != [0, 1]
+            or not isinstance(job.get("weights_hashes"), list) or len(job["weights_hashes"]) != 2):
+        raise ValueError("invalid combined model set")
+    models = tuple(map(model_ref, job["slots"], job["weights_hashes"]))
     bits = u32(job["bits"])
     target = target_from_bits(bits)
     chain_target = int.from_bytes(hash_bytes(job["share_target"]), "little")
@@ -299,8 +304,12 @@ def object_job(params, pool_target):
 
 
 def job_frame(serial, job, extranonce1, size, difficulty):
-    """Encode a positional Suprnova job for existing offline replays."""
-    return legacy_job(job, difficulty).encode(serial, extranonce1, size)
+    """Encode a positional Suprnova job for existing offline replays.
+
+    Captured work from below activation names a single model, so the replay
+    encoder keeps that template even though the live parsers refuse it.
+    """
+    return positional_job(job, difficulty, allow_pre_activation=True).encode(serial, extranonce1, size)
 
 
 async def flush(writer, peer):
