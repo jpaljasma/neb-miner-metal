@@ -55,50 +55,23 @@ mismatches, exact row counts, invalid-token rejection) and is excluded from all 
   per-slot weight pins, CPU-vs-GPU digest spot checks, and hit lists at nonce-space edges.
 - `wall-order ab`/`ba` plumbing smoke as above (contaminated, plumbing only).
 
-## Reproduce (owner, Bash, agent idle)
+## Reproduce (owner-launched, agent idle)
 
-Run in Bash (the array syntax below is bash, not zsh). From the worktree root:
+One script runs the whole protocol — release build, three-fixture parity gate, the
+24-run paired matrix into this directory, and scoring. It has a bash shebang, so it
+works no matter which shell you paste it from (the first inline recipe was not
+zsh-safe and died on the parity gate):
 
 ```bash
-cd /Users/jpaljasma/Developer/neb-miner-metal/.worktrees/bench/slot-order-matrix
-out=pow/bench/results/2026-12-11-slot-order
-scratch=build/slot-order-scratch
-
-# dataset + fixtures: build/slot-order-scratch/ already holds the verified dataset copy and the
-# three fixture trees (2026-12-11). To rebuild elsewhere, follow the "Reproduce" recipe in
-# ../2026-12-04-combined-finish/README.md (dataset SHA-256 57e22a4b...c2174 + fixture expansion).
-
-# build (reuse the warm shared target cache; drop CARGO_TARGET_DIR for a hermetic build)
-CARGO_TARGET_DIR=/Users/jpaljasma/Developer/neb-miner-metal/node/target \
-  cargo build --locked --release --manifest-path node/Cargo.toml \
-  -p neb-gpuminer --features metal --example metal_combined_finish
-replay=/Users/jpaljasma/Developer/neb-miner-metal/node/target/release/examples/metal_combined_finish
-
-# parity gate: all three fixtures must exit 0 before any timing is cited
-for entry in "A 1211001" "hf-15899 1211002" "rpc-23163 1211003"; do
-  set -- $entry
-  "$replay" "$scratch/neb-datasets.bin" "$scratch/$1" parity ab "$2" 3 > /dev/null || exit 1
-done
-
-# clean paired matrix: 8 blocks x 3 fixtures, one fresh process per block
-fixtures=(A hf-15899 rpc-23163)
-full_scans=(68 72 74)
-seed_base=1211100
-for ((block=0; block<8; block++)); do
-  order=ab
-  if ((block % 2)); then order=ba; fi
-  for offset in 0 1 2; do
-    i=$(((block+offset)%3))
-    fixture=${fixtures[i]}
-    repeats=${full_scans[i]}
-    "$replay" "$scratch/neb-datasets.bin" "$scratch/$fixture" wall-order "$order" \
-      "$((seed_base+100*i+block))" "$repeats" > "$out/wall-order-$fixture-$block.csv"
-  done
-done
-
-# score
-python3 "$out/score.py" "$out" --self-test && python3 "$out/score.py" "$out"
+bash /Users/jpaljasma/Developer/neb-miner-metal/.worktrees/bench/slot-order-matrix/pow/bench/results/2026-12-11-slot-order/run-matrix.sh
 ```
+
+Prerequisites already in place on this machine (2026-12-11): `build/slot-order-scratch/`
+holds the verified dataset copy (SHA-256 57e22a4b...c2174) and the three fixture trees;
+to rebuild elsewhere, follow the "Reproduce" recipe in ../2026-12-04-combined-finish/README.md.
+The script reuses the main checkout's warm cargo cache from the worktree (override with
+`CARGO_TARGET_DIR`). Dry runs: `SLOT_ORDER_OUT=/tmp/x SLOT_ORDER_SCRATCH=/tmp/y
+bash .../run-matrix.sh` writes the CSVs elsewhere instead of this directory.
 
 Expected wall time for the matrix: a few minutes on an idle machine.
 
