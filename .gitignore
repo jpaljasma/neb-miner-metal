@@ -28,3 +28,6 @@ science/kbonus/data/
 Thumbs.db
 ehthumbs.db
 desktop.ini
+
+# Git worktrees (session isolation)
+.worktrees/
