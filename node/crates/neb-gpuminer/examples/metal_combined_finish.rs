@@ -196,8 +196,7 @@ mod apple {
         }
         let mut reference = vec![None; repeats];
         for (half, windows) in [0..repeats.div_ceil(2), repeats.div_ceil(2)..repeats].into_iter().enumerate() {
-            let arms: Vec<usize> =
-                if half == 0 { order.clone() } else { order.iter().rev().copied().collect() };
+            let arms: Vec<usize> = if half == 0 { order.clone() } else { order.iter().rev().copied().collect() };
             for &arm in &arms {
                 for window in windows.clone() {
                     let job = Job::new(seed, window, count);
