@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# Clean paired slot-order matrix for the 2026-12-11 report.
-#
-# Runs the full owner protocol: release build, parity gate on all three fixtures,
-# 8 blocks x 3 fixtures of wall-order replay (one fresh process per block), then
-# scoring. The shebang makes it shell-safe: paste `bash <this file>` from zsh,
-# bash, or anything else.
-#
-# Env overrides (defaults write into this report directory):
-#   SLOT_ORDER_OUT      directory for wall-order-{fixture}-{block}.csv
-#   SLOT_ORDER_SCRATCH  directory holding neb-datasets.bin + fixture trees
-#   CARGO_TARGET_DIR    cargo target dir (defaults to the main checkout's warm cache)
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +7,7 @@ cd "$repo"
 
 out="${SLOT_ORDER_OUT:-$script_dir}"
 scratch="${SLOT_ORDER_SCRATCH:-$repo/build/slot-order-scratch}"
+mkdir -p "$out"
 
 # From a worktree, git-common-dir's parent is the main checkout: reuse its warm
 # cargo cache instead of compiling the dependency tree cold in the worktree.
@@ -31,7 +21,9 @@ replay="$CARGO_TARGET_DIR/release/examples/metal_combined_finish"
 dataset="$scratch/neb-datasets.bin"
 [ -s "$dataset" ] || { echo "missing $dataset (see README: dataset + fixture setup)" >&2; exit 1; }
 for fixture in A hf-15899 rpc-23163; do
-  [ -s "$scratch/$fixture/slot-0.bin" ] || { echo "missing fixture $scratch/$fixture" >&2; exit 1; }
+  for file in slot-0.bin slot-0.hash slot-1.bin slot-1.hash; do
+    [ -s "$scratch/$fixture/$file" ] || { echo "missing fixture $scratch/$fixture/$file" >&2; exit 1; }
+  done
 done
 
 echo "== parity gate =="

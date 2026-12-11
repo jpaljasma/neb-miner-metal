@@ -157,8 +157,6 @@ mod apple {
         Ok(())
     }
 
-    /// Scans with the two slot digests launched in the given order. The digests keep their slot identity, so
-    /// only the GPU timeline changes; the ticket and hit list must stay identical (asserted by parity callers).
     fn scan_order(
         scanners: &mut [MetalScanner; 2],
         combiner: &mut MetalCombiner,
@@ -174,8 +172,6 @@ mod apple {
         combined.scan(&job.header, job.start, job.count, &job.bound)
     }
 
-    /// A/B of the two slot launch orders at one batch size: every window is scanned once per order, the orders
-    /// interleave within and across repeats (each half reverses the within-pair order), and hit parity is asserted.
     fn wall_order(
         scanners: &mut [MetalScanner; 2],
         combiner: &mut MetalCombiner,

@@ -79,7 +79,6 @@ def read_rerun(directory):
 
 
 def self_test():
-    """Equal-time synthetic inputs must reproduce zero gain with a zero-width CI containing zero."""
     rows = [dict(stage=stage, fixture=fixture, block=block, target=target, tickets_per_arm=1_000,
                  kepler_wall_ns=2_000_000, tess_wall_ns=2_000_000)
             for stage in ("full", "partial") for fixture in FIXTURES for block in range(8)

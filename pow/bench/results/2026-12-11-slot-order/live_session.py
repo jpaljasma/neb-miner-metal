@@ -19,7 +19,8 @@ def ts(event):
 
 
 def analyze(path):
-    events = [json.loads(line) for line in Path(path).open() if line.strip()]
+    with Path(path).open() as fh:
+        events = [json.loads(line) for line in fh if line.strip()]
     by_event = {}
     for event in events:
         by_event.setdefault(event["event"], []).append(event)
