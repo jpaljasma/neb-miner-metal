@@ -157,6 +157,67 @@ mod apple {
         Ok(())
     }
 
+    /// Scans with the two slot digests launched in the given order. The digests keep their slot identity, so
+    /// only the GPU timeline changes; the ticket and hit list must stay identical (asserted by parity callers).
+    fn scan_order(
+        scanners: &mut [MetalScanner; 2],
+        combiner: &mut MetalCombiner,
+        job: Job,
+        tess_first: bool,
+    ) -> Result<Vec<u32>, String> {
+        let [kepler, tess] = scanners;
+        let mut combined = CombinedScan {
+            scanners: if tess_first { vec![(1, tess), (0, kepler)] } else { vec![(0, kepler), (1, tess)] },
+            combiner,
+        };
+        assert_eq!(combined.capacity(), MAX);
+        combined.scan(&job.header, job.start, job.count, &job.bound)
+    }
+
+    /// A/B of the two slot launch orders at one batch size: every window is scanned once per order, the orders
+    /// interleave within and across repeats (each half reverses the within-pair order), and hit parity is asserted.
+    fn wall_order(
+        scanners: &mut [MetalScanner; 2],
+        combiner: &mut MetalCombiner,
+        seed: u64,
+        count: u32,
+        repeats: usize,
+        kepler_first: bool,
+    ) -> Result<(), String> {
+        assert!(repeats >= 2);
+        let stage = if count == MAX { "order" } else { "order-partial" };
+        // Arm 0 launches slot 0 (Kepler) first, as production does; arm 1 launches slot 1 (TESS) first.
+        let order: Vec<usize> = if kepler_first { vec![0, 1] } else { vec![1, 0] };
+        let warmup = Job::new(seed, usize::MAX, count);
+        for _ in 0..4 {
+            for &arm in order.iter().rev() {
+                black_box(scan_order(scanners, combiner, warmup, arm == 1)?);
+            }
+        }
+        let mut reference = vec![None; repeats];
+        for (half, windows) in [0..repeats.div_ceil(2), repeats.div_ceil(2)..repeats].into_iter().enumerate() {
+            let arms: Vec<usize> =
+                if half == 0 { order.clone() } else { order.iter().rev().copied().collect() };
+            for &arm in &arms {
+                for window in windows.clone() {
+                    let job = Job::new(seed, window, count);
+                    let t = Instant::now();
+                    let hits = scan_order(scanners, combiner, job, arm == 1)?;
+                    let ns = t.elapsed().as_nanos();
+                    let hits = ordered_hits(hits, job);
+                    result(stage, ["kepler-first", "tess-first"][arm], window, job, 1, ns, &hits);
+                    if let Some(other) = &reference[window] {
+                        assert_eq!(*other, hits, "launch-order hit parity at window {window}");
+                    } else {
+                        reference[window] = Some(hits);
+                    }
+                }
+            }
+        }
+        assert!(!reference[1].as_ref().unwrap().is_empty(), "dense target produced no hits");
+        Ok(())
+    }
+
     fn raw_digests(scanners: &mut [MetalScanner; 2], job: Job) -> Result<[Vec<[u8; 32]>; 2], String> {
         let mut digests = std::array::from_fn(|_| vec![[0; 32]; job.count as usize]);
         for (slot, (scanner, out)) in scanners.iter_mut().zip(digests.iter_mut()).enumerate() {
@@ -387,7 +448,7 @@ mod apple {
         let args: Vec<_> = env::args().skip(1).collect();
         let [dataset, fixture, stage, order, seed, repeats] = args.as_slice() else {
             return Err(
-                "usage: metal_combined_finish DATASET FIXTURE {stock,wall,finish,parity,inputs-stock,inputs-wall,inputs-parity} {stock,ab,ba} SEED REPEATS"
+                "usage: metal_combined_finish DATASET FIXTURE {stock,wall,wall-order,finish,parity,inputs-stock,inputs-wall,inputs-parity} {stock,ab,ba} SEED REPEATS"
                     .into(),
             );
         };
@@ -403,6 +464,17 @@ mod apple {
         let mut scanners = scanners(&datasets, &models, inputs)?;
         if inputs && scanners[0].device_name() != "Apple M1 Max" {
             return Err("combined input replay requires the qualified Apple M1 Max".into());
+        }
+        if stage == "wall-order" {
+            let kepler_first = match order.as_str() {
+                "ab" => true,
+                "ba" => false,
+                _ => return Err("invalid replay order".into()),
+            };
+            let mut combiner = make_combiner(true)?;
+            println!("stage,arm,window,start,batch,repeats,wall_ns,hits,fingerprint");
+            wall_order(&mut scanners, &mut combiner, seed, MAX, repeats, kepler_first)?;
+            return wall_order(&mut scanners, &mut combiner, seed, PARTIAL, 2 * repeats, kepler_first);
         }
         let control = if inputs {
             #[cfg(feature = "metal-input-replay")]
