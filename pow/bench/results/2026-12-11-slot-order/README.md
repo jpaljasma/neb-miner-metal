@@ -61,10 +61,11 @@ mismatches, exact row counts, invalid-token rejection) and is excluded from all 
 One script runs the whole protocol — release build, three-fixture parity gate, the
 24-run paired matrix into this directory, and scoring. It has a bash shebang, so it
 works no matter which shell you paste it from (the first inline recipe was not
-zsh-safe and died on the parity gate):
+zsh-safe and died on the parity gate). Run it from the repo root of any checkout —
+the script derives the repo root from its own location:
 
 ```bash
-bash /Users/jpaljasma/Developer/neb-miner-metal/.worktrees/bench/slot-order-matrix/pow/bench/results/2026-12-11-slot-order/run-matrix.sh
+bash pow/bench/results/2026-12-11-slot-order/run-matrix.sh
 ```
 
 Prerequisites already in place on this machine (2026-12-11): `build/slot-order-scratch/`

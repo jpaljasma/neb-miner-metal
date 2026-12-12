@@ -88,7 +88,18 @@ def self_test():
     assert result["effect"] == 0.0 and result["median"] == 0.0, result
     assert result["low"] <= 0.0 <= result["high"], result
     assert result["positive"] == 0, result
-    print("self-test: equal-time inputs reproduce zero gain; zero-width CI contains zero")
+    asym = [dict(stage="full", fixture=fixture, block=block, target=target, tickets_per_arm=1_000,
+                 kepler_wall_ns=2_000_000 if block % 2 == 0 else 1_100_000, tess_wall_ns=1_000_000)
+            for fixture in FIXTURES for block in range(8) for target in ("rare", "dense")]
+    result = score(asym, "full", FIXTURES)
+    assert result["pairs"] == 24, result
+    assert result["effect"] > 0.0 and result["positive"] == result["pairs"], result
+    mirror = [dict(stage="full", fixture=fixture, block=block, target=target, tickets_per_arm=1_000,
+                   kepler_wall_ns=1_000_000, tess_wall_ns=2_000_000 if block % 2 == 0 else 1_100_000)
+              for fixture in FIXTURES for block in range(8) for target in ("rare", "dense")]
+    result = score(mirror, "full", FIXTURES)
+    assert result["effect"] < 0.0 and result["positive"] == 0, result
+    print("self-test: equal-time inputs reproduce zero gain; asymmetric inputs pin the sign direction")
 
 
 def main():
