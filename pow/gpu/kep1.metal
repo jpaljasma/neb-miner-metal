@@ -106,7 +106,6 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
     threadgroup half dense_errors[32*16];
     threadgroup half dense_inputs[16*dense_slab_width];
     threadgroup Factors tail_factors[34];
-    threadgroup half dense_products[GROUP_WIDTH/32][64];
     #define FACTOR(e,w) tail_factors[(e)-800].v[w]
     #elif PLANAR
     threadgroup char4 planes[4][factor_count];
@@ -295,7 +294,11 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
     #else
     #if DENSE_MATRIX
     uint simd=tid/32, lane=tid%32;
-    uint lane_column=lane%8, lane_row=lane/8;
+    // On Apple7 each lane owns two adjacent columns of an 8x8 matrix.
+    // Each 16-lane half covers four rows, split into left and right 4x4 blocks.
+    uint row = (lane/16)*4 + (lane/2)%4;
+    uint column = ((lane/8)%2)*4 + (lane%2)*2;
+    uint2 dense_sum = 0;
     uint active=0;
     for (uint o=0;o<32;o+=8) {
         threadgroup const half *errors=dense_errors+o*16;
@@ -327,20 +330,22 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
                     simdgroup_half8x8 product=make_filled_simdgroup_matrix<half,8,8>(half(0));
                     simdgroup_multiply_accumulate(product,a_low,b_low,product);
                     simdgroup_multiply_accumulate(product,a_high,b_high,product);
-                    threadgroup half *out=dense_products[simd];
-                    simdgroup_store(product,out,8);
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
-                    uint weight=(o+lane_row)*768+slab+q+lane_column;
-                    sum+=fold(int(out[lane]),5,weight)-(7919u*5+weight);
-                    weight+=4*768;
-                    sum+=fold(int(out[lane+32]),5,weight)-(7919u*5+weight);
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    uint weight=(o+row)*768+slab+q+column;
+                    for (uint j=0;j<2;j++) {
+                        int grad = int(product.thread_elements()[j]);
+                        dense_sum[j] += fold(grad,5,weight+j) - (7919u*5+weight+j);
+                    }
                 }
             }
             // No SIMD group may overwrite the input slab while a peer reads it.
             if (slab+dense_slab_width<768) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+    // Restore digest lane = weight % 8 before the common XOR-shuffle reduction.
+    // Each lane takes one column from two rows four apart.
+    uint src = 2*(lane/8) + 2*(lane&4) + ((lane/2)&1);
+    uint2 pair_sum = simd_shuffle(dense_sum, src) + simd_shuffle(dense_sum, src+16);
+    sum += pair_sum[lane&1];
     #else
     for (uint o = 0; o < 32; o++) {
         Factors err;
