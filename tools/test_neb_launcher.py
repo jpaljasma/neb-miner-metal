@@ -100,6 +100,47 @@ class Launcher(unittest.TestCase):
                                              "LowestTCPLatency")
         self.assertIn("--suprnova-stats", dashboard)
         self.assertNotIn("--trace-tess-shares", self.terminals()[0])
+        self.assertNotIn("NEB_COMBINED_PAIRS=1", self.terminals()[0])
+
+    def test_combined_pairs_are_opt_in_and_reach_only_the_worker(self):
+        result = self.launch("--combined-pairs", "--sky", "http://localhost", "--sky-threads", "4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        worker, dashboard = self.terminals()
+        self.assertEqual(worker[worker.index("/usr/bin/env") + 1], "NEB_COMBINED_PAIRS=1")
+        self.assertIn("--selective", worker)
+        self.assertEqual(worker[worker.index("--sky-threads") + 1], "4")
+        self.assertNotIn("NEB_COMBINED_PAIRS=1", dashboard)
+
+    def test_triples_without_trial_do_not_pause_another_worker(self):
+        result = self.launch("--combined-triples", "--sky", "http://localhost", "--sky-threads", "4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        worker, dashboard = self.terminals()
+        self.assertIn("NEB_COMBINED_PAIRS=1", worker)
+        self.assertIn("NEB_CACHE_EXPERIMENT=triples", worker)
+        self.assertEqual(worker[worker.index("--duration") + 1], "86400")
+        self.assertEqual(worker[worker.index("--sky-threads") + 1], "4")
+        self.assertNotIn("--trial-baseline-log", worker)
+        self.assertNotIn("NEB_CACHE_EXPERIMENT=triples", dashboard)
+
+    def test_pair_request_does_not_silently_attach_to_existing_worker(self):
+        self.running(pools=[EU])
+        result = self.launch("--combined-pairs")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already running", result.stderr)
+        self.assertEqual(self.terminals(), [])
+
+    def test_trial_owns_duration_and_passes_explicit_baseline(self):
+        log = self.root / "events.jsonl"
+        log.write_text("{}\n")
+        run = self.launch("--trial-30m", str(log), "--sky", "http://localhost", "--sky-threads", "4")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        worker, dashboard = self.terminals()
+        self.assertIn("NEB_COMBINED_PAIRS=1", worker)
+        self.assertIn("NEB_CACHE_EXPERIMENT=triples", worker)
+        self.assertEqual(worker[worker.index("--duration")+1], "1800")
+        self.assertEqual(worker[worker.index("--trial-baseline-log")+1], str(log))
+        self.assertEqual(worker[worker.index("--sky-threads")+1], "4")
+        self.assertNotIn("NEB_CACHE_EXPERIMENT=triples", dashboard)
 
     def test_trace_flag_passes_to_logged_worker(self):
         result = self.launch("--trace-tess-shares", "--pool", EU)

@@ -142,6 +142,16 @@ Save your NEB payout address in `.neb-payout-address` in the repository root. Th
 
 The launcher opens a 24-hour pool worker and its dashboard in separate Terminal windows. Press **q** to close the dashboard. Press **Control-C** in the worker window to stop mining.
 
+To enable the experimental Metal caches for a normal run, start a fresh worker with the following command. Stop any worker in another checkout first.
+
+```sh
+./start-neb.command --combined-triples --sky http://sky.neuralenginebyte.org --sky-threads 4
+```
+
+The miner screens Kepler first and builds the TESS triple table while mining. It uses pairs alone above 1,024 live TESS rows. Allow up to 5.35 GiB per triple table plus scratch space. Two generations can coexist during an update. Use `--combined-pairs` for the smaller cache. Both modes count only evaluated tickets and verify hits on the CPU. [Measurements and correctness tests](pow/bench/results/2026-12-13-tess-reuse/README.md)
+
+For a 30-minute comparison from a separate checkout, replace `--combined-triples` with `--trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl`. The trial pauses the original worker, enables triples, then releases its pause and checks for fresh work.
+
 The dashboard shows the connected server’s hostname and port, with the Suprnova region when space permits. It updates the address after a successful reconnect.
 
 The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks old quotes as stale. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)

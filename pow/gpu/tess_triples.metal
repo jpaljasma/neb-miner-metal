@@ -1,0 +1,176 @@
+// One 32-lane SIMD group builds one exact unordered TESS triple. Repeated
+// ranks are valid. The host caps triple ranks at 1024, so these products fit in uint.
+inline uint pair_base(uint b) { return b*(b+1)/2; }
+inline uint triple_base(uint c) { return c*(c+1)*(c+2)/6; }
+inline uint triple_fold(int grad, uint layer, uint weight) {
+    return uint(clamp(grad,-256,256)) ^ (7919u*layer+weight);
+}
+inline short3 triple_factors(device const char *a, device const char *b, device const char *c, uint i) {
+    return short3(a[i],b[i],c[i]);
+}
+inline int triple_product(short3 error, short3 input) {
+    // Signed four-bit factors. Three products sum to at most 192 in magnitude.
+    short3 p=error*input;
+    return int(p.x)+p.y+p.z;
+}
+
+// Each hidden output has 768 inputs. Each lane owns six aligned groups
+// of four consecutive weights. Collapse the 32 lanes into 8 digest words.
+inline uint hidden_word(uint4 v, uint lane) {
+    v+=simd_shuffle_xor(v,2);
+    v+=simd_shuffle_xor(v,4);
+    v+=simd_shuffle_xor(v,8);
+    v+=simd_shuffle_xor(v,16);
+    v=simd_shuffle(v,(lane>>2)&1u);
+    return v[lane&3u];
+}
+inline uint4 fold_hidden(short4 g, uint o, uint q) {
+    // Three signed four-bit products sum to [-192,192], inside the clip.
+    return uint4(int4(g)) ^ (uint4(0,1,2,3)+(7919u*5+768*o+q));
+}
+inline short4 hidden_product(device const char *row, uint o, uint q) {
+    // 3636-byte stride, byte 2832 and q all have four-byte alignment.
+    return short4(*((device const char4 *)(row+32+q))) * short(row[o]);
+}
+
+// Cache the independently folded outputs, not a clipped sum of whole digests.
+// A zero error makes the third row contribute exactly zero to that output.
+kernel void tess_hidden_pairs(device const uchar *rows [[buffer(0)]],
+                              device const uint *ids [[buffer(1)]],
+                              device uint *hidden [[buffer(2)]],
+                              constant const uint &single [[buffer(3)]],
+                              uint pair [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint hi=uint((sqrt(float(8*pair+1))-1.0f)*0.5f);
+    while (pair_base(hi)>pair) --hi;
+    while (pair_base(hi+1)<=pair) ++hi;
+    uint lo=pair-pair_base(hi);
+    if (single) lo=hi=pair;
+    device const char *a=(device const char *)(rows+3636*ids[lo]+2800);
+    device const char *b=(device const char *)(rows+3636*ids[hi]+2800);
+    for (uint o=0;o<32;o++) {
+        uint4 sum=0;
+        for (uint q=4*lane;q<768;q+=128)
+            sum+=fold_hidden(hidden_product(a,o,q)+(single ? short4(0) : hidden_product(b,o,q)),o,q);
+        uint word=hidden_word(sum,lane);
+        if (lane<8) hidden[256*pair+8*o+lane]=word;
+    }
+}
+
+inline uint3 decode_tess(uint index, uint limit) {
+    uint hi=0, end=limit;
+    while (hi+1<end) {
+        uint mid=(hi+end)/2;
+        if (triple_base(mid)<=index) hi=mid;
+        else end=mid;
+    }
+    uint pair=index-triple_base(hi);
+    uint mid=uint((sqrt(float(8*pair+1))-1.0f)*0.5f);
+    while (pair_base(mid)>pair) --mid;
+    while (pair_base(mid+1)<=pair) ++mid;
+    return uint3(pair-pair_base(mid),mid,hi);
+}
+
+// Host puts surviving ranks first, in increasing old-rank order. One thread
+// copies one entire digest. This kernel is restricted to a proven ready prefix.
+kernel void tess_remap(constant const uint *params [[buffer(0)]],
+                       device const uint *ranks [[buffer(1)]],
+                       device const Hash *previous [[buffer(2)]],
+                       device Hash *current [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    uint idx=params[0]+i;
+    if (idx>=params[1]) return;
+    uint3 r=decode_tess(idx,params[2]);
+    uint src=triple_base(ranks[r.z])+pair_base(ranks[r.y])+ranks[r.x];
+    current[idx]=previous[src];
+}
+
+// Both the pair and triple paths reuse an output only if the omitted
+// error is zero. The other outputs must sum the original signed factors.
+kernel void build_tess_triples(
+    constant const uint *params [[buffer(0)]],
+    device const uchar *rows [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device uint *dest [[buffer(3)]],
+    device const uint *remap [[buffer(4)]],
+    device const uint *old [[buffer(5)]],
+    device const uint *hidden [[buffer(6)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint index=params[0]+group;
+    bool triple=params[1]!=0;
+    uint lo,mid,hi;
+    if (triple) {
+        uint3 ranks=decode_tess(index,params[1]);
+        lo=ranks.x; mid=ranks.y; hi=ranks.z;
+    } else {
+        mid=uint((sqrt(float(8*index+1))-1.0f)*0.5f);
+        while (pair_base(mid)>index) --mid;
+        while (pair_base(mid+1)<=index) ++mid;
+        lo=index-pair_base(mid);
+        hi=mid;
+    }
+    if (params[2]) {
+        uint3 prior=uint3(remap[lo],remap[mid],remap[hi]);
+        uint largest=max(max(prior.x,prior.y),prior.z);
+        if (largest<params[3]) {
+            uint smallest=min(min(prior.x,prior.y),prior.z);
+            uint middle=prior.x+prior.y+prior.z-largest-smallest;
+            uint src=triple ? triple_base(largest)+pair_base(middle)+smallest : pair_base(largest)+smallest;
+            if (src<params[2]) {
+                if (lane<8) dest[8*index+lane]=old[8*src+lane];
+                return;
+            }
+        }
+    }
+    device const uchar *a=rows+3636*ids[lo];
+    device const uchar *b=rows+3636*ids[mid];
+    device const uchar *c=rows+3636*ids[hi];
+    uint sum=0;
+    for (uint w=lane;w<40;w+=32) {
+        int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
+        sum+=triple_fold(grad,1,w);
+    }
+    for (uint w=lane;w<1320;w+=32) {
+        int grad=int(((device const short *)(a+160))[w])+int(((device const short *)(b+160))[w])
+                +(triple ? int(((device const short *)(c+160))[w]) : 0);
+        uint layer=w<640 ? 2 : (w<680 ? 3 : 4);
+        sum+=triple_fold(grad,layer,w-(w<640 ? 0 : (w<680 ? 640 : 680)));
+    }
+    device const char *fa=(device const char *)(a+2800);
+    device const char *fb=(device const char *)(b+2800);
+    device const char *fc=(device const char *)(c+2800);
+    // Eight lanes read one folded pair output. Pick any row with zero
+    // error to omit. Outputs with three nonzero errors are handled below.
+    uint ab=pair_base(mid)+lo, ac=pair_base(hi)+lo, bc=pair_base(hi)+mid;
+    uint ma=simd_or(uint(fa[lane]!=0)<<lane);
+    uint mb=simd_or(uint(fb[lane]!=0)<<lane);
+    uint mc=triple ? simd_or(uint(fc[lane]!=0)<<lane) : 0xffffffffu;
+    uint common=ma&mb&mc;
+    for (uint o=lane/8;o<32;o+=4) {
+        uint bit=1u<<o;
+        if (!(common&bit)) {
+            uint pair=!(ma&bit) ? bc : (!(mb&bit) ? ac : ab);
+            uint record=triple ? pair : ((ma&bit) ? lo : mid);
+            sum+=hidden[256*record+8*o+(lane&7)];
+        }
+    }
+    uint4 dense=0;
+    for (uint outputs=common;outputs;outputs&=outputs-1) {
+        uint o=ctz(outputs);
+        for (uint q=4*lane;q<768;q+=128) {
+            short4 g=hidden_product(fa,o,q)+hidden_product(fb,o,q)+(triple ? hidden_product(fc,o,q) : short4(0));
+            dense+=fold_hidden(g,o,q);
+        }
+    }
+    uint extra=hidden_word(dense,lane);
+    short3 final_input=triple_factors(fa,fb,fc,802+lane);
+    if (!triple) final_input.z=0;
+    for (uint o=0;o<2;o++) {
+        int g=triple_product(triple_factors(fa,fb,fc,800+o),final_input);
+        sum+=triple_fold(g,6,32*o+lane);
+    }
+    sum+=simd_shuffle_xor(sum,8);
+    sum+=simd_shuffle_xor(sum,16);
+    if (lane<8) dest[8*index+lane]=sum+extra;
+}

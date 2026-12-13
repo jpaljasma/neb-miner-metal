@@ -146,11 +146,24 @@ impl ComboRanks {
         live: &[bool],
         count: usize,
         layout: RankLayout,
+        ordered: Option<&[u32]>,
     ) -> Result<Self, String> {
         let ids = shared_buffer(device, count.max(1) * size_of::<u32>())?;
         // SAFETY: this unpublished shared mapping has room for every live sample ID.
         let out = unsafe { std::slice::from_raw_parts_mut(ids.contents().cast::<u32>(), count) };
-        let samples = live.iter().enumerate().filter_map(|(sample, &live)| live.then_some(sample as u32));
+        let natural = live.iter().enumerate().filter_map(|(sample, &live)| live.then_some(sample as u32));
+        if let Some(list) = ordered {
+            let mut seen = vec![false; live.len()];
+            if list.len() != count
+                || list
+                    .iter()
+                    .any(|&i| live.get(i as usize) != Some(&true) || std::mem::replace(&mut seen[i as usize], true))
+            {
+                return Err("invalid TESS rank permutation".into());
+            }
+        }
+        let samples =
+            ordered.into_iter().flatten().copied().chain(natural.take(if ordered.is_none() { count } else { 0 }));
         let ranks = layout.build(
             device,
             live.len(),

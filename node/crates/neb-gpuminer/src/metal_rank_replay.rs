@@ -79,16 +79,16 @@ impl MetalScanner {
         let device = Device::system_default().ok_or("macOS did not expose a Metal device")?;
         let layout = PairTuning::production(slot == 1, live.len() as u32).ranks;
         let count = live.iter().filter(|&&live| live).count();
-        let mut direct = ComboRanks::prepare(&device, live, count, layout)?;
+        let mut direct = ComboRanks::prepare(&device, live, count, layout, None)?;
         for variant in [RankLayout::Plain, RankLayout::Tagged16, RankLayout::Tagged32] {
             let expected = baseline(&device, live, count, variant)?;
             parity(&device, &expected, &mut direct, variant)?;
-            let mut from_variant = ComboRanks::prepare(&device, live, count, variant)?;
+            let mut from_variant = ComboRanks::prepare(&device, live, count, variant, None)?;
             parity(&device, &expected, &mut from_variant, variant)?;
         }
         for live in [vec![false; 13], vec![true; 16_384]] {
             let count = live.iter().filter(|&&v| v).count();
-            let mut from16 = ComboRanks::prepare(&device, &live, count, RankLayout::Tagged16)?;
+            let mut from16 = ComboRanks::prepare(&device, &live, count, RankLayout::Tagged16, None)?;
             parity(
                 &device,
                 &baseline(&device, &live, count, RankLayout::Tagged16)?,
@@ -100,7 +100,7 @@ impl MetalScanner {
             }
         }
         let overflow = vec![true; 16_385];
-        if ComboRanks::prepare(&device, &overflow, overflow.len(), RankLayout::Tagged16).is_ok() {
+        if ComboRanks::prepare(&device, &overflow, overflow.len(), RankLayout::Tagged16, None).is_ok() {
             return Err("tagged16 accepted a rank that can carry".into());
         }
         for block in 0..blocks + 12 {
@@ -120,7 +120,7 @@ impl MetalScanner {
                         legacy = Some(base);
                         (elapsed, retained)
                     } else {
-                        let mut candidate = ComboRanks::prepare(&device, live, count, layout)?;
+                        let mut candidate = ComboRanks::prepare(&device, live, count, layout, None)?;
                         let elapsed = t.elapsed().as_nanos();
                         let (ids, ranks) = candidate.bindings(|| &device, layout)?;
                         let retained = ids.length() + ranks.length();
