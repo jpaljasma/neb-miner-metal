@@ -90,7 +90,7 @@ async def measure(binary, dataset, packets, port):
     return result, timing
 
 
-async def run(args):
+async def run(args, *, seed_prefix=b"NEB-20261213-direct-inputs-", candidate="dh", orders=ORDERS):
     with args.dataset.open("rb") as dataset:
         if hashlib.file_digest(dataset, "sha256").hexdigest() != worker.DATASET_SHA256:
             raise ValueError("Dataset checksum mismatch")
@@ -98,13 +98,13 @@ async def run(args):
     if discovery:
         worker.fixture_models = discovery_models
     fixtures = ("hf-15899",) if discovery else worker.FIXTURES
-    seed = b"NEB-20261213-direct-inputs-" + args.stage.encode()
+    seed = seed_prefix + args.stage.encode()
     async with await asyncio.start_server(sky, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         with args.output.open("x") as output:
             for index in range(8 if discovery else 24):
                 for fixture in fixtures[::1 if index % 2 == 0 else -1]:
-                    order = ORDERS[index % 4] if discovery else ("stock", "dh")
+                    order = orders[index % len(orders)] if discovery else ("stock", candidate)
                     if not discovery and (index + fixtures.index(fixture)) % 2:
                         order = order[::-1]
                     packets = tuple(worker.job_packets(fixture, "sparse", index + 1, seed))

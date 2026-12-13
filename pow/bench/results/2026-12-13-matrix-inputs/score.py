@@ -22,7 +22,7 @@ def check(path, fixtures, arms, count):
     for fixture in fixtures:
         pairs = {r["block"]: r["measurements"] for r in rows if r["fixture"] == fixture}
         # Combine adjacent opposite-order pairs to check sensitivity to run order.
-        ratios = [math.log(pairs[i]["stock"]["steady_seconds"] / pairs[i]["dh"]["steady_seconds"])
+        ratios = [math.log(pairs[i]["stock"]["steady_seconds"] / pairs[i][arms[1]]["steady_seconds"])
                   for i in range(1, count + 1)]
         grouped = [mean(pair) for pair in zip(ratios[::2], ratios[1::2])]
         lower = mean(grouped) - 2.20098516 * stdev(grouped) / math.sqrt(len(grouped))

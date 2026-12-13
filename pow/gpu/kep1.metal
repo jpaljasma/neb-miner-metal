@@ -100,8 +100,6 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
     #elif DENSE_MATRIX
     // Output errors are shared. Each SIMD group loads its own input columns.
     threadgroup half dense_errors[32*16];
-    threadgroup Factors tail_factors[34];
-    #define FACTOR(e,w) tail_factors[(e)-800].v[w]
     #elif PLANAR
     threadgroup char4 planes[4][factor_count];
     #define FACTOR(e,w) planes[w][e]
@@ -199,16 +197,6 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
         char4 v=b<samples ? load_dense4(rows+OFFSET(b)+factor_offset+e) : char4(0);
         for (uint j=0;j<4;j++) dense_errors[(e+j)*16+b]=half(v[j]);
     }
-    if (tid<34) {
-        for (uint w=0;w<4;w++) {
-            char4 v;
-            for (uint b=0;b<4;b++) {
-                uint sample=4*w+b;
-                v[b]=sample<samples ? as_type<char>(rows[OFFSET(sample)+factor_offset+800+tid]) : 0;
-            }
-            FACTOR(800+tid,w)=v;
-        }
-    }
     #elif WIDE_LOAD
     // Each padded row has 836 readable factor bytes, including two padding bytes.
     // Load four adjacent bytes per sample and transpose them into the dot-product lanes.
@@ -237,6 +225,30 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #endif
     uint sum = 0;
+    #if DENSE_MATRIX
+    if (tid < 40) {
+        int grad = 0;
+        for (uint b=0; b<samples; b++)
+            grad += ((device const int *)(rows + OFFSET(b)))[tid];
+        sum += fold(grad,1,tid);
+    }
+    // The remaining 1320 convolution weights are four-byte aligned pairs.
+    // Widen before accumulating to preserve the full sum of 16 signed shorts.
+    uint2 conv = 0;
+    for (uint p=tid; p<660; p+=width) {
+        int2 grad = 0;
+        for (uint b=0; b<samples; b++)
+            grad += int2(((device const short2 *)(rows + OFFSET(b) + 160))[p]);
+        uint layer = p<320 ? 2 : (p<340 ? 3 : 4);
+        uint weight = 2*(p - (p<320 ? 0 : (p<340 ? 320 : 340)));
+        conv += uint2(fold(grad.x,layer,weight), fold(grad.y,layer,weight+1));
+    }
+    // Lane k owns digest words 2k and 2k+1 modulo eight. Combine pairs of
+    // source lanes so each destination owns its ordinary digest word again.
+    uint source = (tid%32)/2;
+    uint2 words = simd_shuffle(conv,source) + simd_shuffle(conv,source+16);
+    sum += words[tid&1];
+    #else
     for (uint f = tid; f < 1360; f += width) {
         int grad = 0;
         for (uint b = 0; b < samples; b++) {
@@ -248,6 +260,7 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
         else if (f < 720) sum += fold(grad, 3, f-680);
         else sum += fold(grad, 4, f-720);
     }
+    #endif
     #if SALT_BASE
     // K2-style zero-gradient digest, summed once for every dense weight
     // assigned to this thread. Active outputs below add their exact delta.
@@ -372,12 +385,26 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
         }
     }
     #endif
+    #if DENSE_MATRIX
+    // The final two outputs share the same 32 inputs. Each lane folds both
+    // weights into the same digest word because their indices differ by 32.
+    if (tid < 32) {
+        short2 grad = 0;
+        for (uint b=0; b<samples; b++) {
+            device const uchar *tail = rows + OFFSET(b) + factor_offset + 800;
+            short2 errors = short2(*((device const char2 *)tail));
+            grad += errors * short(as_type<char>(tail[2+tid]));
+        }
+        sum += fold(grad.x,6,tid) + fold(grad.y,6,tid+32);
+    }
+    #else
     for (uint f=tid; f<64; f+=GROUP_WIDTH) {
         Mac4 products = 0;
         for (uint w = 0; w < 4; w++)
             products += Mac4(FACTOR(800+f/32,w)) * Mac4(FACTOR(802+f%32,w));
         sum += fold(products.x + products.y + products.z + products.w, 6, f);
     }
+    #endif
     #endif
     // The M1 Max has 32 lanes per SIMD group. Fold the four copies of each
     // digest lane, then combine the SIMD groups in the threadgroup.
