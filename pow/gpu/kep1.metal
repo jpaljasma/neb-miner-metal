@@ -14,8 +14,8 @@ using namespace metal;
 #if DENSE_HALF && (!COMPACT_ROWS || !SHORT_DOT || !SHORT_MAC || GROUP_WIDTH != 256 || COMBO_BUILD || COMBO_READ || SINGLE_CACHE)
 #error FP16 hidden accumulation requires the compact 256-thread exhaustive pipeline.
 #endif
-#if DENSE_MATRIX && (!COMPACT_ROWS || !SALT_BASE || GROUP_WIDTH != 256 || DENSE_HALF || COMBO_BUILD || COMBO_READ || SINGLE_CACHE)
-#error Matrix tiling requires the compact 256-thread exhaustive pipeline and zero-gradient salts.
+#if DENSE_MATRIX && (!COMPACT_ROWS || !SALT_BASE || GROUP_WIDTH != 128 || DENSE_HALF || COMBO_BUILD || COMBO_READ || SINGLE_CACHE)
+#error Matrix tiling requires the compact 128-thread exhaustive pipeline and zero-gradient salts.
 #endif
 
 // KEP1 rows from neb_engines::table, padded to a four-byte boundary by the host.
@@ -27,10 +27,6 @@ constant uint row_bytes = 3636;
 struct Factors { char4 v[4]; };
 
 #if DENSE_MATRIX
-enum : uint { dense_slab_width = 128 };
-static_assert(768 % dense_slab_width == 0 && dense_slab_width % (GROUP_WIDTH/4) == 0,
-              "each SIMD group must own complete tiles in each input slab");
-
 inline char4 load_dense4(device const uchar *p) {
     #if WIDE_LOAD
     return *((device const char4 *)p);
@@ -102,9 +98,8 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
     threadgroup char2 pair_factors[factor_count];
     #define PAIR(e) pair_factors[e]
     #elif DENSE_MATRIX
-    // A is [output][sample], B is [sample][input within the current slab].
+    // Output errors are shared. Each SIMD group loads its own input columns.
     threadgroup half dense_errors[32*16];
-    threadgroup half dense_inputs[16*dense_slab_width];
     threadgroup Factors tail_factors[34];
     #define FACTOR(e,w) tail_factors[(e)-800].v[w]
     #elif PLANAR
@@ -305,40 +300,33 @@ kernel void kep1_digest(device const uchar *rows [[buffer(0)]],
         if (simd_any(errors[lane]!=0 || errors[lane+32]!=0 || errors[lane+64]!=0 || errors[lane+96]!=0))
             active |= 1u << (o/8);
     }
-    // Every SIMD group examines the same error matrix, so the slab loop
-    // and its threadgroup barriers are entered by either all threads or none.
+    // The same lane coordinates address a pair of input columns in each 8-row half.
+    // Rows past the compact sample count contribute zero, including an empty upper half.
     if (active) {
-        constexpr uint words=dense_slab_width/4;
-        for (uint slab=0;slab<768;slab+=dense_slab_width) {
-            for (uint task=tid;task<16*words;task+=width) {
-                uint b=task/words, q=4*(task%words);
-                char4 v=b<samples ? load_dense4(rows+OFFSET(b)+factor_offset+32+slab+q) : char4(0);
-                for (uint j=0;j<4;j++) dense_inputs[b*dense_slab_width+q+j]=half(v[j]);
+        for (uint q=8*simd; q<768; q+=8*(GROUP_WIDTH/32)) {
+            simdgroup_half8x8 b_low, b_high;
+            uint offset = factor_offset + 32 + q + column;
+            char2 low = row < samples ? *((device const char2 *)(rows + OFFSET(row) + offset)) : char2(0);
+            char2 high = row+8 < samples ? *((device const char2 *)(rows + OFFSET(row+8) + offset)) : char2(0);
+            for (uint j=0; j<2; j++) {
+                b_low.thread_elements()[j] = half(low[j]);
+                b_high.thread_elements()[j] = half(high[j]);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint outputs=active;outputs;outputs&=outputs-1) {
+            for (uint outputs=active; outputs; outputs&=outputs-1) {
                 uint o=8*ctz(outputs);
                 simdgroup_half8x8 a_low,a_high;
                 simdgroup_load(a_low,dense_errors+o*16,16);
                 simdgroup_load(a_high,dense_errors+o*16+8,16);
-                for (uint q=8*simd;q<dense_slab_width;q+=8*(GROUP_WIDTH/32)) {
-                    simdgroup_half8x8 b_low,b_high;
-                    simdgroup_load(b_low,dense_inputs+q,dense_slab_width);
-                    simdgroup_load(b_high,dense_inputs+8*dense_slab_width+q,dense_slab_width);
-                    // Sixteen integer products and every partial sum fit exactly
-                    // in half (|sum| <= 1024).
-                    simdgroup_half8x8 product=make_filled_simdgroup_matrix<half,8,8>(half(0));
-                    simdgroup_multiply_accumulate(product,a_low,b_low,product);
-                    simdgroup_multiply_accumulate(product,a_high,b_high,product);
-                    uint weight=(o+row)*768+slab+q+column;
-                    for (uint j=0;j<2;j++) {
-                        int grad = int(product.thread_elements()[j]);
-                        dense_sum[j] += fold(grad,5,weight+j) - (7919u*5+weight+j);
-                    }
+                // All partial sums are integers with magnitude at most 1024, exact in half.
+                simdgroup_half8x8 product=make_filled_simdgroup_matrix<half,8,8>(half(0));
+                simdgroup_multiply_accumulate(product,a_low,b_low,product);
+                simdgroup_multiply_accumulate(product,a_high,b_high,product);
+                uint weight=(o+row)*768+q+column;
+                for (uint j=0;j<2;j++) {
+                    int grad = int(product.thread_elements()[j]);
+                    dense_sum[j] += fold(grad,5,weight+j) - (7919u*5+weight+j);
                 }
             }
-            // No SIMD group may overwrite the input slab while a peer reads it.
-            if (slab+dense_slab_width<768) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     // Restore digest lane = weight % 8 before the common XOR-shuffle reduction.

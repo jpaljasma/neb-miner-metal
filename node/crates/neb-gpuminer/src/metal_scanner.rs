@@ -66,7 +66,7 @@ impl DenseAccumulation {
         match self {
             Self::Integer => "integer",
             Self::Scalar => "scalar FP16",
-            Self::Matrix => "128-column FP16 matrix",
+            Self::Matrix => "direct-input FP16 matrix",
         }
     }
 }
@@ -83,7 +83,7 @@ fn compact_exhaustive(device: &Device, wide: bool, accumulation: DenseAccumulati
         0,
         0,
         PairBuilder::General,
-        256,
+        if accumulation == DenseAccumulation::Matrix { 128 } else { 256 },
         if wide { FactorAccess::VectorStaged } else { FactorAccess::Staged },
         &shader,
     )?;
