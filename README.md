@@ -12,6 +12,8 @@ For a direct connection, use a 1.1.0-compatible node. For pool mining, the adapt
 
 ## Combined-ticket benchmarks on M1 Max
 
+With four Sky Search threads processing synthetic light curves, the M1 Max worker gained **14.24%** (95% CI +10.90% to +17.68%) and **16.96%** (+12.94% to +21.13%) on two held-out model pairs. The matrix kernel now loads input columns directly into registers and uses 128 threads per nonce. [Paired measurements and replay](pow/bench/results/2026-12-13-matrix-inputs/README.md)
+
 At share difficulty **65,536 or higher**, the M1 Max prepares the nonce key once on the GPU and reuses it across both model slots and the ticket finish. Against the release that already finished tickets on Metal, full-worker throughput rose **10.53%** (90% CI +8.70% to +12.39%) and **14.77%** (+11.80% to +17.82%) on two held-out model pairs at the cutoff. The worker used about **90.5% fewer CPU cycles per completed ticket**. Easier combined jobs use the existing CPU input preparation. [Worker rates, controls and raw measurements](pow/bench/results/2026-12-04-combined-inputs/README.md)
 
 ### Moving the 96-byte finish to Metal
@@ -30,7 +32,7 @@ Each worker binary completed **786,432 tickets across 48 offline jobs** and retu
 
 ## Dense exhaustive mining on M1 Max
 
-On a captured Kepler job that selected exhaustive scanning, the 32-core M1 Max improved from **1.28 to 2.14 MH/s** (+67.24%). Over four matched 16-second visits the miner returned **504 verified shares before the next header arrived**, up from 332. On held-out TESS weights, exhaustive throughput rose from **1.43 to 2.43 MH/s** (+69.57%). The GPU computes every ticket with 8×8 SIMD-group matrix operations, staging 128 input columns at a time.
+On a captured Kepler job that selected exhaustive scanning, the 32-core M1 Max improved from **1.28 to 2.14 MH/s** (+67.24%). Over four matched 16-second visits the miner returned **504 verified shares before the next header arrived**, up from 332. On held-out TESS weights, exhaustive throughput rose from **1.43 to 2.43 MH/s** (+69.57%). That benchmark used 8×8 SIMD-group matrix operations and staged 128 input columns at a time.
 
 The CPU also writes the model’s dense factors straight into the GPU-visible table. Median time from a changed job to the first verified solution fell from **173 to 160 ms on Kepler** and **122 to 107 ms on TESS**. [Matched tickets, share delivery and replay instructions](pow/bench/results/2026-11-29-dense/README.md)
 
