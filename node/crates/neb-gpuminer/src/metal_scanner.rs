@@ -14,6 +14,8 @@ use std::borrow::Cow;
 use crate::{DigestBuffer, Scanner};
 #[path = "metal_combined.rs"]
 mod metal_combined;
+#[path = "metal_pairs.rs"]
+pub mod metal_pairs;
 pub use metal_combined::{MetalCombiner, MetalDigestBuffer};
 #[path = "metal_ahead.rs"]
 mod metal_ahead;
@@ -344,6 +346,9 @@ struct Combos {
     last_slice: std::time::Instant,
     slice_delay: std::time::Duration,
     reuse: Option<PairReuse>,
+    builder: Option<metal_pairs::Build>,
+    triples: Option<metal_pairs::Triples>,
+    single_hidden: Option<Buffer>,
 }
 
 // Reassess a marginal model after it has accumulated real mining time.
@@ -356,8 +361,10 @@ struct RetryScreen {
 }
 
 struct PairReuse {
+    ordered_ids: Option<Vec<u32>>,
     ranks: Buffer,
     old_values: Buffer,
+    old_triples: Option<metal_pairs::Previous>,
     ready: u32,
 }
 
@@ -373,10 +380,29 @@ impl Combos {
         len: usize,
         limit: usize,
     ) -> Result<(), String> {
+        let cmd = self.submit_slice(queue, rows, pipeline, offset, first, len, limit)?;
+        cmd.wait_until_completed();
+        if cmd.status() != MTLCommandBufferStatus::Completed {
+            return Err("digest table slice failed".into());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_slice(
+        &self,
+        queue: &CommandQueue,
+        rows: &Buffer,
+        pipeline: &(ComputePipelineState, u64),
+        offset: usize,
+        first: usize,
+        len: usize,
+        limit: usize,
+    ) -> Result<metal::CommandBuffer, String> {
         autoreleasepool(|| {
             let args = [first as u32, limit as u32, self.args[2]];
-            let cmd = queue.new_command_buffer();
-            let e = cmd.new_compute_command_encoder();
+            let cmd = metal_combined::checked_command(queue)?;
+            let e = metal_combined::checked_encoder(cmd)?;
             e.set_compute_pipeline_state(&pipeline.0);
             if let Some(active) = &self.active_outputs {
                 e.set_buffer(10, Some(active), 0);
@@ -393,11 +419,7 @@ impl Combos {
             e.dispatch_thread_groups(MTLSize::new(len as u64, 1, 1), MTLSize::new(pipeline.1, 1, 1));
             e.end_encoding();
             cmd.commit();
-            cmd.wait_until_completed();
-            if cmd.status() != MTLCommandBufferStatus::Completed {
-                return Err("digest table slice failed".to_string());
-            }
-            Ok(())
+            Ok(cmd.to_owned())
         })
     }
     fn advance(&mut self, queue: &CommandQueue, rows: &Buffer) -> Result<(), String> {
@@ -1057,7 +1079,8 @@ impl MetalScanner {
             return Err("combination table exceeds the replay budget or is empty".into());
         }
         let layout = PairTuning::production(self.compact_tickets, self.dataset.n()).ranks;
-        let ranks = ComboRanks::prepare(&self.device, &rows.live, n, layout)?;
+        let order = self.reuse_hint.as_ref().and_then(|r| r.ordered_ids.as_deref());
+        let ranks = ComboRanks::prepare(&self.device, &rows.live, n, layout, order)?;
         let values = shared_buffer(&self.device, bytes.max(32))?;
         let reuse = self.reuse_hint.take();
         let build_kind = if reuse.is_some() { 4 } else { 2 };
@@ -1100,6 +1123,9 @@ impl MetalScanner {
             last_slice: std::time::Instant::now(),
             slice_delay: std::time::Duration::ZERO,
             reuse,
+            builder: None,
+            triples: None,
+            single_hidden: None,
         });
         if progressive {
             return Ok(());
@@ -1276,6 +1302,9 @@ impl MetalScanner {
 }
 
 impl Scanner for MetalScanner {
+    fn metal_scanner(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
     fn set_combined_mode(&mut self, combined: bool) -> Result<(), String> {
         if self.combined == combined {
             return Ok(());
@@ -1415,6 +1444,12 @@ impl Scanner for MetalScanner {
         let len = STRIDE * n;
         // The skipped-copy benchmark keeps its old staging path. Normal mining writes
         // directly into the next shared buffer while the previous rows remain available for exact reuse checks.
+        if self.skip_unchanged
+            && let Some(c) = self.rows.as_mut().and_then(|r| r.combos.as_mut())
+        {
+            // Only this benchmark mode overwrites the current row buffer in place.
+            drop(c.builder.take());
+        }
         let next = if self.skip_unchanged {
             None
         } else {
@@ -1436,7 +1471,9 @@ impl Scanner for MetalScanner {
         // lookups. On a cold start or a density change, the existing lazy builder is available.
         let allow_screen = self.allow_screen && !self.combined;
         let bench_singles = cfg!(feature = "metal-bench") && !self.combined;
-        let expect_singles = bench_singles
+        let paired = self.combined && self.allow_screen && metal_pairs::enabled() && is_m1_max(&self.device);
+        let expect_singles = paired
+            || bench_singles
             || self.host_mask & 4 != 0
             || (allow_screen && self.host_mask & 8 != 0 && !self.wide_exhaustive);
         let precomputed =
@@ -1472,7 +1509,7 @@ impl Scanner for MetalScanner {
             }
         }
         let try_screen = allow_screen && sparse;
-        let singles = if bench_singles || try_screen || self.host_mask & 4 != 0 {
+        let singles = if paired || bench_singles || try_screen || self.host_mask & 4 != 0 {
             Some(match precomputed {
                 Some(b) => b,
                 None => mapped_single_lookup(&self.device, &table, threads)?,
@@ -1505,12 +1542,20 @@ impl Scanner for MetalScanner {
             // If fewer than 10% of pairs can survive, a second random GPU read
             // and transient old table are unlikely to repay their cost.
             if old.args[0] > 0 && same * (same + 1) * 10 > remap.len() * (remap.len() + 1) {
+                let ordered_ids = old.triples.as_ref().map(|_| metal_pairs::stable_order(&live, &mut remap));
                 let ranks = shared_buffer(&self.device, remap.len() * 4)?;
                 // SAFETY: new aligned shared storage with one u32 for every rank.
                 unsafe {
                     std::ptr::copy_nonoverlapping(remap.as_ptr(), ranks.contents().cast(), remap.len());
                 }
-                self.reuse_hint = Some(PairReuse { ranks, old_values: old.values.clone(), ready: old.args[0] });
+                let old_triples = old.triples.as_ref().and_then(|t| t.previous(&ranks, &remap));
+                self.reuse_hint = Some(PairReuse {
+                    ordered_ids,
+                    ranks,
+                    old_values: old.values.clone(),
+                    old_triples,
+                    ready: old.args[0],
+                });
             }
         }
         #[cfg(feature = "metal-bench")]
@@ -1635,7 +1680,12 @@ mod tests {
         scanner.set_combined_mode(true).unwrap();
         scanner.set_weights(&model).unwrap();
         assert!(scanner.rows.as_ref().unwrap().combos.is_none());
-        assert!(scanner.rows.as_ref().unwrap().singles.is_none());
+        // Combined pairs stage singleton digests on upload. Pair tables are
+        // created only after the worker checks the target and both models.
+        assert_eq!(
+            scanner.rows.as_ref().unwrap().singles.is_some(),
+            metal_pairs::enabled() && is_m1_max(&scanner.device)
+        );
         assert_eq!(scanner.mining_mode(), Some("exhaustive"));
         assert!(ahead.prepare(&[0; 32], &[]).is_ok());
 

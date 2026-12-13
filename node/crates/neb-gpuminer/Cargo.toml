@@ -85,3 +85,7 @@ required-features = ["metal"]
 [[example]]
 name = "metal_combined_finish"
 required-features = ["metal"]
+
+[[example]]
+name = "combined_pairs"
+required-features = ["metal"]

@@ -4,6 +4,9 @@ set -eu
 umask 077
 sky_args=()
 trace_args=()
+pair_env=()
+trial_args=()
+duration=86400
 explicit_pools=()
 pool_strategy=LowestTCPLatency
 strategy_explicit=0
@@ -18,6 +21,17 @@ while (( $# )); do
         strategy_explicit=1
       fi
       shift 2 ;;
+    --trial-30m)
+      (( $# >= 2 )) && [[ -s "$2" ]] || { print -u2 "Pass the current miner's events.jsonl to --trial-30m"; exit 1; }
+      duration=1800
+      trial_args=(--trial-baseline-log "${2:A}")
+      shift 2 ;;
+    --combined-triples)
+      pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1 NEB_CACHE_EXPERIMENT=triples)
+      shift ;;
+    --combined-pairs)
+      pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1)
+      shift ;;
     --trace-tess-shares)
       trace_args=(--trace-tess-shares)
       shift ;;
@@ -27,12 +41,16 @@ while (( $# )); do
       shift 2 ;;
     -h|--help)
       print 'start-neb.command [--pool URL ...] [--pool-strategy LowestTCPLatency|LowestStratumLatency|LeastBusy]'
-      print '                  [--trace-tess-shares]'
+      print '                  [--trace-tess-shares] [--combined-pairs|--combined-triples] [--trial-30m BASELINE_EVENTS]'
+      print 'The 30-minute trial pauses the baseline, enables experimental triples, then resumes it.'
       print '                  [--sky http://HOST:PORT [--sky-threads N] [--sky-address ADDRESS] [--sky-device TEXT]]'
       exit 0 ;;
     *) print -u2 "Unknown option: $1"; exit 1 ;;
   esac
 done
+if (( ${#trial_args} )); then
+  pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1 NEB_CACHE_EXPERIMENT=triples)
+fi
 root=${0:A:h}
 cd "$root"
 python=/Library/Frameworks/Python.framework/Versions/3.11/bin/python3
@@ -80,6 +98,10 @@ for pid in ${(f)"$(/usr/bin/pgrep -U "$EUID" -f '[/ ]test_metal_stratum[.]py[[:s
     /^n/ && w && index(substr($0,2),dir)==1 && /[.]jsonl$/ {print substr($0,2); exit}')
   [[ -n "$active" ]] || continue
   cmd=$(/bin/ps -ww -p "$pid" -o command=)
+  if (( ${#pair_env} )); then
+    print -u2 'A worker is already running. Stop it before starting combined pair lookups.'
+    exit 1
+  fi
   if (( ${#sky_args} )); then
     print -u2 'A worker is already running. Stop it before launching with sky options, or omit the options to open its dashboard.'
     exit 1
@@ -103,8 +125,8 @@ if [[ -z "$log" ]]; then
   log="$dir/events.jsonl"
   pool_args=()
   for endpoint in "${pool_urls[@]}"; do pool_args+=(--pool "$endpoint"); done
-  terminal "NEB · Pool worker" /usr/bin/caffeinate -i "$python" -u "$root/tools/test_metal_stratum.py" \
-    "${pool_args[@]}" --pool-strategy "$pool_strategy" --worker "$worker" --selective --tess-ahead --duration 86400 \
+  terminal "NEB · Pool worker" /usr/bin/caffeinate -i "${pair_env[@]}" "$python" -u "$root/tools/test_metal_stratum.py" \
+    "${pool_args[@]}" --pool-strategy "$pool_strategy" --worker "$worker" --selective --tess-ahead --duration "$duration" "${trial_args[@]}" \
     --pause-file "$dir/PAUSE" --log "$log" "${trace_args[@]}" "${sky_args[@]}"
   for attempt in {1..100}; do
     [[ -s "$log" ]] && break

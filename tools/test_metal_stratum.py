@@ -818,6 +818,7 @@ if __name__ == "__main__":
     parser.add_argument("--pool-strategy", choices=STRATEGIES, default=DEFAULT_STRATEGY,
                         help="endpoint ranking (default: %(default)s; LeastBusy uses a responsiveness proxy)")
     parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--trial-baseline-log", type=Path, help="pause another local supervisor during a timed trial")
     parser.add_argument("--duration", type=float, help="mine for this many seconds from first dispatched job")
     parser.add_argument("--selective", action="store_true", help="validate and select GPU sparse screening per model")
     parser.add_argument("--tess-ahead", action="store_true", help="prepare early TESS weights while Kepler is active")
@@ -844,6 +845,8 @@ if __name__ == "__main__":
         parser.error("--trace-tess-shares requires --log")
     if args.worker and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", args.worker):
         parser.error("invalid worker name")
+    if args.trial_baseline_log and args.duration != 1800:
+        parser.error("a local trial requires --duration 1800")
     if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
         parser.error("duration must be positive")
     try:
@@ -857,7 +860,25 @@ if __name__ == "__main__":
     outcome = "failed"
     try:
         watchdog = args.timeout if not args.duration else args.duration + 60 + (3600 if args.pause_file else 0)
-        asyncio.run(asyncio.wait_for(supervise(args, monitor), watchdog))
+        if args.trial_baseline_log:
+            from metal_trial import timed_trial
+
+            async def trial():
+                finished = None
+                try:
+                    async with timed_trial(args.trial_baseline_log, monitor.event):
+                        try:
+                            await asyncio.wait_for(supervise(args, monitor), args.duration + 90)
+                        finally:
+                            finished = time.monotonic()
+                finally:
+                    # Restoring the other supervisor is outside the timed visit.
+                    if finished is not None:
+                        monitor.paused_s += time.monotonic() - finished
+
+            asyncio.run(trial())
+        else:
+            asyncio.run(asyncio.wait_for(supervise(args, monitor), watchdog))
         outcome = "completed" if monitor.counts["accepted"] else "no_pool_acceptance"
         if outcome != "completed":
             sys.exit(1)
