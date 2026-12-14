@@ -38,8 +38,14 @@ Allow up to 5.35 GiB per triple table plus scratch space. Two tables can coexist
 
 Press **Control-C** in the worker window to stop mining. **q** closes only the dashboard.
 
-## Performance
+## M1 Max performance
 
-An M1 Max averaged **121.30 MH/s** in a [five-minute offline replay](pow/bench/results/2026-12-13-kepler-batches/README.md), including startup. The test used triples and four Sky threads processing synthetic data. Live rates vary with model weights and how often they change.
+One live session averaged **119.19 MH/s** during active mining. Sky Search was idle with four threads enabled when the dashboard was captured.
+
+![Edited dashboard view at 10m 28s showing 119.28 MH/s active, 123.67 MH/s peak and 36 accepted shares with no rejections or stales](docs/images/metal-dashboard-combined.png)
+
+*AI-edited dashboard view at 10m 28s. The readings match the original capture.*
+
+A [five-minute offline replay](pow/bench/results/2026-12-13-kepler-batches/README.md) averaged **121.30 MH/s** including startup, with triples and four Sky threads processing synthetic data. Rates vary with model weights and how often they change.
 
 [Mining guide](docs/metal-mining.md) · [CPU verification](docs/metal-mining.md#verify-the-build-offline) · [NEB 1.1.0 compatibility](docs/metal-combined-ticket.md) · [Upstream NEB](https://github.com/SilasEigen/neb) · [Apache 2.0](LICENSE)
