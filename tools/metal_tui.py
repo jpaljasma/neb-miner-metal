@@ -67,6 +67,13 @@ def work_time(ns):
     return f"{minutes}m {seconds:02}s"
 
 
+def pool_host(endpoint):
+    try:
+        return endpoint_url(endpoint).netloc if isinstance(endpoint, str) else None
+    except ValueError:
+        return None
+
+
 @dataclass
 class ModelStats:
     tickets: int = 0
@@ -144,11 +151,31 @@ class Session:
             self.sky_threads = r.get("sky_threads", 0)
         elif name == "pool_selected":
             # The adapter emits this only after opening the mining socket.
-            endpoint = r.get("endpoint")
-            try:
-                self.pool_server = endpoint_url(endpoint).netloc if isinstance(endpoint, str) else None
-            except ValueError:
-                self.pool_server = None
+            self.pool_server = pool_host(r.get("endpoint"))
+        elif name == "pool_health_check":
+            message = f"Pool check · {r['healthy']}/{r['total']} healthy"
+            current, best = pool_host(r.get("current")), pool_host(r.get("best"))
+            current_ms, best_ms = r.get("current_ms"), r.get("best_ms")
+            if best is None or best_ms is None:
+                message += " · no candidate"
+            elif best == current:
+                message += f" · subscribe RTT {best_ms:.0f} ms · current fastest"
+            else:
+                if current_ms is None:
+                    message += f" · subscribe RTT {best_ms:.0f} ms · current missed"
+                else:
+                    message += f" · subscribe RTT {current_ms:.0f}→{best_ms:.0f} ms"
+                streak = r.get("consecutive_better")
+                if r.get("cooldown_s"):
+                    message += f" · cooldown {r['cooldown_s']}s"
+                elif r.get("wins_required"):
+                    message += f" · auto {streak}/{r['wins_required']}"
+                elif streak:
+                    message += f" · {streak} better in a row"
+                message += f" · {best}"
+        elif name == "pool_health_switch":
+            target = pool_host(r.get("target"))
+            message = f"Pool switch requested → {target or 'unknown endpoint'}"
         elif name in ("pool_authorization_refused", "pool_selection_failed"):
             self.pool_server = None
         elif name == "miner_started":
@@ -256,6 +283,10 @@ class Session:
                 sky_rows = [row for row in self.recent if row[1].startswith("sky_")]
                 if len(sky_rows) >= 4:
                     self.recent.remove(sky_rows[0])
+            elif name in ("pool_health_check", "pool_health_switch"):
+                previous = next((row for row in self.recent if row[1] == name), None)
+                if previous is not None:
+                    self.recent.remove(previous)
             self.recent.append((dt.astimezone().strftime("%H:%M:%S"), name, message))
 
     def solo_advisory(self, now, width=58):

@@ -19,7 +19,7 @@ import struct
 import sys
 import time
 
-from metal_pool_endpoints import (DEFAULT_STRATEGY, STRATEGIES, SUBSCRIBE_PARAMS, PoolSelector,
+from metal_pool_endpoints import (DEFAULT_STRATEGY, STRATEGIES, SUBSCRIBE_PARAMS, PoolSelector, PoolHealth,
                                   open_pool, pool_endpoints, subscription, write_request as request)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +78,8 @@ class Monitor:
         if self.log:
             self.log.write(json.dumps(record, allow_nan=False) + "\n")
         if event in {"authorized", "reconnect", "error", "summary", "first_job",
-                     "pool_selected", "pool_selection_failed", "rejected", "unconfirmed",
+                     "pool_selected", "pool_selection_failed", "pool_health_check", "pool_health_switch",
+                     "rejected", "unconfirmed",
                      "unknown_method", "unexpected_response"}:
             print(json.dumps(record), flush=True)
 
@@ -335,7 +336,7 @@ async def read_miner(reader):
     return message[0], message[1:]
 
 
-async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=False):
+async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=False, health=None):
     reader, writer = pool
     miner_in, miner_out = worker
     try:
@@ -367,6 +368,8 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
     last_notify = None
     hint_timer = None
     hint_key = None
+    health_task = None
+    switch_target = None
 
     def model_cache(slot):
         # neb-pool/1 deduplicates announcements by hash. Both pinned mainnet slots use KEP1.
@@ -450,12 +453,23 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                 job_deadline = now + 4
             if draining and (not pending or now >= job_deadline):
                 return
-            if now >= job_deadline:
+            if health_task is not None and health_task.done():
+                switch_target = health_task.result()
+                health_task = None
+            if not draining and switch_target is not None and not pending and pool_flush is None:
+                endpoint, latency = switch_target
+                monitor.event("pool_health_switch", current=health.selector.selected, target=endpoint,
+                              stratum_subscribe_ms=round(latency, 3))
+                return switch_target
+            if (health is not None and health_task is None and switch_target is None and not draining
+                    and health.due(now)):
+                health_task = asyncio.create_task(health.check(monitor.event))
+            if switch_target is None and now >= job_deadline:
                 raise Reconnect("no fresh job within watchdog interval")
-            ack_left = min((v[1] + ACK_TIMEOUT_S - now for v in pending.values()), default=float("inf"))
+            ack_left = min((sent + ACK_TIMEOUT_S - now for _, sent in pending.values()), default=float("inf"))
             if ack_left <= 0:
                 raise Reconnect("pool share acknowledgement timeout")
-            if authorized and not draining and miner_flush is None:
+            if authorized and not draining and switch_target is None and miner_flush is None:
                 if buffered_job is not None:
                     latest_job = buffered_job
                     buffered_job = None
@@ -469,13 +483,16 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                         monitor.event("extranonce_roll")
                     roll_id = None
             reads = [pool_read]
+            if health_task is not None:
+                reads.append(health_task)
             if pool_flush is not None:
                 reads.append(pool_flush)
-            elif len(pending) < MAX_PENDING and not draining:
+            elif len(pending) < MAX_PENDING and not draining and switch_target is None:
                 reads.append(miner_read)
             if miner_flush is not None:
                 reads.append(miner_flush)
-            timeout = min(job_deadline-now, ack_left, 1, float("inf") if draining else monitor.remaining())
+            job_left = job_deadline - now if switch_target is None or draining else float("inf")
+            timeout = min(job_left, ack_left, 1, float("inf") if draining else monitor.remaining())
             ready, _ = await asyncio.wait(reads, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
             if pool_read in ready:
                 line = pool_read.result()
@@ -506,6 +523,8 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                     latency_ms = round((time.monotonic() - sent) * 1000, 2)
                     if msg.get("result") is True and not msg.get("error"):
                         monitor.slots[slot] += 1
+                        if health is not None:
+                            health.note_accepted(time.monotonic())
                         monitor.event("accepted", slot=slot, request=number, difficulty=str(share_diff),
                                       latency_ms=latency_ms)
                         if not monitor.duration:
@@ -531,6 +550,8 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                                 del jobs[local_id]
                         else:
                             raise RuntimeError(f"pool rejected share (code {code})")
+                        if health is not None and not draining and switch_target is None:
+                            health.note_rejection(code, job.job_id, time.monotonic())
                 elif method == "mining.set_difficulty":
                     if official:
                         raise ValueError("unexpected positional protocol difficulty")
@@ -607,14 +628,14 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
                     monitor.event("unknown_method", method=re.sub(r"[^a-z_.]", "?", str(method)[:64]))
                 else:
                     monitor.event("unexpected_response", request=number if type(number) is int else None)
-            if miner_read in ready and pool_flush is None and not draining:
+            if miner_read in ready and pool_flush is None and not draining and switch_target is None:
                 kind, payload = miner_read.result()
                 if kind == 6:
                     # Give the already-pending pool read one event-loop turn. A clean
                     # notification can follow other buffered messages. Keep this exact
                     # miner frame until those updates have retired any invalid jobs.
                     await asyncio.sleep(0)
-                    if pool_read.done():
+                    if pool_read.done() or (health_task is not None and health_task.done()):
                         continue
                 miner_read = asyncio.create_task(read_miner(miner_in))
                 # The miner sends a Share for every hit, including block candidates.
@@ -657,7 +678,7 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
             hint_timer.cancel()
         for number, (job, _) in pending.items():
             monitor.event("unconfirmed", request=number, slot=job.slot)
-        tasks = [t for t in (pool_read, miner_read, pool_flush, miner_flush) if t is not None]
+        tasks = [t for t in (pool_read, miner_read, pool_flush, miner_flush, health_task) if t is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -721,14 +742,15 @@ async def run(args, monitor):
                 exited.cancel()
                 await asyncio.gather(exited, return_exceptions=True)
         try:
-            active = asyncio.create_task(session(pool, worker, login, monitor, proc.stdin, share_timing=share_timing))
+            active = asyncio.create_task(session(pool, worker, login, monitor, proc.stdin, share_timing=share_timing,
+                                                 health=PoolHealth(monitor.pool_selector)))
             try:
                 done, _ = await asyncio.wait([log_reader, active], return_when=asyncio.FIRST_COMPLETED)
                 if log_reader in done and not active.done():
                     await log_reader
                     if monitor.remaining() > 0:
                         raise LocalReconnect("local miner ended")
-                await active
+                return await active
             finally:
                 active.cancel()
                 await asyncio.gather(active, return_exceptions=True)
@@ -768,8 +790,11 @@ async def supervise(args, monitor):
         monitor.connection += 1
         accepted = monitor.counts["accepted"]
         try:
-            await run(args, monitor)
-            return
+            switch_target = await run(args, monitor)
+            if switch_target is None:
+                return
+            monitor.pool_selector.prefer_health_target(*switch_target)
+            failures = 0
         except Pause:
             if monitor.counts["accepted"] > accepted:
                 monitor.pool_selector.accepted()

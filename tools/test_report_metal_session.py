@@ -93,6 +93,15 @@ class ShareTimingReport(unittest.TestCase):
                              dict(base, event="accepted", slot=2, request=5, latency_ms=15),
                              dict(base, event="slot_sample", slot=2, evaluated=64, screened=64, work_ns=1000000))
             self.assertEqual(combined["slots"]["Combined"]["evaluated"], 64)
+            self.assertEqual(combined["slots"]["Combined"]["stale_pct"], 0)
+            self.assertIsNone(combined["slots"]["TESS"]["stale_pct"])
+            replies = phase(dict(base, event="job", slot=2),
+                            *(dict(base, event="submitted", slot=2, request=i) for i in range(5)),
+                            dict(base, event="accepted", slot=2, request=0, latency_ms=10),
+                            dict(base, event="rejected", slot=2, request=1, code=21),
+                            dict(base, event="rejected", slot=2, request=2, code=23),
+                            dict(base, event="unconfirmed", slot=2, request=3))
+            self.assertAlmostEqual(replies["slots"]["Combined"]["stale_pct"], 100 / 3)
             self.assertEqual([s["accepted"] for s in combined["slots"].values()], [0, 0, 1])
             result = phase({**base, **submission()}, {**base, **timing()})
             self.assertEqual(result["slots"]["TESS"]["share_timing"]["matched"], 1)

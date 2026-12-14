@@ -314,6 +314,63 @@ class Dashboard(unittest.TestCase):
         draw(screen, state, "80%", (1, 2, 3), state.last)
         self.assertTrue(any(c.args[2][:c.args[3]].endswith("…:7804") for c in screen.addnstr.call_args_list))
 
+    def test_health_check_and_switch_leave_connected_server_in_place(self):
+        state = Session()
+        current = "stratum+tcp://primary.example:7804"
+        candidate = "stratum+tcp://candidate.example:7804"
+
+        def event(name, conn=1, **fields):
+            state.update(dict(utc="2026-11-27T12:00:00+00:00", connection=conn, event=name, **fields))
+
+        event("pool_selected", endpoint=current)
+        event("tcp_connected")
+        event("pool_health_check", current=current, best=candidate, current_ms=82, best_ms=30,
+              healthy=2, total=3, consecutive_better=2)
+        event("pool_health_switch", current=current, target=candidate)
+        self.assertEqual(state.pool_server, "primary.example:7804")
+        self.assertEqual(state.status, "Connected")
+
+        screen = Mock()
+        screen.getmaxyx.return_value = (40, 140)
+        draw(screen, state, "80%", (1, 2, 3), state.last)
+        visible = "\n".join(c.args[2][:c.args[3]] for c in screen.addnstr.call_args_list)
+        self.assertIn("Pool check · 2/3 healthy · subscribe RTT 82→30 ms · 2 better in a row", visible)
+        self.assertIn("· candidate.example:7804", visible)
+        self.assertIn("Pool switch requested → candidate.example:7804", visible)
+
+        event("pool_selected", 2, endpoint=candidate)
+        self.assertEqual(state.pool_server, "candidate.example:7804")
+
+    def test_health_activity_retains_pool_events_and_hides_invalid_endpoints(self):
+        state = Session()
+        current = "stratum+tcp://primary.example:7804"
+        invalid = "stratum+tcp://user:secret@example.net:7804"
+
+        def event(name, **fields):
+            state.update(dict(utc="2026-11-27T12:00:00+00:00", connection=1, event=name, **fields))
+
+        event("authorized")
+        event("rejected", slot=0, code=21)
+        for _ in range(15):
+            event("pool_health_check", current=current, best=current, current_ms=40, best_ms=40,
+                  healthy=1, total=2, consecutive_better=0)
+        self.assertTrue(state.recent[-1][2].endswith("subscribe RTT 40 ms · current fastest"))
+        for seconds, label in [(0, "auto 2/3"), (45, "cooldown 45s")]:
+            event("pool_health_check", current=current, best="stratum+tcp://candidate.example:7804",
+                  current_ms=100, best_ms=87, healthy=2, total=2, consecutive_better=2,
+                  wins_required=3, cooldown_s=seconds)
+            self.assertIn(label, state.recent[-1][2])
+        event("pool_health_check", current=current, best=invalid, current_ms=None, best_ms=None,
+              healthy=0, total=2, consecutive_better=0)
+        event("pool_health_switch", current=current, target=invalid)
+
+        self.assertEqual([row[1:] for row in state.recent], [
+            ("authorized", "Pool login accepted"),
+            ("rejected", "Kepler share rejected · code 21"),
+            ("pool_health_check", "Pool check · 0/2 healthy · no candidate"),
+            ("pool_health_switch", "Pool switch requested → unknown endpoint"),
+        ])
+
     def test_slot_rate_peak_and_replies_stay_with_original_model(self):
         s=Session()
         def add(event,**kw):

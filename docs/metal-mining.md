@@ -26,7 +26,7 @@ To [report a benchmark](https://github.com/jpaljasma/neb-miner-metal/issues/new)
 
 ## Pool settings
 
-Save your NEB payout address in `.neb-payout-address` in the repository root. The Python 3 launcher defaults to Suprnova’s eight PPLNS regions on TCP port 7804. It probes the candidates when connecting and keeps the selected connection until it ends. [Suprnova pool setup](https://neb.suprnova.cc/StartMining.html)
+Save your NEB payout address in `.neb-payout-address` in the repository root. The Python 3 launcher defaults to Suprnova’s eight PPLNS regions on TCP port 7804. It probes the candidates when connecting. Add `--pool-strategy LowestStratumLatency` to keep checking regions during mining. [Suprnova pool setup](https://neb.suprnova.cc/StartMining.html)
 
 Follow the [launch instructions](../README.md#mine-with-suprnova) to start the worker and dashboard in separate Terminal windows. Stop any worker in another checkout before starting a new session.
 
@@ -44,6 +44,14 @@ A single official URL **in the file** enables all regions on that transport and 
 | `LowestTCPLatency` (default) | Time to open a TCP connection. |
 | `LowestStratumLatency` | Time for an established connection to return a valid NEB subscription response. |
 | `LeastBusy` | Recent connection failures, then subscription response time above the measured TCP connection time. This estimates responsiveness. Suprnova does not publish a load counter for each region. |
+
+**Automatic switching.** With `LowestStratumLatency` and multiple eligible regions, the adapter checks subscription latency every minute while mining. It switches when the same region wins three checks in a row by at least **10 ms and 10%** each time. Recent Activity shows progress (for example, `auto 2/3`) or the cooldown. A tie, a missing measurement for the current region or an insufficient lead resets the count.
+
+Two wins suffice after stale replies on two distinct jobs in the last 100 replies on this connection, both within 30 minutes and one within five minutes. Three stales across two jobs in five minutes also qualify.
+
+With `LowestTCPLatency` or `LeastBusy`, probes run once a minute for five minutes after a stale or low-difficulty rejection. Switching requires three stales across two jobs in five minutes and two consecutive wins by at least 20 ms and 20%.
+
+Probes use anonymous subscriptions. The adapter waits for pending replies before switching and allows at most one planned switch every ten minutes. A single explicit endpoint stays pinned. Subscription latency estimates responsiveness. Check pool replies to measure the actual stale rate.
 
 To compare two servers by subscription time, set `POOL_A` and `POOL_B` to their Stratum URLs.
 
