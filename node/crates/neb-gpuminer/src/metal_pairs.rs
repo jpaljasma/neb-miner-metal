@@ -600,8 +600,12 @@ fn eligible(ranks: impl Iterator<Item = u32>, pairs: u32, triples: u32) -> bool 
     }
 }
 
-// Progressive construction bounds the time spent on a superseded model.
-// Until both tables have a useful intersection, continue exhaustive work.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Plan {
+    Building,
+    Scan(u32),
+}
+
 #[derive(Default)]
 pub(crate) struct PairMiner {
     scan: Option<PairScan>,
@@ -610,7 +614,6 @@ pub(crate) struct PairMiner {
     disabled: bool,
     audited: bool,
     screened_since_audit: u64,
-    batch_size: u32,
 }
 
 impl PairMiner {
@@ -623,11 +626,11 @@ impl PairMiner {
         eprintln!("Metal combined pairs disabled: {reason}; using exhaustive scanner");
     }
 
-    fn prepare(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Result<bool, String> {
+    fn prepare(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Result<Option<Plan>, String> {
         let mut probability = 1.;
         let mut can_triple = self.options.triples;
         for (slot, s) in slots.iter().enumerate() {
-            let Some(rows) = s.rows.as_ref() else { return Ok(false) };
+            let Some(rows) = s.rows.as_ref() else { return Ok(None) };
             let n = rows.live.len();
             if !s.combined
                 || !s.allow_screen
@@ -636,14 +639,14 @@ impl PairMiner {
                 || n == 0
                 || n > 16384
             {
-                return Ok(false);
+                return Ok(None);
             }
             let active = rows
                 .combos
                 .as_ref()
                 .map_or_else(|| rows.live.iter().filter(|&&v| v).count(), |c| c.ranks.live_ids().len());
             if active > 6000 {
-                return Ok(false);
+                return Ok(None);
             }
             if slot == 1 {
                 // Do not pay for a third-rank selector on a pairs-only model.
@@ -653,7 +656,7 @@ impl PairMiner {
         }
         // At 500 million screens/s a 0.5% joint rate yields 2.5 million tickets/s.
         if probability < 0.005 {
-            return Ok(false);
+            return Ok(None);
         }
         if self.scan.as_ref().is_none_or(|scan| scan.can_triple != can_triple) {
             self.scan = Some(PairScan::configured(slots[0], true, true, self.options, can_triple)?);
@@ -698,7 +701,7 @@ impl PairMiner {
             }
             let [ready, _, total] = c.args;
             if c.builder.is_none() && ready < total {
-                let len = (total - ready).min(if self.options.triples { 1 << 18 } else { 65536 });
+                let len = (total - ready).min(if self.options.triples { 1 << 20 } else { 65536 });
                 if let Some(pipeline) = self.scan.as_ref().and_then(|s| s.triple_builder.as_ref()) {
                     c.cached_pair_slice(&s.queue, &rows.buffer, pipeline, ready, len)?;
                     if c.args[0] == total {
@@ -748,21 +751,22 @@ impl PairMiner {
                 c.builder = Some(task);
             }
         }
-        self.batch_size = if self.options.triples { screen_size(kepler, settled) } else { CAP };
-        Ok(available >= 0.004)
+        // A synchronous slice has advanced the prefix. Recheck the job before
+        // building more, without reserving an expensive exhaustive batch.
+        if available < 0.004 {
+            return Ok(self.options.triples.then_some(Plan::Building));
+        }
+        let size = if self.options.triples { screen_size(kepler, settled) } else { CAP };
+        Ok(Some(Plan::Scan(size)))
     }
 
-    pub(crate) fn batch_size(&self) -> u32 {
-        self.batch_size
-    }
-
-    pub(crate) fn available(&mut self, slots: &mut [&mut MetalScanner; 2]) -> bool {
+    pub(crate) fn plan(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Option<Plan> {
         if self.disabled {
-            return false;
+            return None;
         }
         self.prepare(slots).unwrap_or_else(|e| {
             self.disable(&e);
-            false
+            None
         })
     }
 
@@ -899,6 +903,45 @@ mod tests {
             Some(pin.as_bytes()),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
+    fn cold_pairs_advance_to_a_productive_batch() -> Result<(), String> {
+        if !enabled() {
+            return Ok(());
+        }
+        let ds = public_data();
+        let mut a = MetalScanner::for_slot(ds[0].clone(), 0)?;
+        let mut b = MetalScanner::for_slot(ds[1].clone(), 1)?;
+        let mut slots = [&mut a, &mut b];
+        let weights = [
+            include_bytes!("../../../../pow/bench/results/2026-11-28-m1-max/fixtures/kepler-C.weights"),
+            include_bytes!("../../../../pow/bench/results/2026-11-28-m1-max/fixtures/tess-C.weights"),
+        ];
+        for (s, bytes) in slots.iter_mut().zip(weights) {
+            s.enable_screen();
+            s.set_combined_mode(true)?;
+            s.set_weights(&Model::from_packed(Arch::Kep1, bytes)?)?;
+        }
+        let mut miner =
+            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
+        let mut previous = 0;
+        for _ in 0..20 {
+            match miner.prepare(&mut slots)? {
+                Some(Plan::Building) => {
+                    let ready = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().args[0];
+                    assert!(ready > previous);
+                    previous = ready;
+                }
+                Some(Plan::Scan(size)) => {
+                    assert!(previous > 0 && size > 0);
+                    return Ok(());
+                }
+                None => return Err("unexpected exhaustive fallback during cold start".into()),
+            }
+        }
+        Err("cold start did not reach a productive batch".into())
     }
 
     #[test]
@@ -1253,7 +1296,7 @@ mod tests {
                 assert!(slots[1].rows.as_ref().unwrap().combos.is_none());
             }
             for _ in 0..300 {
-                if miner.prepare(&mut slots)? {
+                if matches!(miner.prepare(&mut slots)?, Some(Plan::Scan(_))) {
                     break;
                 }
             }
@@ -1322,7 +1365,7 @@ mod tests {
         let fault = miner.mine(&mut slots, &[1; 80], 0, 1, &[255; 32], |_| [0; 32]).unwrap_err();
         assert!(fault.contains("equality probe"));
         miner.disable(&fault);
-        assert!(!miner.available(&mut slots));
+        assert_eq!(miner.plan(&mut slots), None);
         Ok(())
     }
 }

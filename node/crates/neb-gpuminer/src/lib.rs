@@ -482,6 +482,10 @@ struct ReferenceAuditor {
 
 impl ReferenceAuditor {
     fn start(dataset: Arc<dyn Dataset>) -> Option<Self> {
+        Self::with_reference(move |scratch, unit, nonce| reference_ticket(scratch, unit, &*dataset, nonce))
+    }
+
+    fn with_reference(evaluate: impl Fn(&mut ShareBuffers, &Unit, u32) -> [u8; 32] + Send + 'static) -> Option<Self> {
         let (requests, input) = mpsc::sync_channel::<(Arc<Unit>, u32)>(1);
         let (output, results) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -489,7 +493,7 @@ impl ReferenceAuditor {
             .spawn(move || {
                 let mut scratch = ShareBuffers::new();
                 while let Ok((unit, nonce)) = input.recv() {
-                    let ticket = reference_ticket(&mut scratch, &unit, &*dataset, nonce);
+                    let ticket = evaluate(&mut scratch, &unit, nonce);
                     if output.send(ticket).is_err() {
                         break;
                     }
@@ -528,6 +532,33 @@ fn combined_reference_ticket(
         *digest = scratch.slot_digest(model, &*datasets[*dataset as usize], &key, slot);
     }
     combined_ticket(digests, &key)
+}
+
+/// Only the paired Metal path with datasets 0 and 1 in that order calls this.
+/// Both digests still come from the C reference, with one scratch buffer per thread.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn paired_reference_ticket(
+    scratch: &mut ShareBuffers,
+    unit: &Arc<Unit>,
+    datasets: &[Arc<dyn Dataset>],
+    nonce: u32,
+    tess_check: &OnceCell<Option<ReferenceAuditor>>,
+) -> [u8; 32] {
+    debug_assert!(matches!(unit.models.as_slice(), [(0, _), (1, _)]));
+    let checker = tess_check.get_or_init(|| {
+        let ds = datasets[1].clone();
+        ReferenceAuditor::with_reference(move |scratch, unit, nonce| {
+            let key = blake3::hash(&nonce_header(unit, nonce));
+            scratch.slot_digest(&unit.models[1].1, &*ds, key.as_bytes(), 1)
+        })
+    });
+    let Some(pending) = checker.as_ref().and_then(|worker| worker.submit(unit, nonce)) else {
+        return combined_reference_ticket(scratch, unit, datasets, nonce);
+    };
+    let key = *blake3::hash(&nonce_header(unit, nonce)).as_bytes();
+    let first = scratch.slot_digest(&unit.models[0].1, &*datasets[0], &key, 0);
+    let second = pending.recv().unwrap_or_else(|_| scratch.slot_digest(&unit.models[1].1, &*datasets[1], &key, 1));
+    combined_ticket(&[first, second], &key)
 }
 
 /// A fallback can be smaller than the scanner that reserved this range. Finish it in
@@ -689,6 +720,8 @@ pub fn spawn_worker_combined(
         let mut combined_models: Option<Arc<Unit>> = None;
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let mut pairs = metal_scanner::metal_pairs::enabled().then(metal_scanner::metal_pairs::PairMiner::experiment);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let tess_check = OnceCell::new();
         let mut combined_batches = 0u64;
         let mut told = false;
         let mut cache = None;
@@ -793,11 +826,22 @@ pub fn spawn_worker_combined(
                     && matches!(parts.as_slice(), [(0, _), (1, _)])
                     && let [a, b, ..] = lanes.as_mut_slice()
                     && let (Some(a), Some(b)) = (a.device.scanner.metal_scanner(), b.device.scanner.metal_scanner())
-                    && miner.available(&mut [a, b])
+                    && let Some(plan) = miner.plan(&mut [a, b])
                 {
-                    let size = miner.batch_size();
-                    lookup = Some((miner, [a, b]));
-                    size
+                    // A new job may have arrived during synchronous table construction.
+                    // Charge that time even if no nonces have been reserved yet.
+                    match plan {
+                        metal_scanner::metal_pairs::Plan::Scan(size) if !session.superseded(unit) => {
+                            lookup = Some((miner, [a, b]));
+                            size
+                        }
+                        _ => {
+                            session.stats().gpu_slots[COMBINED_GPU_SLOT]
+                                .work_ns
+                                .fetch_add(batch_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            continue 'jobs;
+                        }
+                    }
                 } else {
                     batch
                 };
@@ -812,15 +856,18 @@ pub fn spawn_worker_combined(
 
                 #[cfg(all(feature = "metal", target_os = "macos"))]
                 let selected = if let Some((miner, mut slots)) = lookup {
+                    let verify = |scratch: &mut ShareBuffers, nonce| {
+                        paired_reference_ticket(scratch, unit, &datasets, nonce, &tess_check)
+                    };
                     let result = miner.mine(&mut slots, &unit.header, start, count, &unit.share_target.0, |n| {
-                        reference(&mut buffers, n)
+                        verify(&mut buffers, n)
                     });
                     match result {
                         Ok((hits, done)) => {
                             confirmed.clear();
                             let mut valid = true;
                             for n in hits {
-                                let ticket = reference(&mut buffers, n);
+                                let ticket = verify(&mut buffers, n);
                                 if !unit.share_target.admits(&ticket) {
                                     mismatches.fetch_add(1, Ordering::Relaxed);
                                     miner.disable("combined pair share mismatch");
