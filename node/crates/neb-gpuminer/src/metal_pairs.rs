@@ -29,12 +29,40 @@ pub struct PairScan {
     first: Option<ComputePipelineState>,
     layout: RankLayout,
     can_triple: bool,
-    counts: Buffer,
-    hits: Buffer,
+    output: Output,
+    next: Option<Output>,
     pending: Buffer,
     split: bool,
     groups: Option<(ComputePipelineState, Buffer)>,
     triple_builder: Option<TripleBuilder>,
+}
+
+struct Output {
+    counts: Buffer,
+    hits: Buffer,
+}
+
+impl Output {
+    fn new(device: &Device, records: usize) -> Result<Self, String> {
+        Ok(Self { counts: shared_buffer(device, 12)?, hits: shared_buffer(device, records * 4)? })
+    }
+}
+
+// A second submission can still be running when the first one fails. Always
+// drain both before a buffer, model or published prefix can change hands.
+struct Submitted {
+    cmd: metal::CommandBuffer,
+    start: u32,
+    count: u32,
+    second: bool,
+}
+
+impl Drop for Submitted {
+    fn drop(&mut self) {
+        if !matches!(self.cmd.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error) {
+            self.cmd.wait_until_completed();
+        }
+    }
 }
 
 impl PairScan {
@@ -116,26 +144,34 @@ impl PairScan {
             groups,
             triple_builder,
             pipeline,
-            counts: shared_buffer(device, 12)?,
-            hits: shared_buffer(device, records * 4)?,
+            output: Output::new(device, records)?,
+            next: dedicated.then(|| Output::new(device, records)).transpose()?,
             pending: shared_buffer(device, if split { records * 40 } else { 40 })?,
             split,
         })
     }
 
-    pub fn run(
+    fn output(&self, second: bool) -> Result<&Output, String> {
+        if second { self.next.as_ref().ok_or_else(|| "missing second output".into()) } else { Ok(&self.output) }
+    }
+
+    fn submit(
         &mut self,
         slots: &mut [&mut MetalScanner; 2],
         header: &[u8; 80],
         start: u32,
         count: u32,
+        second: bool,
         target: &[u8; 32],
-    ) -> Result<(Vec<u32>, u32), String> {
+    ) -> Result<Submitted, String> {
         let limit = if self.first.is_some() { MAX_SCREEN } else { CAP };
         if count == 0 || count > limit || start as u64 + count as u64 > 1 << 32 {
             return Err("invalid combined pair range".into());
         }
-        if slots.iter().any(|s| s.dataset.n() > 16384 || s.device.registry_id() != self.counts.device().registry_id()) {
+        if slots
+            .iter()
+            .any(|s| s.dataset.n() > 16384 || s.device.registry_id() != self.output.counts.device().registry_id())
+        {
             return Err("incompatible combined pair dataset or adapter".into());
         }
         let prefix: &[u8; 76] = header[..76].try_into().unwrap();
@@ -145,6 +181,7 @@ impl PairScan {
             metal_screen::prepare_header(&mut prepared, prefix, true);
             self.header_cache = Some((*prefix, prepared));
         }
+        let out = self.output(second)?;
         args[..41].copy_from_slice(&self.header_cache.as_ref().unwrap().1);
         args[43] = (self.pending.length() / 40) as u32;
         args[11] = start;
@@ -153,11 +190,11 @@ impl PairScan {
             *word = u32::from_le_bytes(*b);
         }
         let queue = slots[0].queue.clone();
-        let result = autoreleasepool(|| -> Result<_, String> {
+        autoreleasepool(|| -> Result<_, String> {
             // SAFETY: the previous submission completed and no GPU command can
             // access these three shared counters before commit.
             unsafe {
-                self.counts.contents().cast::<u32>().write_bytes(0, 3);
+                out.counts.contents().cast::<u32>().write_bytes(0, 3);
             }
             let cmd = checked_command(&queue)?;
             for pass in 0..=u32::from(self.split) {
@@ -166,7 +203,7 @@ impl PairScan {
                 {
                     let size = checked_encoder(cmd)?;
                     size.set_compute_pipeline_state(sizing);
-                    size.set_buffer(0, Some(&self.counts), 0);
+                    size.set_buffer(0, Some(&out.counts), 0);
                     size.set_buffer(1, Some(groups), 0);
                     size.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
                     size.end_encoding();
@@ -196,8 +233,8 @@ impl PairScan {
                 }
                 args[40] = pass;
                 enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
-                enc.set_buffer(9, Some(&self.counts), 0);
-                enc.set_buffer(10, Some(&self.hits), 0);
+                enc.set_buffer(9, Some(&out.counts), 0);
+                enc.set_buffer(10, Some(&out.hits), 0);
                 enc.set_buffer(11, Some(&self.pending), 0);
                 if pass == 1
                     && let Some((_, groups)) = &self.groups
@@ -212,32 +249,49 @@ impl PairScan {
                 enc.end_encoding();
             }
             cmd.commit();
-            cmd.wait_until_completed();
-            if cmd.status() != MTLCommandBufferStatus::Completed {
-                return Err("combined pair dispatch failed".into());
-            }
-            // SAFETY: after the wait both buffers are CPU-owned. Validate the
-            // number of reported nonces against the allocation before reading.
-            let [done, n, pending] = unsafe { self.counts.contents().cast::<[u32; 3]>().read() };
-            if done > count || n > done || pending > count || (self.split && done > pending) {
-                return Err("bad combined pair counters".into());
-            }
-            if self.first.is_some() && pending > args[43] {
-                return Ok(None);
-            }
-            if u64::from(n) * 4 > self.hits.length() {
-                return Err("bad combined hit count".into());
-            }
-            // SAFETY: the completed command initialized n in-bounds hits.
-            let mut hits =
-                unsafe { std::slice::from_raw_parts(self.hits.contents().cast::<u32>(), n as usize) }.to_vec();
-            hits.sort_unstable();
-            if !valid_sorted_hits(&hits, start, count) {
-                return Err("bad combined pair hits".into());
-            }
-            Ok(Some((hits, done)))
-        })?;
-        if let Some(batch) = result {
+
+            Ok(Submitted { cmd: cmd.to_owned(), start, count, second })
+        })
+    }
+
+    fn collect(&self, task: Submitted) -> Result<Option<(Vec<u32>, u32)>, String> {
+        let Submitted { ref cmd, start, count, second } = task;
+        let out = self.output(second)?;
+        cmd.wait_until_completed();
+        if cmd.status() != MTLCommandBufferStatus::Completed {
+            return Err("combined pair dispatch failed".into());
+        }
+        // SAFETY: after the wait both buffers are CPU-owned. Validate the
+        // number of reported nonces against the allocation before reading.
+        let [done, n, pending] = unsafe { out.counts.contents().cast::<[u32; 3]>().read() };
+        if done > count || n > done || pending > count || (self.split && done > pending) {
+            return Err("bad combined pair counters".into());
+        }
+        if self.first.is_some() && pending > (self.pending.length() / 40) as u32 {
+            return Ok(None);
+        }
+        if u64::from(n) * 4 > out.hits.length() {
+            return Err("bad combined hit count".into());
+        }
+        // SAFETY: the completed command initialized n in-bounds hits.
+        let mut hits = unsafe { std::slice::from_raw_parts(out.hits.contents().cast::<u32>(), n as usize) }.to_vec();
+        hits.sort_unstable();
+        if !valid_sorted_hits(&hits, start, count) {
+            return Err("bad combined pair hits".into());
+        }
+        Ok(Some((hits, done)))
+    }
+
+    pub fn run(
+        &mut self,
+        slots: &mut [&mut MetalScanner; 2],
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+        target: &[u8; 32],
+    ) -> Result<(Vec<u32>, u32), String> {
+        let task = self.submit(slots, header, start, count, false, target)?;
+        if let Some(batch) = self.collect(task)? {
             return Ok(batch);
         }
         // No results from the overflowing pass were published. Replay its
@@ -614,6 +668,7 @@ pub(crate) struct PairMiner {
     disabled: bool,
     audited: bool,
     screened_since_audit: u64,
+    chunk: u32,
 }
 
 impl PairMiner {
@@ -757,7 +812,16 @@ impl PairMiner {
             return Ok(self.options.triples.then_some(Plan::Building));
         }
         let size = if self.options.triples { screen_size(kepler, settled) } else { CAP };
-        Ok(Some(Plan::Scan(size)))
+        self.chunk = size;
+        // Reserve at most one audit interval on immutable tables. Keep the
+        // original cadence while the prefix grows or the model needs probing.
+        let remaining = (crate::AUDIT_BATCHES * u64::from(CAP)).saturating_sub(self.screened_since_audit);
+        let chunks = if settled && self.options.triples && self.audited {
+            (remaining / u64::from(size)).clamp(1, 16) as u32
+        } else {
+            1
+        };
+        Ok(Some(Plan::Scan(size * chunks)))
     }
 
     pub(crate) fn plan(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Option<Plan> {
@@ -774,11 +838,15 @@ impl PairMiner {
         &mut self,
         slots: &mut [&mut MetalScanner; 2],
         header: &[u8; 80],
-        start: u32,
-        count: u32,
+        range: (u32, u32),
         target: &[u8; 32],
         mut reference: impl FnMut(u32) -> [u8; 32],
-    ) -> Result<(Vec<u32>, u32), String> {
+        mut publish: impl FnMut(u32, u32, &[(u32, [u8; 32])]) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let (start, count) = range;
+        if self.chunk == 0 || count == 0 || u64::from(start) + u64::from(count) > 1 << 32 {
+            return Err("invalid combined scan window".into());
+        }
         let scan = self.scan.as_mut().ok_or("combined screen not ready")?;
         let period = crate::AUDIT_BATCHES * u64::from(CAP);
         if !self.audited || self.screened_since_audit + u64::from(count) > period {
@@ -820,7 +888,54 @@ impl PairMiner {
             self.audited = true;
         }
         self.screened_since_audit += u64::from(count);
-        scan.run(slots, header, start, count, target)
+        let mut verified = Vec::new();
+        let mut complete = |len, (hits, done): (Vec<u32>, u32)| {
+            verified.clear();
+            verified.extend(hits.into_iter().map(|n| (n, reference(n))));
+            publish(len, done, &verified)
+        };
+        if count <= self.chunk {
+            complete(count, scan.run(slots, header, start, count, target)?)?;
+            return Ok(());
+        }
+        // Keep one dispatch ahead of the CPU. The same Metal queue orders
+        // writes to shared scratch. Only counters and hits need two copies.
+        let mut offset = 0;
+        let mut second = false;
+        let mut task = scan.submit(slots, header, start, self.chunk, second, target)?;
+        loop {
+            let len = (count - offset).min(self.chunk);
+            let end = offset + len;
+            let next = if end < count {
+                Some(scan.submit(slots, header, start + end, (count - end).min(self.chunk), !second, target)?)
+            } else {
+                None
+            };
+            let batch = scan.collect(task)?;
+            let Some(batch) = batch else {
+                // Discard the speculative dispatch before reusing either
+                // output. Only replay the suffix that has not been published.
+                drop(next);
+                while offset < count {
+                    let n = self.chunk.min(count - offset);
+                    if !complete(n, scan.run(slots, header, start + offset, n, target)?)? {
+                        break;
+                    }
+                    offset += n;
+                }
+                return Ok(());
+            };
+            if !complete(len, batch)? {
+                break;
+            }
+            let Some(t) = next else {
+                break;
+            };
+            task = t;
+            second = !second;
+            offset = end;
+        }
+        Ok(())
     }
 }
 
@@ -1174,6 +1289,39 @@ mod tests {
             }
         }
         assert!(!triples.is_empty());
+        // Force two alternating outputs, a partial final chunk at u32::MAX,
+        // cancellation with work in flight, and replay after an overflow.
+        miner.audited = true;
+        miner.chunk = 16384;
+        let mut seen = Vec::new();
+        let mut sizes = Vec::new();
+        for stop in [true, false] {
+            miner.mine(
+                &mut slots,
+                &h,
+                (start, 65539),
+                &[255; 32],
+                |n| *blake3::hash(&n.to_le_bytes()).as_bytes(),
+                |len, count, hits| {
+                    assert_eq!(count as usize, hits.len());
+                    sizes.push(len);
+                    for &(nonce, ticket) in hits {
+                        assert_eq!(&ticket, blake3::hash(&nonce.to_le_bytes()).as_bytes());
+                        seen.push(nonce);
+                    }
+                    Ok(!stop)
+                },
+            )?;
+            if stop {
+                assert_eq!(sizes, [16384]);
+                assert_eq!(seen, expected.iter().copied().take_while(|&n| n < start + 16384).collect::<Vec<_>>());
+            } else {
+                assert_eq!(sizes, [16384, 16384, 16384, 16384, 3]);
+                assert_eq!(seen, expected);
+            }
+            seen.clear();
+            sizes.clear();
+        }
         let scan = miner.scan.as_mut().unwrap();
         let (hits, done) = scan.run(&mut slots, &h, start, 65_539, &[255; 32])?;
         assert_eq!(hits, expected);
@@ -1184,6 +1332,21 @@ mod tests {
         let normal = std::mem::replace(&mut scan.pending, small);
         assert!(expected.len() > 512);
         assert_eq!(scan.run(&mut slots, &h, start, 65_539, &[255; 32])?, (expected, done));
+        miner.mine(
+            &mut slots,
+            &h,
+            (start, 65539),
+            &[255; 32],
+            |_| [0; 32],
+            |len, _, hits| {
+                sizes.push(len);
+                seen.extend(hits.iter().map(|p| p.0));
+                Ok(true)
+            },
+        )?;
+        assert_eq!(sizes, [16384, 16384, 16384, 16384, 3]);
+        assert_eq!(seen, hits);
+        let scan = miner.scan.as_mut().unwrap();
         scan.pending = normal;
         // Changing either end of the 76-byte prefix invalidates the memoized
         // state. A fresh scan supplies the independent cold result.
@@ -1339,7 +1502,13 @@ mod tests {
                 }
             }
             assert!(!expected.is_empty());
-            let (hits, count) = miner.mine(&mut slots, &h, start, 4099, &[255; 32], &mut reference)?;
+            let mut hits = Vec::new();
+            let mut count = 0;
+            miner.mine(&mut slots, &h, (start, 4099), &[255; 32], &mut reference, |_, n, part| {
+                count += n;
+                hits.extend(part.iter().map(|p| p.0));
+                Ok(true)
+            })?;
             assert_eq!(hits, expected);
             assert_eq!(count as usize, expected.len());
             // Large TESS models keep the dedicated Kepler pass but only use pairs.
@@ -1362,7 +1531,8 @@ mod tests {
             }
         }
         miner.audited = false;
-        let fault = miner.mine(&mut slots, &[1; 80], 0, 1, &[255; 32], |_| [0; 32]).unwrap_err();
+        let fault =
+            miner.mine(&mut slots, &[1; 80], (0, 1), &[255; 32], |_| [0; 32], |_, _, _| unreachable!()).unwrap_err();
         assert!(fault.contains("equality probe"));
         miner.disable(&fault);
         assert_eq!(miner.plan(&mut slots), None);
