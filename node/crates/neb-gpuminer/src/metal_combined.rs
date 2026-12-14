@@ -10,6 +10,7 @@ use super::{BLAKE3_SHADER, CHUNK_START, HASH_IV, shared_buffer, valid_sorted_hit
 use crate::{BATCH, Combiner, DigestBuffer};
 
 const SLOTS: usize = 2;
+pub(super) const COMMON_SHADER: &str = include_str!("../../../../pow/gpu/combined_common.metal");
 const INPUT_SHADER: &str = include_str!("../../../../pow/gpu/combined_inputs.metal");
 const FINISH_SHADER: &str = include_str!("../../../../pow/gpu/combined.metal");
 
@@ -340,7 +341,7 @@ fn header_args(header: &[u8; 80], start: u32, count: u32) -> [u32; 13] {
 impl MetalInputs {
     fn new(queue: &CommandQueue, capacity: u32, allow_fallback: bool) -> Result<Self, String> {
         let device = queue.device();
-        let source = ["#define PREPARED_KEYS 1\n", BLAKE3_SHADER, FINISH_SHADER, INPUT_SHADER].concat();
+        let source = ["#define PREPARED_KEYS 1\n", BLAKE3_SHADER, COMMON_SHADER, FINISH_SHADER, INPUT_SHADER].concat();
         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
         let finish = library.get_function("finish_combined", None)?;
         let prepared_finish = device.new_compute_pipeline_state_with_function(&finish)?;
@@ -479,7 +480,7 @@ fn finish_width(pipeline: &ComputePipelineState) -> Result<u64, String> {
 impl MetalFinish {
     #[allow(unexpected_cfgs)] // objc 0.2's selector macro tests the legacy cargo-clippy cfg
     fn new(device: &metal::DeviceRef, capacity: u32) -> Result<Self, String> {
-        let source = [BLAKE3_SHADER, FINISH_SHADER].concat();
+        let source = [BLAKE3_SHADER, COMMON_SHADER, FINISH_SHADER].concat();
         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
         let function = library.get_function("finish_combined", None)?;
         let pipeline = device.new_compute_pipeline_state_with_function(&function)?;

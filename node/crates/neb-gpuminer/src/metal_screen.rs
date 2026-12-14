@@ -335,10 +335,6 @@ impl ScreenResult<&[u32]> {
     }
 }
 impl Screen {
-    #[cfg(feature = "metal-bench")]
-    pub(super) fn variant(device: &metal::DeviceRef, check: bool, mask: u8) -> Result<ComputePipelineState, String> {
-        Self::tuned_variant(device, check, mask, PairTuning::default())
-    }
     pub(super) fn tuned_variant(
         device: &metal::DeviceRef,
         check: bool,
