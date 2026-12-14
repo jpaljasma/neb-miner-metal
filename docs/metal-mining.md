@@ -1,0 +1,124 @@
+# Mining NEB on a Mac
+
+[Quick start](../README.md#quick-start) · [Pool settings](#pool-settings) · [Dashboard](#dashboard) · [Sky Search](#optional-tess-sky-search) · [Benchmarks](#benchmarks)
+
+## Build from source
+
+The [Apple silicon ZIP](https://github.com/jpaljasma/neb-miner-metal/releases/latest) includes an ad hoc signed binary without Apple notarization. If you use the ZIP, go straight to [dataset setup](../README.md#quick-start).
+
+For a source build, install the Xcode Command Line Tools and stable arm64 Rust. Run this command from the repository root.
+
+```sh
+cargo build --manifest-path node/Cargo.toml --release --locked -p neb-gpuminer --features metal --bin neb-miner-metal
+```
+
+[Download the dataset](../README.md#quick-start) before running the benchmark or starting a pool session.
+
+## Verify the build offline
+
+```sh
+node/target/release/neb-miner-metal --dataset build/neb-datasets.bin --benchmark
+```
+
+The [exhaustive scanner](../node/crates/neb-gpuminer/src/metal_scanner.rs) computes 8,192 tickets per model. The benchmark compares each byte against the CPU reference. Slot 0 is Kepler and slot 1 is TESS. This test runs without a pool or payout address.
+
+To [report a benchmark](https://github.com/jpaljasma/neb-miner-metal/issues/new), include the results for both slots, your chip, GPU core count, unified memory, macOS version and release or commit (`git rev-parse --short HEAD`).
+
+## Pool settings
+
+Save your NEB payout address in `.neb-payout-address` in the repository root. The Python 3 launcher defaults to Suprnova’s eight PPLNS regions on TCP port 7804. It probes the candidates when connecting and keeps the selected connection until it ends. [Suprnova pool setup](https://neb.suprnova.cc/StartMining.html)
+
+Follow the [launch instructions](../README.md#mine-with-suprnova) to start the worker and dashboard in separate Terminal windows. Stop any worker in another checkout before starting a new session.
+
+Pass `--pool URL` once to pin a region. Repeat it to list candidates in tie-break order. To save the list, put one URL per line in `.neb-pool-url`. Git ignores this file.
+
+A single official URL **in the file** enables all regions on that transport and port. Several URLs restrict selection to those servers. Use one transport and one payout mode per list.
+
+| Payout mode | TCP | TLS |
+| --- | ---: | ---: |
+| PPLNS | 7804 | 7806 |
+| SOLO | 7805 | 7807 |
+
+| `--pool-strategy` | How the adapter ranks reachable candidates |
+|---|---|
+| `LowestTCPLatency` (default) | Time to open a TCP connection. |
+| `LowestStratumLatency` | Time for an established connection to return a valid NEB subscription response. |
+| `LeastBusy` | Recent connection failures, then subscription response time above the measured TCP connection time. This estimates responsiveness. Suprnova does not publish a load counter for each region. |
+
+To compare two servers by subscription time, set `POOL_A` and `POOL_B` to their Stratum URLs.
+
+```sh
+./start-neb.command --pool-strategy LowestStratumLatency --pool "$POOL_A" --pool "$POOL_B"
+```
+
+After a disconnect the worker waits 1–2 seconds before reconnecting. Repeated failures increase the randomized delay up to 32 seconds. An accepted share resets it. The worker logs shares with missing replies as unconfirmed.
+
+To trace TESS share delivery on a new session, pass `--trace-tess-shares`. The session report shows how much time verified hits spend on the Mac before the adapter queues them to the pool. [Timing definitions and replay](metal-pool-tuning.md#tess-share-verification-and-delivery)
+
+## Experimental caches
+
+With `--combined-triples`, the miner screens Kepler first and builds the TESS triple table while mining. It uses pairs alone above 1,024 live TESS rows. Allow up to 5.35 GiB per triple table plus scratch space. Two generations can coexist during an update. Use `--combined-pairs` for the smaller cache. Both modes count only evaluated tickets and verify hits on the CPU. [Measurements and correctness tests](../pow/bench/results/2026-12-13-tess-reuse/README.md)
+
+For a 30-minute comparison from a separate checkout, replace `--combined-triples` with `--trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl`. The trial pauses the original worker, enables triples, then releases its pause and checks for fresh work.
+
+## Dashboard
+
+Check the hostname and port to see which server accepted the connection. The dashboard updates them after each reconnect and shows the Suprnova region when space permits.
+
+The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks old quotes as stale. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)
+
+GPU load covers the whole device. CPU load covers the miner, with 100% equal to one core. The dashboard abbreviates difficulty with K, M, G and T. A difficulty of 1G means one billion.
+
+On M1 Macs, the lower right corner updates every five seconds. A dash means the reading is unavailable.
+
+| Indicator | Reading |
+| --- | --- |
+| ▦ | Hottest CPU sensor in °C and miner CPU usage |
+| 🎮 | Hottest GPU sensor in °C and device-wide GPU usage |
+| 🌀 | Highest fan speed as a percentage of that fan’s maximum RPM |
+
+**Solo odds** estimate the chance of finding at least one block in 24 hours using the [network target](../spec/node.md#41-header-80-bytes-fixed-by-the-proof-of-work) and completed tickets per wall-clock second. The estimate needs two minutes of history and ten seconds of active combined work. For older single-model jobs it needs ten seconds per model. Below 50% the dashboard advises PPLNS. At 50% or above it labels SOLO viable. This advice never changes your payout mode.
+
+### Pool reports
+
+The footer shows `Pool reports SOLO`, `Pool reports PPLNS` or both when Suprnova confirms activity for the current address and worker. The share must be less than five minutes old and from the current login.
+
+Until then, the footer shows `Awaiting pool report` or the age of the `Last pool report` for the same address and worker. If you change wallets, reopen the viewer after the supervisor reconnects.
+
+To enable reports when opening an existing live log manually, supply the supervisor’s actual Stratum URL and the same local payout file it used. The viewer sends the payout address only to Suprnova’s official HTTPS API, at most once a minute while there is fresh mining activity. [Suprnova NEB pool](https://neb.suprnova.cc/StartMining.html)
+
+```sh
+python3 tools/metal_tui.py "$LIVE_LOG" --suprnova-stats "$LIVE_POOL_URL" --address-file "$PAYOUT_FILE"
+```
+
+## Optional TESS Sky Search
+
+Sky Search uses the CPU to process light curves alongside GPU mining. It stays off unless you pass `--sky` when starting the worker.
+
+```sh
+./start-neb.command --sky http://sky.neuralenginebyte.org --sky-threads 1
+```
+
+The same flags work with `neb-miner-metal --node HOST:PORT` and the Stratum adapter. The default is one thread. `--sky-threads N` limits how many curves can run at once. An empty queue leaves those cores free.
+
+The server receives the Metal device name by default. Override it with `--sky-device TEXT`. Sky Search sends no payout address unless you supply `--sky-address ADDRESS`.
+
+The dashboard shows whether the CPU is searching, waiting for work or backing off after a failure. Recent Activity keeps the four latest batch arrivals and result acknowledgements alongside pool events. [Upstream Sky Search release](https://github.com/SilasEigen/neb/releases/tag/v1.0.11) · [Batch and result formats](../spec/sky-search.md)
+
+## NEB 1.1.0 compatibility
+
+Use a 1.1.0-compatible node for direct mining. Combined tickets activate at mainnet height 30,420 and testnet3 height 200. Earlier jobs use a single model.
+
+Each slot uses its own ChaCha8 stream. Metal combines the two gradient digests with the header key and checks the full target. The CPU independently verifies each candidate. [Combined ticket specification](../spec/combined-ticket.md) · [Compatibility checks](metal-combined-ticket.md)
+
+The adapter accepts combined [`neb-pool/1` jobs](../spec/pool.md) and [Suprnova positional jobs](https://neb.suprnova.cc/CoinInfos.html#stratum) with both weights hashes and dataset slots. After activation, it refuses single-model jobs and waits for compatible work.
+
+## Benchmarks
+
+Combined mining counts a ticket only after the miner finishes both models for a nonce. The number of nonces screened per second can be much higher. Model changes affect how long the miner can reuse its tables.
+
+- [Kepler batch sizing and table construction](../pow/bench/results/2026-12-13-kepler-batches/README.md) compares startup and longer runs on an M1 Max.
+- [CPU and Metal parity](metal-benchmark.md) covers exhaustive scans. [Pool tuning](metal-pool-tuning.md) and [model turnover](metal-turnover.md) cover worker performance.
+- [Earlier M1 Max measurements](https://github.com/jpaljasma/neb-miner-metal/blob/metal-2026.12.13/README.md#combined-ticket-benchmarks-on-m1-max) include the original combined benchmarks and historical single-model rates. Compare runs using the same ticket rules, weights and timing window.
+
+The mining base is [SilasEigen/neb v1.0.9](https://github.com/SilasEigen/neb/tree/v1.0.9). [Apache-2.0 license](../LICENSE)
