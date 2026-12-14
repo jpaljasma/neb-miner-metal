@@ -1,29 +1,22 @@
 // Only nonces with both exact digests enter the 96-byte ticket hash.
-// Tagged32 ranks reserve the high five bits for the number of live samples.
+// Ranks use bit 15 (dedicated) or bit 27 as the live-sample tag.
 constant uint single_tag = 1u << 31;
 constant uint missing = 0xffffffffu;
 
-#if NARROW
+#if DEDICATED
 typedef ushort Rank;
 #else
 typedef uint Rank;
 #endif
 inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
                    device const Rank *ranks, device const uint *ids) {
-    uint4 init = uint4(0x61707865,0x3320646e,0x79622d32,0x6b206574);
-    uint4 counter = uint4(slot,0,0,0);
-    uint4 a = init, b = key.lo, c = key.hi, d = counter;
-    #pragma clang loop unroll(full)
-    for (uint r=0;r<4;r++) {
-        quarter(a,b,c,d); b=b.yzwx; c=c.zwxy; d=d.wxyz;
-        quarter(a,b,c,d); b=b.wxyz; c=c.zwxy; d=d.yzwx;
-    }
-    uint4 words[4] = {a+init,b+key.lo,c+key.hi,d+counter};
-    constexpr uint tag = 1u<<(NARROW ? 15 : 27);
+    uint4 samples[4];
+    slot_samples(key, slot, n, samples);
+    constexpr uint tag = 1u<<(DEDICATED ? 15 : 27);
     uint sum=0, high=0, low=0xffffffffu;
     #pragma clang loop unroll(full)
     for (uint j=0;j<4;j++) {
-        uint4 p=mulhi(words[j],uint4(n));
+        uint4 p=samples[j];
         uint4 t=uint4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
         sum += t.x+t.y+t.z+t.w;
         #if EARLY
@@ -58,6 +51,7 @@ inline Hash read_digest(uint index, device const uint *singles, device const Has
 struct Pending { packed_uint4 lo,hi; uint nonce,index; };
 static_assert(sizeof(Pending)==40,"pending stride");
 
+#if INDIRECT && SPLIT
 // The second pass dispatches only the compacted groups. Round an empty
 // dispatch up to one guarded group for drivers that require nonzero sizes.
 kernel void survivor_groups(device atomic_uint *counts [[buffer(0)]],
@@ -66,6 +60,7 @@ kernel void survivor_groups(device atomic_uint *counts [[buffer(0)]],
     groups[0]=max(1u,(n+127u)/128u);
     groups[1]=1; groups[2]=1;
 }
+#endif
 
 #if DEDICATED
 kernel void screen_kepler(constant const uint *args [[buffer(0)]],
@@ -74,21 +69,16 @@ kernel void screen_kepler(constant const uint *args [[buffer(0)]],
                            device atomic_uint *counts [[buffer(9)]],
                            device Pending *pending [[buffer(11)]],
                            uint i [[thread_position_in_grid]]) {
-    uint nonce;
-    Hash key;
-    uint first;
-    nonce=args[11]+i;
-    uint block[16]={args[8],args[9],args[10],nonce};
-    Hash cv={uint4(args[0],args[1],args[2],args[3]),uint4(args[4],args[5],args[6],args[7])};
-    key=compress<true>(cv,block,16,10,args);
-    first=lookup(key,0,args[12],args[13],0,ranks0,ids0);
+    uint nonce=args[11]+i;
+    Hash key=nonce_key<true>(args,nonce);
+    uint first=lookup(key,0,args[12],args[13],0,ranks0,ids0);
     // Sparse Kepler survivors reserve directly. Count past capacity so the
     // host can replay the entire range without publishing a partial result.
     if (first!=missing && i<args[41]) {
         uint at=atomic_fetch_add_explicit(counts+2,1u,memory_order_relaxed);
         if (at<args[43]) pending[at]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,first};
     }
- }
+}
 #endif
 
 kernel void combined_pairs(constant const uint *args [[buffer(0)]],
@@ -124,9 +114,7 @@ kernel void combined_pairs(constant const uint *args [[buffer(0)]],
     #endif
     {
         nonce=args[11]+i;
-        uint block[16]={args[8],args[9],args[10],nonce};
-        Hash cv={uint4(args[0],args[1],args[2],args[3]),uint4(args[4],args[5],args[6],args[7])};
-        key=compress<true>(cv,block,16,10,args);
+        key=nonce_key<true>(args,nonce);
         first=lookup(key,0,args[12],args[13],0,ranks0,ids0);
         #if SPLIT
         uint keep=uint(first!=missing && i<args[41]);

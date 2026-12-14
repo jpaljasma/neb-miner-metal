@@ -39,30 +39,28 @@ pub struct PairScan {
 
 impl PairScan {
     pub fn new(s: &MetalScanner, split: bool, early: bool) -> Result<Self, String> {
-        Self::configured(s, split, early, Options::default())
+        Self::configured(s, split, early, Options::default(), false)
     }
 
-    fn configured(s: &MetalScanner, split: bool, early: bool, options: Options) -> Result<Self, String> {
-        Self::variant(s, split, early, options, options.triples, if options.triples { 3 } else { 0 })
-    }
-    fn variant(
+    fn configured(
         s: &MetalScanner,
         split: bool,
         early: bool,
         options: Options,
         can_triple: bool,
-        mask: u8,
     ) -> Result<Self, String> {
-        let dedicated = split && mask & 2 != 0;
-        let narrow = mask & 1 != 0;
+        // The dedicated scanner still uses narrow ranks and cached pair builds
+        // when this model exceeds the TESS triple limit.
+        let dedicated = options.triples;
+        debug_assert!(!dedicated || split);
+        debug_assert!(!can_triple || dedicated);
         let device = &s.device;
         let source = [
             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
-            &format!("#define NARROW {}\n#define DEDICATED {}\n", narrow as u8, dedicated as u8)[..],
+            &format!("#define DEDICATED {}\n", dedicated as u8)[..],
             BLAKE3_SHADER,
-            include_str!("../../../../pow/gpu/combined_inputs.metal"),
-            include_str!("../../../../pow/gpu/combined.metal"),
+            metal_combined::COMMON_SHADER,
             include_str!("../../../../pow/gpu/combined_pairs.metal"),
             if options.triples { include_str!("../../../../pow/gpu/tess_triples.metal") } else { "" },
         ]
@@ -114,7 +112,7 @@ impl PairScan {
             header_cache: None,
             first,
             can_triple,
-            layout: if narrow { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
+            layout: if dedicated { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
             groups,
             triple_builder,
             pipeline,
@@ -627,7 +625,7 @@ impl PairMiner {
 
     fn prepare(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Result<bool, String> {
         let mut probability = 1.;
-        let mut config = self.options;
+        let mut can_triple = self.options.triples;
         for (slot, s) in slots.iter().enumerate() {
             let Some(rows) = s.rows.as_ref() else { return Ok(false) };
             let n = rows.live.len();
@@ -649,7 +647,7 @@ impl PairMiner {
             }
             if slot == 1 {
                 // Do not pay for a third-rank selector on a pairs-only model.
-                config.triples &= (1..=MAX_TESS as usize).contains(&active);
+                can_triple &= (1..=MAX_TESS as usize).contains(&active);
             }
             probability *= eligibility(active, n, active * (active + 1) / 2);
         }
@@ -657,15 +655,8 @@ impl PairMiner {
         if probability < 0.005 {
             return Ok(false);
         }
-        if self.scan.as_ref().is_none_or(|scan| scan.can_triple != config.triples) {
-            self.scan = Some(PairScan::variant(
-                slots[0],
-                true,
-                true,
-                self.options,
-                config.triples,
-                if self.options.triples { 3 } else { 0 },
-            )?);
+        if self.scan.as_ref().is_none_or(|scan| scan.can_triple != can_triple) {
+            self.scan = Some(PairScan::configured(slots[0], true, true, self.options, can_triple)?);
             self.audited = false;
             eprintln!("Metal combined pair tables enabled");
             let variant = match self.options {
@@ -686,7 +677,7 @@ impl PairMiner {
                 self.audited = false;
                 let c = s.rows.as_mut().unwrap().combos.as_mut().unwrap();
                 let limit = c.ranks.live_ids().len() as u32;
-                if i == 1 && config.triples {
+                if i == 1 && can_triple {
                     let bytes = tetra(limit) as usize * 32;
                     if bytes as u64 <= s.device.max_buffer_length() {
                         let previous = c.reuse.as_mut().and_then(|r| r.old_triples.take());
@@ -738,7 +729,7 @@ impl PairMiner {
             settled &= c.args[0] == total && c.triples.as_ref().is_none_or(|t| t.ready == tetra(t.limit));
             available *= rate;
         }
-        if config.triples
+        if can_triple
             && slots.iter().all(|s| {
                 let c = s.rows.as_ref().unwrap().combos.as_ref().unwrap();
                 c.args[0] == c.args[2]
@@ -1153,7 +1144,7 @@ mod tests {
         scan.pending = normal;
         // Changing either end of the 76-byte prefix invalidates the memoized
         // state. A fresh scan supplies the independent cold result.
-        let mut cold = PairScan::configured(slots[0], true, true, miner.options)?;
+        let mut cold = PairScan::configured(slots[0], true, true, miner.options, scan.can_triple)?;
         for at in [0, 75] {
             let mut next = h;
             next[at] ^= 1;
@@ -1308,6 +1299,12 @@ mod tests {
             let (hits, count) = miner.mine(&mut slots, &h, start, 4099, &[255; 32], &mut reference)?;
             assert_eq!(hits, expected);
             assert_eq!(count as usize, expected.len());
+            // Large TESS models keep the dedicated Kepler pass but only use pairs.
+            if second == 2 {
+                let options = Options { overlap: false, indirect: true, triples: true };
+                let mut dedicated = PairScan::configured(slots[0], true, true, options, false)?;
+                assert_eq!(dedicated.run(&mut slots, &h, start, 4099, &[255; 32])?, (expected, count));
+            }
             for nonce in hits {
                 let bound = reference(nonce);
                 assert_eq!(miner.scan.as_mut().unwrap().run(&mut slots, &h, nonce, 1, &bound)?, (vec![nonce], 1));

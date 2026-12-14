@@ -1206,18 +1206,10 @@ impl MetalScanner {
         }
         Ok(())
     }
-    pub fn compile_pair_screen(&self, mask: u8) -> Result<ComputePipelineState, String> {
-        metal_screen::Screen::variant(&self.device, false, mask & 3)
-    }
-    pub fn use_pair_screen(&mut self, p: &ComputePipelineState) -> Result<(), String> {
-        self.use_screen_variant(&PairScreenVariant { pipeline: p.clone(), mode: 0, tuning: Default::default() })
-    }
     pub fn compile_screen_variant(&self, mode: u8) -> Result<PairScreenVariant, String> {
-        Ok(PairScreenVariant {
-            pipeline: metal_screen::Screen::variant(&self.device, false, mode)?,
-            mode,
-            tuning: Default::default(),
-        })
+        let tuning = PairTuning::default();
+        let pipeline = metal_screen::Screen::tuned_variant(&self.device, false, mode, tuning)?;
+        Ok(PairScreenVariant { pipeline, mode, tuning })
     }
     pub fn compile_selection_replay(&self, deferred_diagonals: bool) -> Result<PairScreenVariant, String> {
         let mode = metal_screen::pair_mode(self.compact_tickets);
