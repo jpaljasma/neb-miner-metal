@@ -73,8 +73,7 @@ kernel void screen_kepler(constant const uint *args [[buffer(0)]],
                            device const uint *ids0 [[buffer(2)]],
                            device atomic_uint *counts [[buffer(9)]],
                            device Pending *pending [[buffer(11)]],
-                           uint i [[thread_position_in_grid]],
-                           uint lane [[thread_index_in_simdgroup]]) {
+                           uint i [[thread_position_in_grid]]) {
     uint nonce;
     Hash key;
     uint first;
@@ -83,12 +82,12 @@ kernel void screen_kepler(constant const uint *args [[buffer(0)]],
     Hash cv={uint4(args[0],args[1],args[2],args[3]),uint4(args[4],args[5],args[6],args[7])};
     key=compress<true>(cv,block,16,10,args);
     first=lookup(key,0,args[12],args[13],0,ranks0,ids0);
-    uint keep=uint(first!=missing && i<args[41]);
-    uint total=simd_sum(keep), pos=simd_prefix_exclusive_sum(keep);
-    uint base=0;
-    if (lane==0 && total) base=atomic_fetch_add_explicit(counts+2,total,memory_order_relaxed);
-    base=simd_broadcast_first(base);
-    if (keep) pending[base+pos]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,first};
+    // Sparse Kepler survivors reserve directly. Count past capacity so the
+    // host can replay the entire range without publishing a partial result.
+    if (first!=missing && i<args[41]) {
+        uint at=atomic_fetch_add_explicit(counts+2,1u,memory_order_relaxed);
+        if (at<args[43]) pending[at]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,first};
+    }
  }
 #endif
 
@@ -111,7 +110,8 @@ kernel void combined_pairs(constant const uint *args [[buffer(0)]],
     Hash key;
     uint first;
     #if DEDICATED
-    if (i>=atomic_load_explicit(counts+2,memory_order_relaxed)) return;
+    uint survivors=atomic_load_explicit(counts+2,memory_order_relaxed);
+    if (survivors>args[43] || i>=survivors) return;
     Pending p=pending[i];
     nonce=p.nonce; key={p.lo,p.hi}; first=p.index;
 #else

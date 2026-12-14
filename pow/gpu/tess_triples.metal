@@ -131,12 +131,19 @@ kernel void build_tess_triples(
         int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
         sum+=triple_fold(grad,1,w);
     }
-    for (uint w=lane;w<1320;w+=32) {
-        int grad=int(((device const short *)(a+160))[w])+int(((device const short *)(b+160))[w])
-                +(triple ? int(((device const short *)(c+160))[w]) : 0);
-        uint layer=w<640 ? 2 : (w<680 ? 3 : 4);
-        sum+=triple_fold(grad,layer,w-(w<640 ? 0 : (w<680 ? 640 : 680)));
+    // The 3636-byte row stride and 160-byte offset permit short2 loads.
+    // Widen before addition. Fold each signed weight with its own salt.
+    uint2 conv=0;
+    for (uint p=lane;p<660;p+=32) {
+        int2 g=int2(((device const short2 *)(a+160))[p])+int2(((device const short2 *)(b+160))[p]);
+        if (triple) g+=int2(((device const short2 *)(c+160))[p]);
+        uint layer=p<320 ? 2 : (p<340 ? 3 : 4);
+        uint w=2*(p-(p<320 ? 0 : (p<340 ? 320 : 340)));
+        conv+=uint2(triple_fold(g.x,layer,w),triple_fold(g.y,layer,w+1));
     }
+    // Restore the weight modulo eight mapping for the final lane reduction.
+    uint2 words=simd_shuffle(conv,lane/2)+simd_shuffle(conv,lane/2+16);
+    sum+=words[lane&1];
     device const char *fa=(device const char *)(a+2800);
     device const char *fb=(device const char *)(b+2800);
     device const char *fc=(device const char *)(c+2800);
