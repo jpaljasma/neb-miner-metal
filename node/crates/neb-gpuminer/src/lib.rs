@@ -795,8 +795,9 @@ pub fn spawn_worker_combined(
                     && let (Some(a), Some(b)) = (a.device.scanner.metal_scanner(), b.device.scanner.metal_scanner())
                     && miner.available(&mut [a, b])
                 {
+                    let size = miner.batch_size();
                     lookup = Some((miner, [a, b]));
-                    metal_scanner::metal_pairs::CAP
+                    size
                 } else {
                     batch
                 };

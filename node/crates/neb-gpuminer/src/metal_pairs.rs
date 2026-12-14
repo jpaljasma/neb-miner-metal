@@ -5,11 +5,26 @@ use metal_combined::{checked_command, checked_encoder};
 use metal_screen::RankLayout;
 
 pub const CAP: u32 = 1 << 22;
+const MAX_SCREEN: u32 = 4 * CAP;
+const SURVIVORS: u32 = CAP / 2;
+
+// Keep progress on construction slices. After publication, amortize the wait
+// across more screens while leaving headroom for fluctuations in survivor count.
+// This estimate is never used to decide which nonces are valid.
+fn screen_size(probability: f64, settled: bool) -> u32 {
+    let mut size = if settled { MAX_SCREEN } else { CAP };
+    while size > SURVIVORS && probability * f64::from(size) > 0.9 * f64::from(SURVIVORS) {
+        size /= 2;
+    }
+    size
+}
+
 pub fn enabled() -> bool {
     std::env::var_os("NEB_COMBINED_PAIRS").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 pub struct PairScan {
+    header_cache: Option<([u8; 76], [u32; 41])>,
     pipeline: ComputePipelineState,
     first: Option<ComputePipelineState>,
     layout: RankLayout,
@@ -94,7 +109,9 @@ impl PairScan {
         } else {
             None
         };
+        let records = if dedicated { SURVIVORS } else { CAP } as usize;
         Ok(Self {
+            header_cache: None,
             first,
             can_triple,
             layout: if narrow { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
@@ -102,8 +119,8 @@ impl PairScan {
             triple_builder,
             pipeline,
             counts: shared_buffer(device, 12)?,
-            hits: shared_buffer(device, CAP as usize * 4)?,
-            pending: shared_buffer(device, if split { CAP as usize * 40 } else { 40 })?,
+            hits: shared_buffer(device, records * 4)?,
+            pending: shared_buffer(device, if split { records * 40 } else { 40 })?,
             split,
         })
     }
@@ -116,21 +133,29 @@ impl PairScan {
         count: u32,
         target: &[u8; 32],
     ) -> Result<(Vec<u32>, u32), String> {
-        if count == 0 || count > CAP || start as u64 + count as u64 > 1 << 32 {
+        let limit = if self.first.is_some() { MAX_SCREEN } else { CAP };
+        if count == 0 || count > limit || start as u64 + count as u64 > 1 << 32 {
             return Err("invalid combined pair range".into());
         }
         if slots.iter().any(|s| s.dataset.n() > 16384 || s.device.registry_id() != self.counts.device().registry_id()) {
             return Err("incompatible combined pair dataset or adapter".into());
         }
-        let mut args = [0u32; 43];
-        metal_screen::prepare_header((&mut args[..41]).try_into().unwrap(), (&header[..76]).try_into().unwrap(), true);
+        let prefix: &[u8; 76] = header[..76].try_into().unwrap();
+        let mut args = [0u32; 44];
+        if self.header_cache.as_ref().is_none_or(|(key, _)| key != prefix) {
+            let mut prepared = [0; 41];
+            metal_screen::prepare_header(&mut prepared, prefix, true);
+            self.header_cache = Some((*prefix, prepared));
+        }
+        args[..41].copy_from_slice(&self.header_cache.as_ref().unwrap().1);
+        args[43] = (self.pending.length() / 40) as u32;
         args[11] = start;
         args[41] = count;
         for (word, b) in args[16..24].iter_mut().zip(target.as_chunks::<4>().0) {
             *word = u32::from_le_bytes(*b);
         }
         let queue = slots[0].queue.clone();
-        autoreleasepool(|| {
+        let result = autoreleasepool(|| -> Result<_, String> {
             // SAFETY: the previous submission completed and no GPU command can
             // access these three shared counters before commit.
             unsafe {
@@ -199,22 +224,38 @@ impl PairScan {
             if done > count || n > done || pending > count || (self.split && done > pending) {
                 return Err("bad combined pair counters".into());
             }
-            // SAFETY: n <= done <= count <= CAP, and the completed command initialized n hits.
+            if self.first.is_some() && pending > args[43] {
+                return Ok(None);
+            }
+            if u64::from(n) * 4 > self.hits.length() {
+                return Err("bad combined hit count".into());
+            }
+            // SAFETY: the completed command initialized n in-bounds hits.
             let mut hits =
                 unsafe { std::slice::from_raw_parts(self.hits.contents().cast::<u32>(), n as usize) }.to_vec();
             hits.sort_unstable();
             if !valid_sorted_hits(&hits, start, count) {
                 return Err("bad combined pair hits".into());
             }
-            Ok((hits, done))
-        })
+            Ok(Some((hits, done)))
+        })?;
+        if let Some(batch) = result {
+            return Ok(batch);
+        }
+        // No results from the overflowing pass were published. Replay its
+        // immutable halves in nonce order. A full buffer always fits one nonce.
+        let left = count / 2;
+        let (mut hits, done) = self.run(slots, header, start, left, target)?;
+        let (tail, more) = self.run(slots, header, start + left, count - left, target)?;
+        hits.extend(tail);
+        Ok((hits, done + more))
     }
 }
 
 // About 5.4 GiB per generation. Keep at most the active table and its
 // immutable predecessor. Tetrahedral addresses fit in 32 bits at this cap.
 const MAX_TESS: u32 = 1024;
-const TRIPLE_SLICE: u32 = 131072;
+const TRIPLE_SLICE: u32 = 1 << 19;
 fn tetra(n: u32) -> u32 {
     n * (n + 1) * (n + 2) / 6
 }
@@ -570,7 +611,8 @@ pub(crate) struct PairMiner {
     options: Options,
     disabled: bool,
     audited: bool,
-    batches: u64,
+    screened_since_audit: u64,
+    batch_size: u32,
 }
 
 impl PairMiner {
@@ -636,6 +678,8 @@ impl PairMiner {
             eprintln!("Metal cache variant {variant} enabled");
         }
         let mut available = 1.;
+        let mut settled = true;
+        let mut kepler = 1.;
         for (i, s) in slots.iter_mut().enumerate() {
             if s.rows.as_ref().unwrap().combos.is_none() {
                 s.prepare_combos(0, true)?;
@@ -663,7 +707,7 @@ impl PairMiner {
             }
             let [ready, _, total] = c.args;
             if c.builder.is_none() && ready < total {
-                let len = (total - ready).min(65536);
+                let len = (total - ready).min(if self.options.triples { 1 << 18 } else { 65536 });
                 if let Some(pipeline) = self.scan.as_ref().and_then(|s| s.triple_builder.as_ref()) {
                     c.cached_pair_slice(&s.queue, &rows.buffer, pipeline, ready, len)?;
                     if c.args[0] == total {
@@ -687,7 +731,12 @@ impl PairMiner {
                     }
                 }
             }
-            available *= eligibility(c.ranks.live_ids().len(), rows.live.len(), c.args[0] as usize);
+            let rate = eligibility(c.ranks.live_ids().len(), rows.live.len(), c.args[0] as usize);
+            if i == 0 {
+                kepler = rate;
+            }
+            settled &= c.args[0] == total && c.triples.as_ref().is_none_or(|t| t.ready == tetra(t.limit));
+            available *= rate;
         }
         if config.triples
             && slots.iter().all(|s| {
@@ -708,7 +757,12 @@ impl PairMiner {
                 c.builder = Some(task);
             }
         }
+        self.batch_size = if self.options.triples { screen_size(kepler, settled) } else { CAP };
         Ok(available >= 0.004)
+    }
+
+    pub(crate) fn batch_size(&self) -> u32 {
+        self.batch_size
     }
 
     pub(crate) fn available(&mut self, slots: &mut [&mut MetalScanner; 2]) -> bool {
@@ -731,7 +785,9 @@ impl PairMiner {
         mut reference: impl FnMut(u32) -> [u8; 32],
     ) -> Result<(Vec<u32>, u32), String> {
         let scan = self.scan.as_mut().ok_or("combined screen not ready")?;
-        if !self.audited || self.batches.is_multiple_of(crate::AUDIT_BATCHES) {
+        let period = crate::AUDIT_BATCHES * u64::from(CAP);
+        if !self.audited || self.screened_since_audit + u64::from(count) > period {
+            self.screened_since_audit = 0;
             // Select the audit nonce independently using the CPU's ChaCha8 and
             // the ready prefix of each table. Exercise both target boundaries.
             let mut h = *header;
@@ -768,7 +824,7 @@ impl PairMiner {
             }
             self.audited = true;
         }
-        self.batches += 1;
+        self.screened_since_audit += u64::from(count);
         scan.run(slots, header, start, count, target)
     }
 }
@@ -784,6 +840,16 @@ fn eligibility(active: usize, rows: usize, ready: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_capacity_follows_kepler_density_and_build_progress() {
+        assert_eq!(screen_size(0.0, false), CAP);
+        assert_eq!(screen_size(0.1, true), 4 * CAP);
+        assert_eq!(screen_size(0.2, true), 2 * CAP);
+        assert_eq!(screen_size(0.4, true), CAP);
+        assert_eq!(screen_size(0.5, true), SURVIVORS);
+        assert_eq!(screen_size(1., false), SURVIVORS);
+    }
 
     #[test]
     fn prefix_probability_counts_ordered_draws_with_replacement() {
@@ -1078,6 +1144,36 @@ mod tests {
         let (hits, done) = scan.run(&mut slots, &h, start, 65_539, &[255; 32])?;
         assert_eq!(hits, expected);
         assert_eq!(done as usize, expected.len());
+        // Force repeated splits, including the tail ending at u32::MAX.
+        // The first pass must never publish a partial count or hit list.
+        let small = shared_buffer(&slots[0].device, 512 * 40)?;
+        let normal = std::mem::replace(&mut scan.pending, small);
+        assert!(expected.len() > 512);
+        assert_eq!(scan.run(&mut slots, &h, start, 65_539, &[255; 32])?, (expected, done));
+        scan.pending = normal;
+        // Changing either end of the 76-byte prefix invalidates the memoized
+        // state. A fresh scan supplies the independent cold result.
+        let mut cold = PairScan::configured(slots[0], true, true, miner.options)?;
+        for at in [0, 75] {
+            let mut next = h;
+            next[at] ^= 1;
+            let want = cold.run(&mut slots, &next, start, 65_539, &[127; 32])?;
+            assert!(!want.0.is_empty());
+            assert_eq!(scan.run(&mut slots, &next, start, 65_539, &[127; 32])?, want);
+        }
+        // Compare one large dispatch and four consecutive smaller ranges.
+        let mut bound = [255; 32];
+        bound[30..].fill(0);
+        let mut ordered = Vec::new();
+        let mut completed = 0;
+        let base = u32::MAX - (MAX_SCREEN - 1);
+        for i in 0..4 {
+            let (part, count) = cold.run(&mut slots, &h, base + i * CAP, CAP, &bound)?;
+            ordered.extend(part);
+            completed += count;
+        }
+        assert!(!ordered.is_empty());
+        assert_eq!(scan.run(&mut slots, &h, base, MAX_SCREEN, &bound)?, (ordered, completed));
         let mut scratch = ShareBuffers::new();
         for (nonce, key) in triples {
             let digests = std::array::from_fn::<_, 2, _>(|i| scratch.slot_digest(&models[i], &*ds[i], &key, i));
