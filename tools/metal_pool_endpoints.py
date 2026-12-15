@@ -1,12 +1,13 @@
-"""Choose a Suprnova Stratum endpoint before the adapter starts mining."""
+"""Select and measure Suprnova Stratum endpoints."""
 
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, deque
 from contextlib import suppress
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import ssl
 import time
@@ -22,10 +23,11 @@ SUPRNOVA_PORTS = {
     "stratum+ssl": {7806: "PPLNS", 7807: "SOLO"},
 }
 DEFAULT_STRATEGY = "LowestTCPLatency"
-STRATEGIES = (DEFAULT_STRATEGY, "LowestStratumLatency", "LeastBusy")
+STRATUM_STRATEGY = "LowestStratumLatency"
+STRATEGIES = (DEFAULT_STRATEGY, STRATUM_STRATEGY, "LeastBusy")
 METRICS = {
     DEFAULT_STRATEGY: "tcp_connect_ms",
-    "LowestStratumLatency": "stratum_subscribe_ms",
+    STRATUM_STRATEGY: "stratum_subscribe_ms",
     "LeastBusy": "application_responsiveness_proxy",
 }
 MINER_AGENT = "neb-miner-metal/1.0.9+combined30420"
@@ -37,6 +39,11 @@ PROBE_TIMEOUT_S = 4
 PROBE_CONCURRENCY = 8
 PROBE_MAX_LINES = 16
 STREAM_LIMIT = 262144
+HEALTH_CHECK_INTERVAL_S = 60
+HEALTH_REJECTION_WINDOW_S = 300
+HEALTH_SWITCH_COOLDOWN_S = 600
+STALE_REPLY_LIMIT = 100
+STALE_HISTORY_S = 1800
 
 
 def endpoint_url(endpoint):
@@ -162,7 +169,7 @@ async def probe_endpoint(endpoint, strategy):
     writer = None
     tcp_ms = None
     try:
-        if strategy != "LowestStratumLatency":
+        if strategy != STRATUM_STRATEGY:
             start = time.monotonic()
             reader, writer = await asyncio.open_connection(url.hostname, url.port, limit=STREAM_LIMIT)
             tcp_ms = (time.monotonic() - start) * 1000
@@ -184,6 +191,21 @@ async def probe_endpoint(endpoint, strategy):
                 await close_probe(writer)
 
 
+async def measure_endpoints(endpoints, strategy):
+    parallel = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+    async def measure(endpoint):
+        async with parallel:
+            try:
+                return await asyncio.wait_for(probe_endpoint(endpoint, strategy), PROBE_TIMEOUT_S), None
+            except Exception as error:
+                # A candidate failure must stay isolated. Task cancellation propagates.
+                return None, type(error).__name__
+
+    results = await asyncio.gather(*(measure(endpoint) for endpoint in endpoints))
+    return zip(endpoints, results)
+
+
 class PoolSelector:
     def __init__(self, endpoints, strategy):
         self.endpoints = endpoints
@@ -191,10 +213,24 @@ class PoolSelector:
         self.failures = Counter()
         self.selected = None
         self.authorization_refusals = set()
+        self.health_switch_after = float("-inf")
+        self.health_preference = None
 
     @property
     def can_failover(self):
         return len(self.endpoints) > 1
+
+    def eligible_endpoints(self):
+        return tuple(endpoint for endpoint in self.endpoints if endpoint not in self.authorization_refusals)
+
+    def prefer_health_target(self, endpoint, ms):
+        now = time.monotonic()
+        if (not self.can_failover or endpoint == self.selected or endpoint not in self.eligible_endpoints()
+                or now < self.health_switch_after):
+            return False
+        self.health_preference = endpoint, ms
+        self.health_switch_after = now + HEALTH_SWITCH_COOLDOWN_S
+        return True
 
     def failed(self, accepted=False):
         if self.selected is not None:
@@ -212,7 +248,7 @@ class PoolSelector:
     def score(self, measurement):
         if self.strategy == "LeastBusy":
             return (measurement.proxy_ms(), measurement.stratum_ms)
-        if self.strategy == "LowestStratumLatency":
+        if self.strategy == STRATUM_STRATEGY:
             return (measurement.stratum_ms,)
         return (measurement.tcp_ms,)
 
@@ -227,20 +263,10 @@ class PoolSelector:
             fields["application_responsiveness_proxy_ms"] = round(measurement.proxy_ms(), 3)
         return fields
 
-    async def ranked(self, event):
-        parallel = asyncio.Semaphore(PROBE_CONCURRENCY)
-
-        async def measure(endpoint):
-            async with parallel:
-                try:
-                    return await asyncio.wait_for(probe_endpoint(endpoint, self.strategy), PROBE_TIMEOUT_S), None
-                except (OSError, asyncio.TimeoutError, ValueError, RecursionError) as error:
-                    return None, type(error).__name__
-
-        endpoints = [endpoint for endpoint in self.endpoints if endpoint not in self.authorization_refusals]
-        results = await asyncio.gather(*(measure(endpoint) for endpoint in endpoints))
+    async def ranked(self, event, skip=None):
+        endpoints = tuple(endpoint for endpoint in self.eligible_endpoints() if endpoint != skip)
         passed = []
-        for endpoint, (measurement, failure) in zip(endpoints, results):
+        for endpoint, (measurement, failure) in await measure_endpoints(endpoints, self.strategy):
             if measurement is None:
                 event("pool_probe", strategy=self.strategy, endpoint=endpoint, outcome="failed", reason=failure)
             else:
@@ -251,21 +277,38 @@ class PoolSelector:
 
     async def connect(self, event, dial=open_pool):
         self.selected = None
+        preferred, self.health_preference = self.health_preference, None
         if not self.can_failover:
             endpoint, = self.endpoints
             pool = await dial(endpoint)
             return self.record_selection(pool, event, endpoint=endpoint, strategy=self.strategy, metric="pinned")
 
-        for endpoint, measurement in await self.ranked(event):
-            try:
-                pool = await asyncio.wait_for(dial(endpoint), PROBE_TIMEOUT_S)
-            except (OSError, asyncio.TimeoutError) as error:
-                self.failures[endpoint] += 1
-                event("pool_connect_failed", strategy=self.strategy, endpoint=endpoint, reason=type(error).__name__)
-                continue
-            return self.record_selection(pool, event, **self.diagnostics(endpoint, measurement))
+        skip = None
+        if preferred is not None:
+            endpoint, ms = preferred
+            if endpoint in self.eligible_endpoints():
+                pool = await self.try_dial(endpoint, STRATUM_STRATEGY, event, dial)
+                if pool is not None:
+                    return self.record_selection(pool, event, strategy=STRATUM_STRATEGY, endpoint=endpoint,
+                                                 metric=METRICS[STRATUM_STRATEGY],
+                                                 reason="latency_health" if self.strategy == STRATUM_STRATEGY else "rejection_health",
+                                                 stratum_subscribe_ms=round(ms, 3),
+                                                 consecutive_failures=self.failures[endpoint])
+                skip = endpoint
+        for endpoint, measurement in await self.ranked(event, skip=skip):
+            pool = await self.try_dial(endpoint, self.strategy, event, dial)
+            if pool is not None:
+                return self.record_selection(pool, event, **self.diagnostics(endpoint, measurement))
         event("pool_selection_failed", strategy=self.strategy, metric=METRICS[self.strategy], candidates=len(self.endpoints))
         raise ConnectionError(f"no usable pool endpoint for {self.strategy}")
+
+    async def try_dial(self, endpoint, strategy, event, dial):
+        try:
+            return await asyncio.wait_for(dial(endpoint), PROBE_TIMEOUT_S)
+        except (OSError, asyncio.TimeoutError) as error:
+            self.failures[endpoint] += 1
+            event("pool_connect_failed", strategy=strategy, endpoint=endpoint, reason=type(error).__name__)
+            return None
 
     def record_selection(self, pool, event, **fields):
         try:
@@ -275,3 +318,119 @@ class PoolSelector:
             raise
         self.selected = fields["endpoint"]
         return pool
+
+
+class PoolHealth:
+    """Track subscription latency on a single mining connection."""
+
+    def __init__(self, selector):
+        self.selector = selector
+        self.last_rejection = None
+        self.next_check = None
+        self.stale_replies = deque()
+        self.replies = deque(maxlen=STALE_REPLY_LIMIT)
+        self.challenger = None
+        self.consecutive_better = 0
+
+    def recent_rejection(self, now):
+        while self.stale_replies and now - self.stale_replies[0][0] >= HEALTH_REJECTION_WINDOW_S:
+            self.stale_replies.popleft()
+        if self.last_rejection is not None and now - self.last_rejection < HEALTH_REJECTION_WINDOW_S:
+            return True
+        self.last_rejection = None
+        return False
+
+    def note_accepted(self, now):
+        self.replies.append((now, None))
+
+    def stale_pressure(self, now):
+        # A burst can affect even a busy worker. On a low share rate the
+        # same problem may span several five-minute probe windows.
+        if len(self.stale_replies) >= 3 and len({job for _, job in self.stale_replies}) >= 2:
+            return True
+        if self.selector.strategy != STRATUM_STRATEGY or not self.stale_replies:
+            return False
+        stale_jobs = {job for at, job in self.replies if job is not None and now - at < STALE_HISTORY_S}
+        return len(stale_jobs) >= 2
+
+    def note_rejection(self, code, job_id, now):
+        # The session calls this for recoverable replies. Difficulty races trigger measurement only.
+        if code not in (21, 23):
+            return
+        self.recent_rejection(now)
+        self.last_rejection = now
+        stale_job = job_id if code == 21 and type(job_id) in (str, int) else None
+        self.replies.append((now, stale_job))
+        if stale_job is not None:
+            self.stale_replies.append((now, stale_job))
+
+    def due(self, now):
+        recent = self.recent_rejection(now)
+        if self.next_check is not None and now < self.next_check:
+            return False
+        endpoints = self.selector.eligible_endpoints()
+        if self.selector.selected not in endpoints:
+            return False
+        if not recent:
+            if self.selector.strategy != STRATUM_STRATEGY or len(endpoints) < 2:
+                self.update_challenger(None)
+                self.next_check = None
+                return False
+            if self.next_check is None:
+                # Connection selection already probed the regions at startup.
+                self.next_check = now + HEALTH_CHECK_INTERVAL_S
+                return False
+        if self.next_check is not None and now >= self.next_check + HEALTH_CHECK_INTERVAL_S:
+            self.update_challenger(None)
+        self.next_check = now + HEALTH_CHECK_INTERVAL_S
+        return True
+
+    def update_challenger(self, endpoint):
+        if endpoint is None:
+            self.consecutive_better = 0
+        elif endpoint == self.challenger:
+            self.consecutive_better += 1
+        else:
+            self.consecutive_better = 1
+        self.challenger = endpoint
+
+    async def check(self, event):
+        current = self.selector.selected
+        endpoints = self.selector.eligible_endpoints()
+        if current not in endpoints:
+            self.update_challenger(None)
+            return None
+        metric = METRICS[STRATUM_STRATEGY]
+        proactive = self.selector.strategy == STRATUM_STRATEGY and len(endpoints) > 1
+        trigger = "periodic_latency" if proactive and self.last_rejection is None else "share_rejection"
+        latencies = {}
+        for endpoint, (measurement, failure) in await measure_endpoints(endpoints, STRATUM_STRATEGY):
+            fields = dict(endpoint=endpoint, metric=metric, trigger=trigger, strategy=STRATUM_STRATEGY)
+            ms = None if measurement is None else measurement.stratum_ms
+            if ms is None or not math.isfinite(ms) or ms < 0:
+                event("pool_health_probe", outcome="failed", reason=failure or "invalid_measurement", **fields)
+            else:
+                latencies[endpoint] = ms
+                event("pool_health_probe", outcome="passed", stratum_subscribe_ms=round(ms, 3), **fields)
+        best = min(latencies, key=latencies.get, default=None)
+        current_ms, best_ms = latencies.get(current), latencies.get(best)
+        now = time.monotonic()
+        recent = self.recent_rejection(now)
+        margin_ms, fraction = (10, 0.90) if proactive else (20, 0.80)
+        if ((proactive or recent) and current == self.selector.selected
+                and current_ms is not None and best_ms is not None and best != current
+                and current_ms - best_ms >= margin_ms and best_ms <= current_ms * fraction
+                and sum(ms == best_ms for ms in latencies.values()) == 1):
+            self.update_challenger(best)
+        else:
+            self.update_challenger(None)
+        pressure = self.stale_pressure(now)
+        required = 2 if pressure else 3
+        cooldown = max(0, self.selector.health_switch_after - now)
+        progress = dict(wins_required=required, cooldown_s=math.ceil(cooldown)) if proactive else {}
+        event("pool_health_check", current=current, best=best, current_ms=current_ms, best_ms=best_ms,
+              healthy=len(latencies), total=len(endpoints), consecutive_better=self.consecutive_better,
+              stale_count=len(self.stale_replies), metric=metric, trigger=trigger, **progress)
+        if (proactive or pressure) and self.consecutive_better >= required and not cooldown:
+            return best, best_ms
+        return None

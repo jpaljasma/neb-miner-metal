@@ -13,7 +13,11 @@ constant uchar schedule[7][16] = {{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
 {9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7},
 {11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13}};
 struct Hash { uint4 lo, hi; };
+#if DEDICATED
+inline uint4 rot(uint4 x, uint k) { return rotate(x,uint4(k)); }
+#else
 inline uint4 rot(uint4 x, uint k) { return (x<<k) | (x>>(32-k)); }
+#endif
 inline void mix(thread uint4 &a, thread uint4 &b, thread uint4 &c, thread uint4 &d, uint4 x, uint4 y) {
     a+=b+x; d=rot(d^a,16); c+=d; b=rot(b^c,20);
     a+=b+y; d=rot(d^a,24); c+=d; b=rot(b^c,25);

@@ -6,7 +6,7 @@ import json
 import struct
 import ssl
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import metal_pool_endpoints as pools
 import test_metal_stratum as bridge
@@ -24,6 +24,20 @@ class SkyOptions(unittest.TestCase):
 
 
 class ReconnectBackoff(unittest.IsolatedAsyncioTestCase):
+    async def test_planned_switch_prefers_target_without_failure_backoff(self):
+        endpoints = ["stratum+tcp://first.example:7804", "stratum+tcp://second.example:7804"]
+        monitor = bridge.Monitor(Namespace(duration=60, test_reconnect=False, pause_file=None, log=None,
+                                           pool=endpoints))
+        monitor.pool_selector.selected = endpoints[0]
+        with patch.object(bridge, "run", side_effect=[(endpoints[1], 90.0), None]), \
+             patch.object(monitor.pool_selector, "prefer_health_target", wraps=monitor.pool_selector.prefer_health_target) as prefer, \
+             patch.object(bridge.asyncio, "sleep") as sleep:
+            await bridge.supervise(Namespace(duration=60), monitor)
+        prefer.assert_called_once_with(endpoints[1], 90.0)
+        self.assertEqual(monitor.connection, 2)
+        self.assertFalse(monitor.pool_selector.failures)
+        sleep.assert_not_awaited()
+
     def test_exponential_windows_include_jitter_and_stop_growing(self):
         for failures, low, high in [(1, 1, 2), (2, 2, 4), (4, 8, 16), (5, 16, 32), (100, 16, 32)]:
             with patch.object(bridge.secrets, "randbelow", return_value=0):
@@ -170,10 +184,12 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.to_pool, self.to_worker = Sink(), Sink()
         self.events = Events()
         self.hints = Sink()
+        self.health = Mock()
+        self.health.due.return_value = False
         self.worker.feed_data(bridge.frame(1, struct.pack("<HB", 1, 15) + b"neb-miner-metal"))
         self.login = "OFFLINE.neb-miner-metal"
         self.task = asyncio.create_task(bridge.session((self.pool, self.to_pool),
-            (self.worker, self.to_worker), self.login, self.events, self.hints, share_timing=True))
+            (self.worker, self.to_worker), self.login, self.events, self.hints, share_timing=True, health=self.health))
         self.subscribe_request = await self.recv_pool()
 
     async def asyncTearDown(self):
@@ -522,6 +538,59 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d["code"] for e,d in self.events.events if e=="rejected"], [21])
         self.assertIn("stale_local_hit", [e for e,_ in self.events.events])
 
+    @patch.object(bridge, "JOB_TIMEOUT_S", 0.2)
+    async def test_health_probes_run_alongside_mining_and_switch_drains_pool_replies(self):
+        checking, release = asyncio.Event(), asyncio.Event()
+        target = "stratum+tcp://second.example:7804"
+        async def check(_event):
+            checking.set()
+            await release.wait()
+            return target, 83.5
+        self.health.due.side_effect = lambda now: self.health.note_rejection.called and not checking.is_set()
+        self.health.check = check
+        self.health.selector.selected = "stratum+tcp://first.example:7804"
+        await self.job()
+        self.hit(1, 10)
+        a = await self.recv_pool()
+        self.send(id=a["id"], result=False, error=[21, "stale", None])
+        await asyncio.wait_for(checking.wait(), 1)
+        self.assertEqual(self.health.note_rejection.call_args.args[:2], (21, "first"))
+        self.notify("second", True)
+        await asyncio.wait_for(self.to_worker.sent.get(), 1)
+        self.hit(2, 11)
+        b = await self.recv_pool()
+        release.set()
+        self.hit(2, 12)
+        await asyncio.sleep(0.25)
+        self.assertFalse(self.task.done())
+        self.assertTrue(self.to_pool.sent.empty())
+        self.send(id=b["id"], result=True)
+        self.assertEqual(await asyncio.wait_for(self.task, 1), (target, 83.5))
+        self.health.note_accepted.assert_called_once()
+        events = [name for name, _ in self.events.events]
+        self.assertLess(events.index("accepted"), events.index("pool_health_switch"))
+        self.assertNotIn("unconfirmed", events)
+
+    async def test_disconnect_cancels_an_unfinished_health_round(self):
+        checking, cancelled = asyncio.Event(), asyncio.Event()
+        async def check(_event):
+            checking.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        self.health.due.side_effect = lambda now: self.health.note_rejection.called
+        self.health.check = check
+        await self.job()
+        self.hit(1, 9)
+        a = await self.recv_pool()
+        self.send(id=a["id"], result=False, error=[21, "stale", None])
+        await asyncio.wait_for(checking.wait(), 1)
+        self.pool.feed_eof()
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(self.task, 1)
+        self.assertTrue(cancelled.is_set())
+
     async def test_buffered_clean_notify_precedes_ready_miner_hit(self):
         await self.job()
         # All three frames are readable before the session loop next runs.
@@ -621,6 +690,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.send(id=r["id"], result=False, error=[23, "bad", None])
         with self.assertRaisesRegex(RuntimeError,"code 23"):
             await self.task
+        self.health.note_rejection.assert_not_called()
 
     async def test_late_low_difficulty_reply_preserves_retarget_and_pending_shares(self):
         await self.job()
@@ -643,6 +713,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         rejected = [r for name, r in self.events.events if name == "rejected"]
         self.assertEqual([(r["code"], r["difficulty"], r["current_job_difficulty"]) for r in rejected],
                          [(23, "1000000", "2000000")])
+        self.assertEqual(self.health.note_rejection.call_args.args[:2], (23, "first"))
         self.assertFalse(any(name == "unconfirmed" for name, _ in self.events.events))
 
     async def test_authorization_refusal_stops(self):

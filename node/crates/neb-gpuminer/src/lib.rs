@@ -482,6 +482,10 @@ struct ReferenceAuditor {
 
 impl ReferenceAuditor {
     fn start(dataset: Arc<dyn Dataset>) -> Option<Self> {
+        Self::with_reference(move |scratch, unit, nonce| reference_ticket(scratch, unit, &*dataset, nonce))
+    }
+
+    fn with_reference(evaluate: impl Fn(&mut ShareBuffers, &Unit, u32) -> [u8; 32] + Send + 'static) -> Option<Self> {
         let (requests, input) = mpsc::sync_channel::<(Arc<Unit>, u32)>(1);
         let (output, results) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -489,7 +493,7 @@ impl ReferenceAuditor {
             .spawn(move || {
                 let mut scratch = ShareBuffers::new();
                 while let Ok((unit, nonce)) = input.recv() {
-                    let ticket = reference_ticket(&mut scratch, &unit, &*dataset, nonce);
+                    let ticket = evaluate(&mut scratch, &unit, nonce);
                     if output.send(ticket).is_err() {
                         break;
                     }
@@ -528,6 +532,33 @@ fn combined_reference_ticket(
         *digest = scratch.slot_digest(model, &*datasets[*dataset as usize], &key, slot);
     }
     combined_ticket(digests, &key)
+}
+
+/// Only the paired Metal path with datasets 0 and 1 in that order calls this.
+/// Both digests still come from the C reference, with one scratch buffer per thread.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn paired_reference_ticket(
+    scratch: &mut ShareBuffers,
+    unit: &Arc<Unit>,
+    datasets: &[Arc<dyn Dataset>],
+    nonce: u32,
+    tess_check: &OnceCell<Option<ReferenceAuditor>>,
+) -> [u8; 32] {
+    debug_assert!(matches!(unit.models.as_slice(), [(0, _), (1, _)]));
+    let checker = tess_check.get_or_init(|| {
+        let ds = datasets[1].clone();
+        ReferenceAuditor::with_reference(move |scratch, unit, nonce| {
+            let key = blake3::hash(&nonce_header(unit, nonce));
+            scratch.slot_digest(&unit.models[1].1, &*ds, key.as_bytes(), 1)
+        })
+    });
+    let Some(pending) = checker.as_ref().and_then(|worker| worker.submit(unit, nonce)) else {
+        return combined_reference_ticket(scratch, unit, datasets, nonce);
+    };
+    let key = *blake3::hash(&nonce_header(unit, nonce)).as_bytes();
+    let first = scratch.slot_digest(&unit.models[0].1, &*datasets[0], &key, 0);
+    let second = pending.recv().unwrap_or_else(|_| scratch.slot_digest(&unit.models[1].1, &*datasets[1], &key, 1));
+    combined_ticket(&[first, second], &key)
 }
 
 /// A fallback can be smaller than the scanner that reserved this range. Finish it in
@@ -689,6 +720,8 @@ pub fn spawn_worker_combined(
         let mut combined_models: Option<Arc<Unit>> = None;
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let mut pairs = metal_scanner::metal_pairs::enabled().then(metal_scanner::metal_pairs::PairMiner::experiment);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let tess_check = OnceCell::new();
         let mut combined_batches = 0u64;
         let mut told = false;
         let mut cache = None;
@@ -793,11 +826,22 @@ pub fn spawn_worker_combined(
                     && matches!(parts.as_slice(), [(0, _), (1, _)])
                     && let [a, b, ..] = lanes.as_mut_slice()
                     && let (Some(a), Some(b)) = (a.device.scanner.metal_scanner(), b.device.scanner.metal_scanner())
-                    && miner.available(&mut [a, b])
+                    && let Some(plan) = miner.plan(&mut [a, b])
                 {
-                    let size = miner.batch_size();
-                    lookup = Some((miner, [a, b]));
-                    size
+                    // A new job may have arrived during synchronous table construction.
+                    // Charge that time even if no nonces have been reserved yet.
+                    match plan {
+                        metal_scanner::metal_pairs::Plan::Scan(size) if !session.superseded(unit) => {
+                            lookup = Some((miner, [a, b]));
+                            size
+                        }
+                        _ => {
+                            session.stats().gpu_slots[COMBINED_GPU_SLOT]
+                                .work_ns
+                                .fetch_add(batch_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            continue 'jobs;
+                        }
+                    }
                 } else {
                     batch
                 };
@@ -810,118 +854,117 @@ pub fn spawn_worker_combined(
                     continue;
                 };
 
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                let selected = if let Some((miner, mut slots)) = lookup {
-                    let result = miner.mine(&mut slots, &unit.header, start, count, &unit.share_target.0, |n| {
-                        reference(&mut buffers, n)
-                    });
-                    match result {
-                        Ok((hits, done)) => {
-                            confirmed.clear();
-                            let mut valid = true;
-                            for n in hits {
-                                let ticket = reference(&mut buffers, n);
-                                if !unit.share_target.admits(&ticket) {
-                                    mismatches.fetch_add(1, Ordering::Relaxed);
-                                    miner.disable("combined pair share mismatch");
-                                    valid = false;
-                                    confirmed.clear();
-                                    break;
-                                }
-                                confirmed.push((n, ticket));
+                let mut since = batch_started;
+                let mut publish = |screened: u32, done: u32, confirmed: &[(u32, [u8; 32])]| {
+                    let screened = u64::from(screened);
+                    let count = u64::from(done);
+                    let stats = session.stats();
+                    let slot_stats = &stats.gpu_slots[COMBINED_GPU_SLOT];
+                    stats.attempts.fetch_add(count, Ordering::Relaxed);
+                    attempts.fetch_add(count, Ordering::Relaxed);
+                    slot_stats.evaluated.fetch_add(count, Ordering::Relaxed);
+                    slot_stats.screened.fetch_add(screened, Ordering::Relaxed);
+                    slot_stats.work_ns.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if previous_mode != Some((COMBINED_GPU_SLOT, "combined")) {
+                        eprintln!("active scanner slot {COMBINED_GPU_SLOT} combined");
+                        previous_mode = Some((COMBINED_GPU_SLOT, "combined"));
+                    }
+                    let mut solved = false;
+                    if !session.superseded(unit) {
+                        for &(nonce, ticket) in confirmed {
+                            reports.share(unit, nonce);
+                            if unit.target.admits(&ticket) {
+                                reports.solution(unit, nonce);
+                                solved = true;
                             }
-                            valid.then_some(done)
-                        }
-                        Err(e) => {
-                            miner.disable(&e);
-                            None
                         }
                     }
-                } else {
-                    None
+
+                    since = std::time::Instant::now();
+                    !solved && !session.superseded(unit) && reports.ready()
                 };
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                let mut published = 0u32;
                 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                let selected: Option<u32> = None;
-                // On a lookup fault retry the same reservation exhaustively in bounded chunks.
-                if selected.is_none() {
-                    loop {
-                        if session.superseded(unit) || session.stopped() {
-                            continue 'jobs;
-                        }
-                        let guarded = guarded(&lanes);
-                        let mut scan = combined_scan(&mut lanes, parts, combiner);
-                        let hits = match combined_scan_range(&mut scan, &session, unit, start, count) {
-                            Ok(Some(hits)) => hits,
-                            Ok(None) => continue 'jobs,
-                            Err(e) => {
-                                eprintln!("neb-miner-gpu: the device failed: {e}");
-                                if guarded && replace(&mut lanes, "the combined scan failed") {
-                                    continue;
-                                }
-                                return;
+                let published = 0u32;
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if let Some((miner, mut slots)) = lookup {
+                    let result = miner.mine(
+                        &mut slots,
+                        &unit.header,
+                        (start, count),
+                        &unit.share_target.0,
+                        |n| paired_reference_ticket(&mut buffers, unit, &datasets, n, &tess_check),
+                        |len, done, hits| {
+                            if hits.iter().any(|(_, ticket)| !unit.share_target.admits(ticket)) {
+                                mismatches.fetch_add(1, Ordering::Relaxed);
+                                return Err("combined pair share mismatch".into());
                             }
-                        };
-                        confirmed.clear();
-                        let mut refused = 0;
-                        for nonce in hits {
-                            let ticket = reference(&mut buffers, nonce);
-                            if unit.share_target.admits(&ticket) {
-                                confirmed.push((nonce, ticket));
-                            } else {
-                                refused += 1;
+                            published += len;
+                            Ok(publish(len, done, hits))
+                        },
+                    );
+                    match result {
+                        Ok(()) => continue 'jobs,
+                        Err(e) => miner.disable(&e),
+                    }
+                }
+                // On a lookup fault retry only the unpublished suffix.
+                let (start, count) = (start + published, count - published);
+                loop {
+                    if session.superseded(unit) || session.stopped() {
+                        continue 'jobs;
+                    }
+                    let guarded = guarded(&lanes);
+                    let mut scan = combined_scan(&mut lanes, parts, combiner);
+                    let hits = match combined_scan_range(&mut scan, &session, unit, start, count) {
+                        Ok(Some(hits)) => hits,
+                        Ok(None) => continue 'jobs,
+                        Err(e) => {
+                            eprintln!("neb-miner-gpu: the device failed: {e}");
+                            if guarded && replace(&mut lanes, "the combined scan failed") {
+                                continue;
                             }
-                        }
-                        mismatches.fetch_add(refused, Ordering::Relaxed);
-                        let mut fault = refused > 0;
-                        if !fault
-                            && (combined_batches + 1).is_multiple_of(AUDIT_BATCHES)
-                            && (guarded || scan.combiner.has_host_fallback())
-                        {
-                            let nonce = start + count / 2;
-                            let want = reference(&mut buffers, nonce);
-                            let reported = confirmed.iter().any(|&(hit, _)| hit == nonce);
-                            fault = reported != unit.share_target.admits(&want);
-                            if guarded && !fault {
-                                fault =
-                                    !probe_ticket(&mut scan, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false);
-                            }
-                        }
-                        if fault && scan.combiner.fallback_to_host() {
-                            continue;
-                        }
-                        if !fault || !guarded {
-                            break;
-                        }
-                        if !replace(&mut lanes, "the kernel disagrees with the combined reference") {
-                            eprintln!("neb-miner-gpu: cannot replace a combined digest scanner");
                             return;
                         }
-                    }
-                    combined_batches += 1;
-                }
-                let screened = u64::from(count);
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                let count = selected.unwrap_or(count);
-                let count = u64::from(count);
-                let stats = session.stats();
-                let slot_stats = &stats.gpu_slots[COMBINED_GPU_SLOT];
-                stats.attempts.fetch_add(count, Ordering::Relaxed);
-                attempts.fetch_add(count, Ordering::Relaxed);
-                slot_stats.evaluated.fetch_add(count, Ordering::Relaxed);
-                slot_stats.screened.fetch_add(screened, Ordering::Relaxed);
-                slot_stats.work_ns.fetch_add(batch_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if previous_mode != Some((COMBINED_GPU_SLOT, "combined")) {
-                    eprintln!("active scanner slot {COMBINED_GPU_SLOT} combined");
-                    previous_mode = Some((COMBINED_GPU_SLOT, "combined"));
-                }
-                if !session.superseded(unit) {
-                    for &(nonce, ticket) in &confirmed {
-                        reports.share(unit, nonce);
-                        if unit.target.admits(&ticket) {
-                            reports.solution(unit, nonce);
+                    };
+                    confirmed.clear();
+                    let mut refused = 0;
+                    for nonce in hits {
+                        let ticket = reference(&mut buffers, nonce);
+                        if unit.share_target.admits(&ticket) {
+                            confirmed.push((nonce, ticket));
+                        } else {
+                            refused += 1;
                         }
                     }
+                    mismatches.fetch_add(refused, Ordering::Relaxed);
+                    let mut fault = refused > 0;
+                    if !fault
+                        && (combined_batches + 1).is_multiple_of(AUDIT_BATCHES)
+                        && (guarded || scan.combiner.has_host_fallback())
+                    {
+                        let nonce = start + count / 2;
+                        let want = reference(&mut buffers, nonce);
+                        let reported = confirmed.iter().any(|&(hit, _)| hit == nonce);
+                        fault = reported != unit.share_target.admits(&want);
+                        if guarded && !fault {
+                            fault = !probe_ticket(&mut scan, &nonce_header(unit, nonce), nonce, &want).unwrap_or(false);
+                        }
+                    }
+                    if fault && scan.combiner.fallback_to_host() {
+                        continue;
+                    }
+                    if !fault || !guarded {
+                        break;
+                    }
+                    if !replace(&mut lanes, "the kernel disagrees with the combined reference") {
+                        eprintln!("neb-miner-gpu: cannot replace a combined digest scanner");
+                        return;
+                    }
                 }
+                combined_batches += 1;
+                publish(count, count, &confirmed);
                 continue;
             }
             // a job of a slot without a lane, or whose model is of another network than the lane's dataset (an old

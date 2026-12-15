@@ -134,6 +134,7 @@ kernel void build_tess_triples(
     // The 3636-byte row stride and 160-byte offset permit short2 loads.
     // Widen before addition. Fold each signed weight with its own salt.
     uint2 conv=0;
+    #pragma clang loop unroll(full)
     for (uint p=lane;p<660;p+=32) {
         int2 g=int2(((device const short2 *)(a+160))[p])+int2(((device const short2 *)(b+160))[p]);
         if (triple) g+=int2(((device const short2 *)(c+160))[p]);
@@ -154,6 +155,7 @@ kernel void build_tess_triples(
     uint mb=simd_or(uint(fb[lane]!=0)<<lane);
     uint mc=triple ? simd_or(uint(fc[lane]!=0)<<lane) : 0xffffffffu;
     uint common=ma&mb&mc;
+    #pragma clang loop unroll(full)
     for (uint o=lane/8;o<32;o+=4) {
         uint bit=1u<<o;
         if (!(common&bit)) {
@@ -170,7 +172,7 @@ kernel void build_tess_triples(
             dense+=fold_hidden(g,o,q);
         }
     }
-    uint extra=hidden_word(dense,lane);
+    uint extra=common ? hidden_word(dense,lane) : 0;
     short3 final_input=triple_factors(fa,fb,fc,802+lane);
     if (!triple) final_input.z=0;
     for (uint o=0;o<2;o++) {

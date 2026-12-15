@@ -108,8 +108,11 @@ def phase(folder, handoff, live=False):
         work_s = sum(e["work_ns"] for e in finals)/1e9
         subset = [e for e in events if e.get("slot")==i]
         accepts = [e for e in subset if e["event"]=="accepted"]
+        rejected = Counter(e["code"] for e in subset if e["event"] == "rejected")
+        decided = len(accepts) + sum(rejected.values())
         slots[name] = dict(job_seconds=round(wall,3), submitted=sum(e["event"]=="submitted" for e in subset),
-            accepted=len(accepts), rejected_by_code=dict(Counter(e["code"] for e in subset if e["event"]=="rejected")),
+            accepted=len(accepts), rejected_by_code=dict(rejected),
+            stale_pct=100 * rejected[21] / decided if decided else None,
             unconfirmed=sum(e["event"]=="unconfirmed" for e in subset),
             acknowledgement_ms=percentiles([e["latency_ms"] for e in accepts]))
         if finals:
@@ -172,15 +175,16 @@ def markdown(reports):
         counts=r["events"]
         print(f"Worker `{r['worker']}` · {r['outcome']} · {r['duration_s']:.1f} seconds. "
               f"First job {r['first_job_utc']}. End {r['stop_utc']}.\n")
-        print("| Slot | Job seconds | Completed tickets | Completed MH/s | Screened nonces | Submitted | Accepted | Rejected | Unconfirmed | Median ACK |")
-        print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        print("| Slot | Job seconds | Completed tickets | Completed MH/s | Screened nonces | Submitted | Accepted | Rejected | Stale % of replies | Unconfirmed | Median ACK |")
+        print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for name,s in r["slots"].items():
             tickets=f"{s['evaluated']:,}" if 'evaluated' in s else "—"
             rate=f"{s['attempts_per_job_s']/1e6:.3f}" if s.get("attempts_per_job_s") is not None else "—"
             latency=f"{s['acknowledgement_ms']['median']:.1f} ms" if s["acknowledgement_ms"] else "—"
             screened=f"{s['screened']:,}" if "screened" in s else "—"
+            stale = f"{s['stale_pct']:.2f}%" if s["stale_pct"] is not None else "—"
             print(f"| {name} | {s['job_seconds']:.2f} | {tickets} | {rate} | {screened} | {s['submitted']} | {s['accepted']} | "
-                  f"{sum(s['rejected_by_code'].values())} | {s['unconfirmed']} | {latency} |")
+                  f"{sum(s['rejected_by_code'].values())} | {stale} | {s['unconfirmed']} | {latency} |")
         print(f"\n{r['evaluated']:,} completed tickets in total. {r['mismatches']} verifier mismatches, "
               f"{r['fallbacks']} fallbacks, {counts.get('reconnect',0)} reconnects, "
               f"{counts.get('extranonce_roll',0)} extranonce rolls. "

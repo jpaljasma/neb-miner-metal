@@ -20,7 +20,8 @@ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
         uint4 t=uint4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
         sum += t.x+t.y+t.z+t.w;
         #if EARLY
-        if (sum>=(slot==1 && TRIPLES ? 4u : 3u)*tag) return missing;
+        // Sparse TESS rows rarely reject early. Let their rank loads overlap.
+        if ((slot==0 || !DEDICATED) && sum>=3u*tag) return missing;
         #endif
         if (TRIPLES && slot==1) {
             uint4 v=t-1u; // idle zero wraps to UINT_MAX
