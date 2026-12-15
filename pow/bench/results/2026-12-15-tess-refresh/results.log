@@ -1,0 +1,15 @@
+test result: ok. 22 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 1.44s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.21s
+test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 22 filtered out; finished in 11.90s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.53s
+trained-C slot 0 parity passed
+trained-C slot 1 parity passed
+rpc-23729 slot 0 parity passed
+rpc-23729 slot 1 parity passed
+hf-15899 slot 0 parity passed
+hf-15899 slot 1 parity passed
+CPU parity 65536 screened 5054 eligible
+CPU parity 2051 screened 187 eligible
+CPU parity eligible=6003, reused triples=764, refreshed=142, rebuilt triples=93

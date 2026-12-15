@@ -1,0 +1,133 @@
+--- a/node/crates/neb-gpuminer/src/metal_scanner.rs
++++ b/node/crates/neb-gpuminer/src/metal_scanner.rs
+@@ -44,7 +44,9 @@
+ const DISPATCH: usize = 2048;
+ const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
+ const ROW: usize = 3634;
+-const STRIDE: usize = ROW.next_multiple_of(4);
++// Keep one shared layout for all KEP1 readers. The hidden mask occupies
++// bytes 3636..3640 and the 32-byte stride alignment allows short4 loads.
++const STRIDE: usize = (ROW + 4).next_multiple_of(32);
+ // Support words by layer: 1,360 convolution weights, then 32×768 and 2×32 dense weights.
+ const SUPPORT_WORDS: usize = 1360usize.div_ceil(32) + 32 * 24 + 2;
+ const BLAKE3_SHADER: &str = include_str!("../../../../pow/gpu/blake3.metal");
+@@ -1583,6 +1585,18 @@
+         {
+             self.copy_seconds = copy_start.elapsed().as_secs_f64();
+         }
++        if paired {
++            // SAFETY: both preparation paths have finished writing these n rows.
++            // No command has been submitted with this buffer yet.
++            let rows = unsafe { std::slice::from_raw_parts_mut(buffer.contents().cast::<u8>(), len) };
++            for (row, &active) in rows.as_chunks_mut::<STRIDE>().0.iter_mut().zip(&live) {
++                if active {
++                    let mask =
++                        row[2800..2832].iter().enumerate().fold(0u32, |bits, (i, &v)| bits | (u32::from(v != 0) << i));
++                    row[3636..3640].copy_from_slice(&mask.to_le_bytes());
++                }
++            }
++        }
+         let mut weights = Vec::new();
+         if let Some(old) = self.rows.take() {
+             weights = old.weights;
+--- a/pow/gpu/kep1.metal
++++ b/pow/gpu/kep1.metal
+@@ -23,7 +23,7 @@
+ // The two dense layers store (32+768) and (2+32) signed byte factors.
+ constant uint factor_offset = 2800;
+ constant uint factor_count = 834;
+-constant uint row_bytes = 3636;
++constant uint row_bytes = 3648;
+ struct Factors { char4 v[4]; };
+
+ #if DENSE_MATRIX
+--- a/pow/gpu/tess_triples.metal
++++ b/pow/gpu/tess_triples.metal
+@@ -29,7 +29,7 @@
+     return uint4(int4(g)) ^ (uint4(0,1,2,3)+(7919u*5+768*o+q));
+ }
+ inline short4 hidden_product(device const char *row, uint o, uint q) {
+-    // 3636-byte stride, byte 2832 and q all have four-byte alignment.
++    // 3648-byte stride, byte 2832 and q all have four-byte alignment.
+     return short4(*((device const char4 *)(row+32+q))) * short(row[o]);
+ }
+
+@@ -46,8 +46,8 @@
+     while (pair_base(hi+1)<=pair) ++hi;
+     uint lo=pair-pair_base(hi);
+     if (single) lo=hi=pair;
+-    device const char *a=(device const char *)(rows+3636*ids[lo]+2800);
+-    device const char *b=(device const char *)(rows+3636*ids[hi]+2800);
++    device const char *a=(device const char *)(rows+3648*ids[lo]+2800);
++    device const char *b=(device const char *)(rows+3648*ids[hi]+2800);
+     for (uint o=0;o<32;o++) {
+         uint4 sum=0;
+         for (uint q=4*lane;q<768;q+=128)
+@@ -123,43 +123,47 @@
+             }
+         }
+     }
+-    device const uchar *a=rows+3636*ids[lo];
+-    device const uchar *b=rows+3636*ids[mid];
+-    device const uchar *c=rows+3636*ids[hi];
++    device const uchar *a=rows+3648*ids[lo];
++    device const uchar *b=rows+3648*ids[mid];
++    device const uchar *c=rows+3648*ids[hi];
+     uint sum=0;
+     for (uint w=lane;w<40;w+=32) {
+         int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
+         sum+=triple_fold(grad,1,w);
+     }
+-    // The 3636-byte row stride and 160-byte offset permit short2 loads.
++    // The aligned builder rows permit four signed shorts per load.
+     // Widen before addition. Fold each signed weight with its own salt.
+-    uint2 conv=0;
++    uint4 conv4=0;
+     #pragma clang loop unroll(full)
+-    for (uint p=lane;p<660;p+=32) {
+-        int2 g=int2(((device const short2 *)(a+160))[p])+int2(((device const short2 *)(b+160))[p]);
+-        if (triple) g+=int2(((device const short2 *)(c+160))[p]);
+-        uint layer=p<320 ? 2 : (p<340 ? 3 : 4);
+-        uint w=2*(p-(p<320 ? 0 : (p<340 ? 320 : 340)));
+-        conv+=uint2(triple_fold(g.x,layer,w),triple_fold(g.y,layer,w+1));
+-    }
+-    // Restore the weight modulo eight mapping for the final lane reduction.
+-    uint2 words=simd_shuffle(conv,lane/2)+simd_shuffle(conv,lane/2+16);
+-    sum+=words[lane&1];
++    for (uint q=lane;q<330;q+=32) {
++        int4 g=int4(((device const short4 *)(a+160))[q])+int4(((device const short4 *)(b+160))[q]);
++        if(triple) g+=int4(((device const short4 *)(c+160))[q]);
++        uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
++        uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
++        conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);
++    }
++    // Fold groups with equal weight mod 8. Select a component using
++    // lane bits 1 and 2, then move parity into bit 2 of the digest index.
++    conv4+=simd_shuffle_xor(conv4,2);
++    uint2 halves=(lane&2)?conv4.zw:conv4.xy;
++    halves+=simd_shuffle_xor(halves,4);
++    uint word=(lane&4)?halves.y:halves.x;
++    sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
+     device const char *fa=(device const char *)(a+2800);
+     device const char *fb=(device const char *)(b+2800);
+     device const char *fc=(device const char *)(c+2800);
+     // Eight lanes read one folded pair output. Pick any row with zero
+     // error to omit. Outputs with three nonzero errors are handled below.
+     uint ab=pair_base(mid)+lo, ac=pair_base(hi)+lo, bc=pair_base(hi)+mid;
+-    // Each lane owns a distinct bit, so no addition can carry.
+-    uint ma=simd_sum(uint(fa[lane]!=0)<<lane);
+-    uint mb=simd_sum(uint(fb[lane]!=0)<<lane);
+-    uint mc=triple ? simd_sum(uint(fc[lane]!=0)<<lane) : 0xffffffffu;
++    // Each row stores its exact nonzero hidden error mask in the padding.
++    uint ma=*((device const uint *)(a+3636));
++    uint mb=*((device const uint *)(b+3636));
++    uint mc=triple ? *((device const uint *)(c+3636)) : 0xffffffffu;
+     uint common=ma&mb&mc;
+     #pragma clang loop unroll(full)
+     for (uint o=lane/8;o<32;o+=4) {
+         uint bit=1u<<o;
+-        if (!(common&bit)) {
++            if (!(common&bit)) {
+             uint pair=!(ma&bit) ? bc : (!(mb&bit) ? ac : ab);
+             uint record=triple ? pair : ((ma&bit) ? lo : mid);
+             sum+=hidden[256*record+8*o+(lane&7)];

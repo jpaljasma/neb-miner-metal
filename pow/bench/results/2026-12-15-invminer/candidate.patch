@@ -1,0 +1,212 @@
+diff --git a/node/crates/neb-gpuminer/src/metal_pairs.rs b/node/crates/neb-gpuminer/src/metal_pairs.rs
+index ca31886..c5070ca 100644
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -505,6 +505,37 @@ impl Drop for Build {
+ }
+
+ impl Combos {
++    // Preserve the scanner layout. Only the builder needs aligned convolution
++    // vectors and a nonzero mask for the 32 hidden outputs of each live row.
++    fn prepare_builder_rows(&mut self, rows: &Buffer) -> Result<(), String> {
++        if self.builder_rows.is_some() {
++            return Ok(());
++        }
++        const PADDED: usize = 3648;
++        let ids = self.ranks.checked_live_ids()?;
++        let count = rows.length() as usize / STRIDE;
++        let packed = shared_buffer(rows.device(), count * PADDED)?;
++        for &id in ids {
++            let index = id as usize;
++            if index >= count {
++                return Err("invalid builder row".into());
++            }
++            // SAFETY: both row offsets are in bounds. The source is immutable
++            // and the destination is private until this entire pass completes.
++            let (src, dst) = unsafe {
++                (
++                    std::slice::from_raw_parts(rows.contents().cast::<u8>().add(index * STRIDE), ROW),
++                    std::slice::from_raw_parts_mut(packed.contents().cast::<u8>().add(index * PADDED), PADDED),
++                )
++            };
++            dst[..ROW].copy_from_slice(src);
++            let mask = src[2800..2832].iter().enumerate().fold(0u32, |bits, (i, &v)| bits | (u32::from(v != 0) << i));
++            dst[STRIDE..STRIDE + 4].copy_from_slice(&mask.to_le_bytes());
++        }
++        self.builder_rows = Some(packed);
++        Ok(())
++    }
++
+     fn cached_pair_slice(
+         &mut self,
+         queue: &CommandQueue,
+@@ -596,6 +627,7 @@ impl Combos {
+             }
+             t.ready = end;
+             if full {
++                self.builder_rows = None;
+                 t.previous = None;
+                 t.hidden = None;
+                 eprintln!("Metal TESS triple table ready: {end} entries");
+@@ -771,10 +803,15 @@ impl PairMiner {
+             if c.builder.is_none() && ready < total {
+                 let len = (total - ready).min(if self.options.triples { 1 << 20 } else { 65536 });
+                 if let Some(pipeline) = self.scan.as_ref().and_then(|s| s.triple_builder.as_ref()) {
+-                    c.cached_pair_slice(&s.queue, &rows.buffer, pipeline, ready, len)?;
++                    c.prepare_builder_rows(&rows.buffer)?;
++                    let aligned = c.builder_rows.as_ref().unwrap().clone();
++                    c.cached_pair_slice(&s.queue, &aligned, pipeline, ready, len)?;
+                     if c.args[0] == total {
+                         c.reuse = None;
+                         c.single_hidden = None;
++                        if c.triples.as_ref().is_none_or(|t| t.ready == tetra(t.limit)) {
++                            c.builder_rows = None;
++                        }
+                         self.audited = false;
+                         eprintln!("Metal combined table ready: {total} pairs");
+                     }
+@@ -815,7 +852,8 @@ impl PairMiner {
+                 let pipeline =
+                     self.scan.as_ref().and_then(|s| s.triple_builder.as_ref()).ok_or("missing triple builder")?;
+                 let queue = self.queues[1].get_or_insert_with(|| rows.buffer.device().new_command_queue());
+-                let task = t.submit(queue, pipeline, &rows.buffer, c.ranks.ids_buffer())?;
++                let aligned = c.builder_rows.as_ref().ok_or("missing aligned rows")?;
++                let task = t.submit(queue, pipeline, aligned, c.ranks.ids_buffer())?;
+                 c.builder = Some(task);
+             }
+         }
+@@ -1421,7 +1459,7 @@ mod tests {
+         let build = remapped.submit(
+             miner.queues[1].as_ref().unwrap(),
+             scan.triple_builder.as_ref().unwrap(),
+-            &rows.buffer,
++            c.builder_rows.as_ref().unwrap(),
+             c.ranks.ids_buffer(),
+         )?;
+         build.cmd.wait_until_completed();
+diff --git a/node/crates/neb-gpuminer/src/metal_scanner.rs b/node/crates/neb-gpuminer/src/metal_scanner.rs
+index c595034..a3dd082 100644
+--- a/node/crates/neb-gpuminer/src/metal_scanner.rs
++++ b/node/crates/neb-gpuminer/src/metal_scanner.rs
+@@ -349,6 +349,7 @@ struct Combos {
+     builder: Option<metal_pairs::Build>,
+     triples: Option<metal_pairs::Triples>,
+     single_hidden: Option<Buffer>,
++    builder_rows: Option<Buffer>,
+ }
+
+ // Reassess a marginal model after it has accumulated real mining time.
+@@ -1126,6 +1127,7 @@ impl MetalScanner {
+             builder: None,
+             triples: None,
+             single_hidden: None,
++            builder_rows: None,
+         });
+         if progressive {
+             return Ok(());
+diff --git a/pow/gpu/combined_pairs.metal b/pow/gpu/combined_pairs.metal
+index eb810f1..bc63b4b 100644
+--- a/pow/gpu/combined_pairs.metal
++++ b/pow/gpu/combined_pairs.metal
+@@ -16,7 +16,9 @@ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
+     uint sum=0, high=0, low=0xffffffffu;
+     #pragma clang loop unroll(full)
+     for (uint j=0;j<4;j++) {
+-        uint4 p=samples[j];
++        // Kepler rejects on the third tagged draw. Try the last group
++        // second while preserving all sixteen draws and multiplicities.
++        uint4 p=samples[slot==0 && (j&1) ? 4-j : j];
+         uint4 t=uint4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
+         sum += t.x+t.y+t.z+t.w;
+         #if EARLY
+diff --git a/pow/gpu/tess_triples.metal b/pow/gpu/tess_triples.metal
+index cbe9355..430ed4e 100644
+--- a/pow/gpu/tess_triples.metal
++++ b/pow/gpu/tess_triples.metal
+@@ -29,7 +29,7 @@ inline uint4 fold_hidden(short4 g, uint o, uint q) {
+     return uint4(int4(g)) ^ (uint4(0,1,2,3)+(7919u*5+768*o+q));
+ }
+ inline short4 hidden_product(device const char *row, uint o, uint q) {
+-    // 3636-byte stride, byte 2832 and q all have four-byte alignment.
++    // 3648-byte stride, byte 2832 and q all have four-byte alignment.
+     return short4(*((device const char4 *)(row+32+q))) * short(row[o]);
+ }
+
+@@ -46,8 +46,8 @@ kernel void tess_hidden_pairs(device const uchar *rows [[buffer(0)]],
+     while (pair_base(hi+1)<=pair) ++hi;
+     uint lo=pair-pair_base(hi);
+     if (single) lo=hi=pair;
+-    device const char *a=(device const char *)(rows+3636*ids[lo]+2800);
+-    device const char *b=(device const char *)(rows+3636*ids[hi]+2800);
++    device const char *a=(device const char *)(rows+3648*ids[lo]+2800);
++    device const char *b=(device const char *)(rows+3648*ids[hi]+2800);
+     for (uint o=0;o<32;o++) {
+         uint4 sum=0;
+         for (uint q=4*lane;q<768;q+=128)
+@@ -123,43 +123,47 @@ kernel void build_combinations(
+             }
+         }
+     }
+-    device const uchar *a=rows+3636*ids[lo];
+-    device const uchar *b=rows+3636*ids[mid];
+-    device const uchar *c=rows+3636*ids[hi];
++    device const uchar *a=rows+3648*ids[lo];
++    device const uchar *b=rows+3648*ids[mid];
++    device const uchar *c=rows+3648*ids[hi];
+     uint sum=0;
+     for (uint w=lane;w<40;w+=32) {
+         int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
+         sum+=triple_fold(grad,1,w);
+     }
+-    // The 3636-byte row stride and 160-byte offset permit short2 loads.
++    // The aligned builder rows permit four signed shorts per load.
+     // Widen before addition. Fold each signed weight with its own salt.
+-    uint2 conv=0;
++    uint4 conv4=0;
+     #pragma clang loop unroll(full)
+-    for (uint p=lane;p<660;p+=32) {
+-        int2 g=int2(((device const short2 *)(a+160))[p])+int2(((device const short2 *)(b+160))[p]);
+-        if (triple) g+=int2(((device const short2 *)(c+160))[p]);
+-        uint layer=p<320 ? 2 : (p<340 ? 3 : 4);
+-        uint w=2*(p-(p<320 ? 0 : (p<340 ? 320 : 340)));
+-        conv+=uint2(triple_fold(g.x,layer,w),triple_fold(g.y,layer,w+1));
++    for (uint q=lane;q<330;q+=32) {
++        int4 g=int4(((device const short4 *)(a+160))[q])+int4(((device const short4 *)(b+160))[q]);
++        if(triple) g+=int4(((device const short4 *)(c+160))[q]);
++        uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
++        uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
++        conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);
+     }
+-    // Restore the weight modulo eight mapping for the final lane reduction.
+-    uint2 words=simd_shuffle(conv,lane/2)+simd_shuffle(conv,lane/2+16);
+-    sum+=words[lane&1];
++    // Fold groups with equal weight mod 8. Select a component using
++    // lane bits 1 and 2, then move parity into bit 2 of the digest index.
++    conv4+=simd_shuffle_xor(conv4,2);
++    uint2 halves=(lane&2)?conv4.zw:conv4.xy;
++    halves+=simd_shuffle_xor(halves,4);
++    uint word=(lane&4)?halves.y:halves.x;
++    sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
+     device const char *fa=(device const char *)(a+2800);
+     device const char *fb=(device const char *)(b+2800);
+     device const char *fc=(device const char *)(c+2800);
+     // Eight lanes read one folded pair output. Pick any row with zero
+     // error to omit. Outputs with three nonzero errors are handled below.
+     uint ab=pair_base(mid)+lo, ac=pair_base(hi)+lo, bc=pair_base(hi)+mid;
+-    // Each lane owns a distinct bit, so no addition can carry.
+-    uint ma=simd_sum(uint(fa[lane]!=0)<<lane);
+-    uint mb=simd_sum(uint(fb[lane]!=0)<<lane);
+-    uint mc=triple ? simd_sum(uint(fc[lane]!=0)<<lane) : 0xffffffffu;
++    // Each row stores its exact nonzero hidden error mask in the padding.
++    uint ma=*((device const uint *)(a+3636));
++    uint mb=*((device const uint *)(b+3636));
++    uint mc=triple ? *((device const uint *)(c+3636)) : 0xffffffffu;
+     uint common=ma&mb&mc;
+     #pragma clang loop unroll(full)
+     for (uint o=lane/8;o<32;o+=4) {
+         uint bit=1u<<o;
+-        if (!(common&bit)) {
++            if (!(common&bit)) {
+             uint pair=!(ma&bit) ? bc : (!(mb&bit) ? ac : ab);
+             uint record=triple ? pair : ((ma&bit) ? lo : mid);
+             sum+=hidden[256*record+8*o+(lane&7)];

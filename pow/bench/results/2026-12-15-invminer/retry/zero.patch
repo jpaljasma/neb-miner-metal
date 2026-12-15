@@ -1,0 +1,172 @@
+--- a/node/crates/neb-gpuminer/src/lib.rs
++++ b/node/crates/neb-gpuminer/src/lib.rs
+@@ -549,14 +549,14 @@
+         let ds = datasets[1].clone();
+         ReferenceAuditor::with_reference(move |scratch, unit, nonce| {
+             let key = blake3::hash(&nonce_header(unit, nonce));
+-            scratch.slot_digest(&unit.models[1].1, &*ds, key.as_bytes(), 1)
++            scratch.verified_slot_digest(&unit.models[1].1, &ds, key.as_bytes(), 1)
+         })
+     });
+     let Some(pending) = checker.as_ref().and_then(|worker| worker.submit(unit, nonce)) else {
+         return combined_reference_ticket(scratch, unit, datasets, nonce);
+     };
+     let key = *blake3::hash(&nonce_header(unit, nonce)).as_bytes();
+-    let first = scratch.slot_digest(&unit.models[0].1, &*datasets[0], &key, 0);
++    let first = scratch.verified_slot_digest(&unit.models[0].1, &datasets[0], &key, 0);
+     let second = pending.recv().unwrap_or_else(|_| scratch.slot_digest(&unit.models[1].1, &*datasets[1], &key, 1));
+     combined_ticket(&[first, second], &key)
+ }
+--- a/node/crates/neb-pow/src/shares.rs
++++ b/node/crates/neb-pow/src/shares.rs
+@@ -595,9 +595,16 @@
+     r
+ }
+
++struct VerifiedZeros {
++    model: Arc<Model>,
++    dataset: SharedDataset,
++    flags: Vec<u8>,
++}
++
+ /// Gradient scratch space that a thread allocates once and reuses for every
+ /// ticket it evaluates. One instance per thread: evaluation takes `&mut self`.
+ pub struct ShareBuffers {
++    zeros: Option<VerifiedZeros>,
+     g1: Vec<i32>,
+     g2: Vec<i32>,
+     g: Vec<i32>,
+@@ -605,7 +612,7 @@
+
+ impl ShareBuffers {
+     pub fn new() -> ShareBuffers {
+-        ShareBuffers { g1: Vec::new(), g2: Vec::new(), g: Vec::new() }
++        ShareBuffers { zeros: None, g1: Vec::new(), g2: Vec::new(), g: Vec::new() }
+     }
+
+     /// The ticket of spec/shares.md section 5.4 for `key` on `model`.
+@@ -647,9 +654,26 @@
+                 if self.g.len() < arch.weights() {
+                     self.g = vec![0; v2::MAX_WEIGHTS];
+                 }
+-                v2::slot_digest(m, *arch, ds, key, slot as u32, &mut self.g)
+-            }
+-        }
++                v2::slot_digest(m, *arch, ds, key, slot as u32, &mut self.g, None)
++            }
++        }
++    }
++
++    /// Cache only CPU-confirmed zero-error samples. Strong references prevent
++    /// pointer reuse across model or dataset turnover. Dataset samples are pure.
++    pub fn verified_slot_digest(&mut self, model: &Arc<Model>, ds: &SharedDataset, key: &[u8; 32], slot: usize) -> [u8; 32] {
++        let Inner::V2(Arch::Kep1, m) = &model.inner else {
++            return self.slot_digest(model, &**ds, key, slot);
++        };
++        assert!(slot < MAX_SLOTS);
++        if self.zeros.as_ref().is_none_or(|z| !Arc::ptr_eq(&z.model, model) || !Arc::ptr_eq(&z.dataset, ds)) {
++            self.zeros = Some(VerifiedZeros { model: model.clone(), dataset: ds.clone(), flags: vec![0; ds.n() as usize] });
++        }
++        let flags = &mut self.zeros.as_mut().unwrap().flags;
++        if self.g.len() < Arch::Kep1.weights() {
++            self.g = vec![0; v2::MAX_WEIGHTS];
++        }
++        v2::slot_digest(m, Arch::Kep1, &**ds, key, slot as u32, &mut self.g, Some(flags))
+     }
+
+     /// The gradient of the last evaluation in model order, as two slices for a v1 model (layers 1 and 2) and as the
+--- a/node/crates/neb-pow/src/shares/v2.rs
++++ b/node/crates/neb-pow/src/shares/v2.rs
+@@ -120,6 +120,17 @@
+         digest: *mut u8,
+         idx: *mut u32,
+         nclip: *mut u32,
++    ) -> c_int;
++    fn neb2_share_eval_slot_cached(
++        m: *const V2Model,
++        ds: *const V2Dataset,
++        key: *const u8,
++        slot: u32,
++        g: *mut i32,
++        digest: *mut u8,
++        idx: *mut u32,
++        nclip: *mut u32,
++        zeros: *mut u8,
+     ) -> c_int;
+     fn neb2_model_apply(m: *mut V2Model, gs: *const i32);
+     fn neb2_model_hashes(m: *const V2Model, weights_hash: *mut u8, residual_hash: *mut u8);
+@@ -323,6 +334,7 @@
+     key: &[u8; 32],
+     slot: u32,
+     g: &mut [i32],
++    zeros: Option<&mut [u8]>,
+ ) -> [u8; 32] {
+     assert_eq!(ds.arch(), arch, "the dataset is not of the model's architecture");
+     assert!(g.len() >= arch.weights());
+@@ -331,8 +343,13 @@
+     let none = std::ptr::null_mut();
+     // SAFETY: as in `share_eval`: `g` holds at least the model's weight count, the digest is 32 bytes, the index and
+     // `nclip` outputs are null, which the C code allows, and `cds.ctx` points to `ds`, which outlives the call.
+-    let rc =
+-        unsafe { neb2_share_eval_slot(m, &cds, key.as_ptr(), slot, g.as_mut_ptr(), digest.as_mut_ptr(), none, none) };
++    // The optional cache is exclusive and has a byte per valid dataset index.
++    let rc = if let Some(flags) = zeros {
++        assert_eq!(flags.len(), cds.n as usize);
++        unsafe { neb2_share_eval_slot_cached(m, &cds, key.as_ptr(), slot, g.as_mut_ptr(), digest.as_mut_ptr(), none, none, flags.as_mut_ptr()) }
++    } else {
++        unsafe { neb2_share_eval_slot(m, &cds, key.as_ptr(), slot, g.as_mut_ptr(), digest.as_mut_ptr(), none, none) }
++    };
+     assert_eq!(rc, 0, "neb2_share_eval_slot failed");
+     digest
+ }
+--- a/pow/ref/nebhash2.c
++++ b/pow/ref/nebhash2.c
+@@ -361,8 +361,8 @@
+   return has_error;
+ }
+
+-int neb2_share_eval_slot(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], uint32_t slot, int32_t *g,
+-                         uint8_t digest[32], uint32_t idx_out[NEB_NB], uint32_t *nclip) {
++int neb2_share_eval_slot_cached(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], uint32_t slot, int32_t *g,
++                         uint8_t digest[32], uint32_t idx_out[NEB_NB], uint32_t *nclip, uint8_t *zeros) {
+   const neb2_arch *A = neb2_arch_get(m->arch);
+   if (!A) return -1;
+   work W;
+@@ -374,8 +374,10 @@
+   if (idx_out) memcpy(idx_out, idx, sizeof idx);
+   memset(g, 0, (size_t)A->nweights * sizeof(int32_t));
+   for (int b = 0; b < NEB_NB; b++) {
++    if (zeros && zeros[idx[b]]) continue;
+     const int label = ds->get(ds->ctx, idx[b], x);
+-    accumulate_sample(A, m, &W, x, label, g, ADD_FULL);
++    int live = accumulate_sample(A, m, &W, x, label, g, ADD_FULL);
++    if (zeros && !live) zeros[idx[b]] = 1;
+   }
+   free(x);
+   free(W.mem);
+@@ -394,6 +396,11 @@
+   if (nclip) *nclip = clipped;
+   for (int d = 0; d < 8; d++) put_le32(digest + 4 * d, D[d]);
+   return 0;
++}
++
++int neb2_share_eval_slot(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], uint32_t slot, int32_t *g,
++                         uint8_t digest[32], uint32_t idx_out[NEB_NB], uint32_t *nclip) {
++  return neb2_share_eval_slot_cached(m, ds, key, slot, g, digest, idx_out, nclip, NULL);
+ }
+
+ int neb2_share_eval(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], int32_t *g, uint8_t digest[32],
+--- a/pow/ref/nebhash2.h
++++ b/pow/ref/nebhash2.h
+@@ -78,6 +78,11 @@
+ int neb2_share_eval_slot(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], uint32_t slot, int32_t *g,
+                          uint8_t digest[32], uint32_t idx[NEB_NB], uint32_t *nclip);
+
++/* Miner scratch only. zeros must contain ds->n initially zero bytes, used by one thread
++ * for the lifetime of a single immutable model and dataset. */
++int neb2_share_eval_slot_cached(const neb2_model *m, const neb2_dataset *ds, const uint8_t key[32], uint32_t slot, int32_t *g,
++                         uint8_t digest[32], uint32_t idx_out[NEB_NB], uint32_t *nclip, uint8_t *zeros);
++
+ /* One sample alone, for a miner that keeps the gradient of every sample of a model state: g[arch->nweights] gets the
+  * gradient of this sample before the clip, in model order. The gradient of a share (section 4.2) is the entry-wise sum
+  * of the gradients of its NEB_NB samples, clipped afterwards. When fac is not NULL it also gets, for each linear layer

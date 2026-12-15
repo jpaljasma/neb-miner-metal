@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import curses
 import json
+import math
 from pathlib import Path
 import plistlib
 import subprocess
@@ -17,9 +18,9 @@ import threading
 import time
 import unicodedata
 
-from mac_thermals import Thermals, read_thermals
+from mac_thermals import Thermals, gpu_energy_reader, read_thermals
 from metal_pool_endpoints import endpoint_url
-from neb_price import PricePoller
+from neb_price import PricePoller, STALE_SECONDS
 from solo_odds import chance_of_block, decode_target
 from suprnova_stats import PoolLogin, PoolPoller, STRATUM_REGIONS, official_pool
 
@@ -124,6 +125,7 @@ class Session:
         self.last = 0
         self.models = [ModelStats() for _ in SLOTS]
         self.previous = {}
+        self.ticket_samples = deque(maxlen=3)
         self.sent_at = {}
         self.conn = 0
         self.pool_worker = self.authorized_at = self.last_work = None
@@ -139,6 +141,9 @@ class Session:
         dt = datetime.fromisoformat(r["utc"])
         self.last = dt.timestamp()
         conn = r.get("connection", 0)
+        if conn != self.conn or name in ("start", "miner_started", "miner_reaped", "paused", "reconnect",
+                                         "error", "mining_deadline", "summary"):
+            self.ticket_samples.clear()
         if conn != self.conn:
             self.authorized_at = self.last_work = None
             self.pool_server = None
@@ -249,7 +254,16 @@ class Session:
         elif name in ("slot_sample", "slot_final") and model:
             current = (r.get("evaluated"), r.get("work_ns"))
             prev = self.previous.get(slot, (0, 0, 0))
-            if all(type(value) is int and prior <= value < 1 << 64 for prior, value in zip(prev[:2], current)):
+            valid = all(type(value) is int and prior <= value < 1 << 64 for prior, value in zip(prev[:2], current))
+            if slot == COMBINED_SLOT:
+                if name != "slot_sample" or not valid:
+                    self.ticket_samples.clear()
+                else:
+                    if (current[0] == prev[0] or current[1] == prev[1]
+                            or (self.ticket_samples and self.last <= self.ticket_samples[-1][0])):
+                        self.ticket_samples.clear()
+                    self.ticket_samples.append((self.last, current[0]))
+            if valid:
                 # Older logs can lack screened. Never span two intervals to fill a gap.
                 screened = r.get("screened")
                 if type(screened) is not int or not current[0] <= screened < 1 << 64:
@@ -391,22 +405,67 @@ def miner_cpu_usage(pid):
     return "—"
 
 
+def gpu_efficiency(tickets, energy, now):
+    """Interpolate cumulative joules at two consecutive combined sample timestamps."""
+    if len(tickets) < 2 or len(energy) < 2 or not 0 <= now - energy[-1][0] <= 2.5:
+        return "—"
+    # Keep the last complete interval until the sampler brackets the newest event.
+    end = len(tickets) - 1
+    if tickets[end][0] > energy[-1][0]:
+        end -= 1
+    if end < 1:
+        return "—"
+    start, before = tickets[end - 1]
+    finish, after = tickets[end]
+    if not (0 < finish - start <= 10 and 0 <= now - finish <= 10 and after > before):
+        return "—"
+    joules = 0.0
+    if energy[0][0] > start or energy[-1][0] < finish:
+        return "—"
+    for (a, x), (b, y) in zip(energy, energy[1:]):
+        if not (0 < b - a <= 2.5 and 0 <= x <= y and math.isfinite(y)):
+            return "—"
+        overlap = max(0, min(b, finish) - max(a, start))
+        if overlap and y == x:
+            return "—"
+        joules += (y - x) * overlap / (b - a)
+    if joules <= 0:
+        return "—"
+    return f"{(after - before) / 1e6 / joules:.2f} MH/W · {joules / (finish - start):.1f} W"
+
+
 class HardwareSampler:
     """One background reader for the viewer. Curses only reads completed samples."""
     def __init__(self):
         self._target = (False, None)
+        self.energy = ()
         self._sample = None
         self._stop = threading.Event()
         self._thread = None
 
     def _run(self):
-        while not self._stop.is_set():
-            started = time.monotonic()
-            active, pid = self._target
-            gpu = device_usage() if active else "—"
-            cpu = miner_cpu_usage(pid) if active else "—"
-            self._sample = (started, pid, gpu, cpu, read_thermals())
-            self._stop.wait(max(0, 5 - (time.monotonic() - started)))
+        next_sensors = 0
+        with gpu_energy_reader() as read_energy:
+            while not self._stop.is_set():
+                started = time.monotonic()
+                active, pid = self._target
+                try:
+                    joules = read_energy() if active and read_energy else None
+                except (OSError, ValueError, AttributeError):
+                    joules = None
+                stamp = time.time()
+                history = self.energy
+                if history and (not 0 < stamp - history[-1][0] <= 2.5
+                                or (joules is not None and joules < history[-1][1])):
+                    history = ()
+                self.energy = () if joules is None else (*history[-15:], (stamp, joules))
+                if started >= next_sensors:
+                    gpu = device_usage() if active else "—"
+                    cpu = miner_cpu_usage(pid) if active else "—"
+                    self._sample = (started, pid, gpu, cpu, read_thermals())
+                    next_sensors = started + 5
+                interval = 1 if active and read_energy else 5
+                self._stop.wait(max(0, interval - (time.monotonic() - started)))
 
     def read(self, active, pid):
         self._target = (active, pid)
@@ -476,7 +535,7 @@ def price_label(quote, width, now):
         pair = f"NEB/USDT {amount}"
         if quote.stale:
             minutes = max(0, int((now - quote.fetched_at.timestamp()) / 60))
-            age = f" {minutes}m" if minutes else ""
+            age = f" {minutes}m" if minutes >= STALE_SECONDS // 60 else ""
             labels = (f"{pair} · stale{age}", f"{amount} USDT · stale", "Quote stale")
         elif quote.change is not None:
             labels = (f"{pair}  {quote.change:+.2f}% 24h", pair, f"{amount} USDT")
@@ -499,7 +558,7 @@ def server_label(server, width):
     return f"{host[:keep]}…:{port}"
 
 
-def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_status=None, quote=None):
+def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_status=None, quote=None, energy=()):
     height, width = screen.getmaxyx()
     screen.erase()
     def put(y, x, value, style=0, length=None, *, footer_row=False):
@@ -520,6 +579,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     active_slot = s.slot if status == "Mining" else None
     combined = s.slot == COMBINED_SLOT or (s.slot is None and s.models[COMBINED_SLOT].height is not None)
     slots = (COMBINED_SLOT,) if combined else (0, 1)
+    efficiency = gpu_efficiency(s.ticket_samples, energy, now) if active_slot == COMBINED_SLOT else "—"
     server = s.pool_server if not stale else None
     sky = None
     sky_style = dim
@@ -547,6 +607,9 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         if combined and height >= 10:
             put(hardware_y, 0, "Screen  " + s.models[COMBINED_SLOT].screening, dim)
             hardware_y += 1
+            if height >= 11:
+                put(hardware_y, 0, "GPU EFF " + efficiency, dim)
+                hardware_y += 1
         if server:
             put(hardware_y, 0, server_label(server, width-1), dim)
             hardware_y += 1
@@ -632,6 +695,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         ]
         if combined:
             rows.insert(1, ("SCREENING", model.screening))
+            rows.insert(2, ("GPU EFF", efficiency))
         rows = rows[:height - panel_y - 4]
         x, w = (0, panel_width) if combined else ((0, left) if i == 0 else (left + 1, panel_width - left - 1))
         panel(x, w,
@@ -672,7 +736,8 @@ def watch(screen, stream, pool_stats=None):
             gpu, cpu, thermals = sampler.read(active, state.pid)
             login = state.pool_login(now, opened_at) if at_tail else None
             pool_status = pool_stats.read(login, now) if pool_stats else None
-            draw(screen, state, gpu, colors, now, cpu, thermals, pool_status, prices.read())
+            draw(screen, state, gpu, colors, now, cpu, thermals, pool_status, prices.read(),
+                 energy=sampler.energy if at_tail and active else ())
             if screen.getch() in (ord("q"), ord("Q"), 27):
                 return
     finally:

@@ -1,6 +1,17 @@
 # NEB miner for Apple silicon
 
-`neb-miner-metal` mines NEB on the Mac GPU using Metal. Each ticket combines results from Kepler and TESS. The CPU verifies every share before submission.
+`neb-miner-metal` mines NEB on the Mac GPU using Metal. Each ticket combines Kepler and TESS results. The CPU verifies every share before submission.
+
+**M1 Max · 200+ MH/s peak · [2.81 MH/W GPU efficiency](docs/metal-mining.md#dashboard)**
+
+The 32-core M1 Max GPU peaked at **208.39 MH/s** and averaged **140.49 MH/s** over 10 h 49 min of active mining. Efficiency was measured separately using GPU energy alone.
+
+**NVIDIA efficiency** from [WhatToMine’s NEB figures](https://www.whattomine.com/coins/484-neb-nebhash/gpus), calculated as hashrate divided by listed card power.
+
+- **RTX 50 series** — RTX 5090 **2.41 MH/W** · RTX 5080 **2.06 MH/W** · RTX 5070 Ti **1.63 MH/W** · RTX 5060 Ti **1.36 MH/W**
+- **RTX 40 series** — RTX 4090 **2.39 MH/W** · RTX 4070 Ti Super **2.07 MH/W**
+
+The comparison is approximate. Workloads vary, and the Mac GPU counter excludes CPU and DRAM power.
 
 ## Quick start
 

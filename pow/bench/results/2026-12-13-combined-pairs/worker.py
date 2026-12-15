@@ -43,6 +43,8 @@ async def trial(binary, dataset, packets, port, experiment=None, duration=None, 
                     timeline.append(dict(at=time.monotonic(), tickets=int(fields[4]), screened=int(fields[6])))
                 elif line.startswith((b"Metal TESS triple table ready", b"Metal combined table ready")):
                     timeline.append(dict(at=time.monotonic(), ready=line.decode().strip()))
+                elif line.startswith((b"Metal TESS hidden refresh complete", b"Metal TESS triple cache:")):
+                    timeline.append(dict(at=time.monotonic(), cache=line.decode().strip()))
             return log
 
         err = asyncio.create_task(read_log())

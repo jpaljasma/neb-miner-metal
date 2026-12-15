@@ -87,6 +87,7 @@ impl PairScan {
             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
             &format!("#define DEDICATED {}\n", dedicated as u8)[..],
+            &format!("#define KEP1_ROW_BYTES {STRIDE}\n#define KEP1_HIDDEN_MASK {HIDDEN_MASK}\n")[..],
             BLAKE3_SHADER,
             metal_combined::COMMON_SHADER,
             include_str!("../../../../pow/gpu/combined_pairs.metal"),
@@ -126,7 +127,7 @@ impl PairScan {
             {
                 return Err("unsupported TESS auxiliary width".into());
             }
-            Some(TripleBuilder { pairs, triples, hidden, remap })
+            Some(TripleBuilder { pairs, triples, hidden, remap, refresh: builder("tess_refresh")? })
         } else {
             None
         };
@@ -341,6 +342,7 @@ struct TripleBuilder {
     triples: ComputePipelineState,
     hidden: ComputePipelineState,
     remap: ComputePipelineState,
+    refresh: ComputePipelineState,
 }
 
 // Each SIMD group writes one digest. Never round a partial slice up into
@@ -375,7 +377,57 @@ fn retained_prefix(remap: &[u32], ready: u32, limit: u32) -> u32 {
     tetra(good)
 }
 
+// A completed digest is a modular sum of independently folded layers.
+// The same hidden factors keep their exact contribution even when the
+// convolution or final layer changes. Retain just the old outer layers.
+struct Refresh {
+    rows: Buffer,
+    end: u32,
+}
+
+pub(super) fn worth_refresh(same: usize, hidden: usize, total: usize) -> bool {
+    total <= MAX_TESS as usize
+        && hidden > same
+        && (tetra(hidden as u32) - tetra(same as u32)) * 10 > tetra(total as u32)
+}
+
+impl Previous {
+    pub(super) fn prepare_refresh(
+        &mut self,
+        device: &Device,
+        ids: &mut [u32],
+        same: usize,
+        hidden: &[(u32, u32)],
+        old: &[u8],
+    ) {
+        // Prefer an in-place prefix over allocating a second full table.
+        if self.identical && self.prefix > 0 && ids.len() <= self.limit as usize {
+            return;
+        }
+        // Only the exact prefix has non-sentinel pair ranks. Rearranging
+        // the tail therefore leaves the pair and full-triple remaps valid.
+        let Ok(rows) = shared_buffer(device, hidden.len() * STRIDE) else { return };
+        let mut ranks = vec![u32::MAX; old.len() / STRIDE];
+        for &(id, rank) in hidden {
+            ranks[id as usize] = rank;
+        }
+        ids[same..].sort_by_key(|&id| ranks[id as usize]);
+        // SAFETY: new private mapping, one aligned row for each covered rank.
+        let dst = unsafe { std::slice::from_raw_parts_mut(rows.contents().cast::<u8>(), hidden.len() * STRIDE) };
+        for (row, &id) in dst.as_chunks_mut::<STRIDE>().0.iter_mut().zip(ids.iter()) {
+            let at = id as usize * STRIDE;
+            let rank = ranks[id as usize];
+            debug_assert!(rank < self.limit);
+            row[..2800].copy_from_slice(&old[at..at + 2800]);
+            row[3600..ROW].copy_from_slice(&old[at + 3600..at + ROW]);
+            row[HIDDEN_MASK..HIDDEN_MASK + 4].copy_from_slice(&rank.to_le_bytes());
+        }
+        self.refresh = Some(Refresh { rows, end: tetra(hidden.len() as u32) });
+    }
+}
+
 pub(super) struct Previous {
+    refresh: Option<Refresh>,
     prefix: u32,
     ranks: Buffer,
     identical: bool,
@@ -391,9 +443,13 @@ pub(super) struct Triples {
     hidden: Option<Buffer>,
 }
 impl Triples {
+    pub(super) fn complete(&self) -> bool {
+        self.ready == tetra(self.limit)
+    }
     pub(super) fn previous(&self, ranks: &Buffer, remap: &[u32]) -> Option<Previous> {
         (self.ready > 0).then(|| Previous {
             prefix: retained_prefix(remap, self.ready, self.limit),
+            refresh: None,
             identical: remap.iter().enumerate().take_while(|(_, r)| **r != u32::MAX).all(|(i, &v)| v == i as u32)
                 && remap.is_sorted(),
             ranks: ranks.clone(),
@@ -442,6 +498,30 @@ impl Triples {
                     MTLSize::new(u64::from(end - self.ready).div_ceil(128), 1, 1),
                     MTLSize::new(128, 1, 1),
                 );
+                enc.end_encoding();
+                cmd.commit();
+                Ok(Build { cmd: cmd.to_owned(), end, triple: true })
+            });
+        }
+        if let Some(old) = &self.previous
+            && let Some(refresh) = &old.refresh
+            && self.ready < refresh.end
+        {
+            // Every old rank was checked against a fully published table.
+            // No output is published until the command is retired and audited.
+            let end = (self.ready + TRIPLE_SLICE).min(refresh.end);
+            let args = [self.ready, self.limit];
+            return autoreleasepool(|| {
+                let cmd = checked_command(queue)?;
+                let enc = checked_encoder(cmd)?;
+                enc.set_compute_pipeline_state(&pipeline.refresh);
+                enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
+                enc.set_buffer(1, Some(rows), 0);
+                enc.set_buffer(2, Some(ids), 0);
+                enc.set_buffer(3, Some(&self.values), 0);
+                enc.set_buffer(4, Some(&refresh.rows), 0);
+                enc.set_buffer(5, Some(&old.values), 0);
+                dispatch_builder(enc, &pipeline.refresh, end - self.ready);
                 enc.end_encoding();
                 cmd.commit();
                 Ok(Build { cmd: cmd.to_owned(), end, triple: true })
@@ -571,7 +651,9 @@ impl Combos {
             let t = self.triples.as_mut().ok_or("missing TESS cache")?;
             let first = t.ready == 0;
             let full = end == tetra(t.limit);
-            if first || full || (t.ready >> 20) != (end >> 20) {
+            let refresh = t.previous.as_ref().and_then(|old| old.refresh.as_ref());
+            let boundary = refresh.is_some_and(|r| end == r.end);
+            if first || full || boundary || (t.ready >> 20) != (end >> 20) {
                 // The writer completed and no subsequent slice has been submitted.
                 let ids = self.ranks.checked_live_ids()?;
                 let ranks = decode_triple(end - 1, t.limit);
@@ -593,6 +675,12 @@ impl Combos {
                 if got != triple_digest(packed) {
                     return Err("TESS triple digest audit failed".into());
                 }
+            }
+            if boundary && let Some(old) = &t.previous {
+                eprintln!("Metal TESS hidden refresh complete: {} entries", end - old.prefix);
+                // No later triple can have three exact ranks. Release the
+                // previous table and snapshot before building hidden pairs.
+                t.previous = None;
             }
             t.ready = end;
             if full {
@@ -696,8 +784,7 @@ impl PairMiner {
 
     fn prepare(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Result<Option<Plan>, String> {
         let mut probability = 1.;
-        let mut can_triple = self.options.triples;
-        for (slot, s) in slots.iter().enumerate() {
+        for s in slots.iter() {
             let Some(rows) = s.rows.as_ref() else { return Ok(None) };
             let n = rows.live.len();
             if !s.combined
@@ -716,20 +803,49 @@ impl PairMiner {
             if active > 6000 {
                 return Ok(None);
             }
-            if slot == 1 {
-                // Do not pay for a third-rank selector on a pairs-only model.
-                can_triple &= (1..=MAX_TESS as usize).contains(&active);
-            }
             probability *= eligibility(active, n, active * (active + 1) / 2);
         }
         // At 500 million screens/s a 0.5% joint rate yields 2.5 million tickets/s.
         if probability < 0.005 {
             return Ok(None);
         }
+        for (i, s) in slots.iter_mut().enumerate() {
+            if s.rows.as_ref().unwrap().combos.is_none() {
+                s.prepare_combos(0, true)?;
+                self.audited = false;
+                let c = s.rows.as_mut().unwrap().combos.as_mut().unwrap();
+                let limit = c.ranks.live_ids().len() as u32;
+                if i == 1 && self.options.triples && (1..=MAX_TESS).contains(&limit) {
+                    let bytes = tetra(limit) as usize * 32;
+                    if bytes as u64 <= s.device.max_buffer_length() {
+                        let previous = c.reuse.as_mut().and_then(|r| r.old_triples.take());
+                        match Triples::allocate(&s.device, limit, previous) {
+                            Ok(t) => {
+                                let exact = t.previous.as_ref().map_or(t.ready, |old| old.prefix);
+                                eprintln!(
+                                    "Metal TESS triple cache: {limit} ranks, {} ready, {exact} exact including remaps",
+                                    t.ready
+                                );
+                                c.triples = Some(t);
+                            }
+                            Err(e) => eprintln!("TESS triples unavailable: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+        // Select from the actual allocation. Dense TESS models and failed
+        // allocations keep the pair-only shader. A switch forces a new audit.
+        let can_triple =
+            self.options.triples && slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap().triples.is_some();
         if self.scan.as_ref().is_none_or(|scan| scan.can_triple != can_triple) {
             self.scan = Some(PairScan::configured(slots[0], true, true, self.options, can_triple)?);
             self.audited = false;
             eprintln!("Metal combined pair tables enabled");
+            if self.options.triples {
+                let builder = "short4 + hidden masks";
+                eprintln!("Metal lookup builder: {builder}");
+            }
             let variant = match self.options {
                 Options { triples: true, .. } => "triples",
                 Options { overlap: true, indirect: true, .. } => "both",
@@ -743,25 +859,6 @@ impl PairMiner {
         let mut settled = true;
         let mut kepler = 1.;
         for (i, s) in slots.iter_mut().enumerate() {
-            if s.rows.as_ref().unwrap().combos.is_none() {
-                s.prepare_combos(0, true)?;
-                self.audited = false;
-                let c = s.rows.as_mut().unwrap().combos.as_mut().unwrap();
-                let limit = c.ranks.live_ids().len() as u32;
-                if i == 1 && can_triple {
-                    let bytes = tetra(limit) as usize * 32;
-                    if bytes as u64 <= s.device.max_buffer_length() {
-                        let previous = c.reuse.as_mut().and_then(|r| r.old_triples.take());
-                        match Triples::allocate(&s.device, limit, previous) {
-                            Ok(t) => {
-                                eprintln!("Metal TESS triple cache: {limit} ranks, {} retained", t.ready);
-                                c.triples = Some(t);
-                            }
-                            Err(e) => eprintln!("TESS triples unavailable: {e}"),
-                        }
-                    }
-                }
-            }
             let rows = s.rows.as_mut().unwrap();
             let c = rows.combos.as_mut().unwrap();
             if c.retire(&rows.buffer)? {
@@ -965,6 +1062,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_masks_use_only_padding_and_refresh_all_bits() {
+        assert_eq!(STRIDE % 32, 0);
+        const { assert!(HIDDEN_MASK >= ROW && HIDDEN_MASK + 4 <= STRIDE) };
+        let mut rows = vec![0u8; 3 * STRIDE];
+        rows[2800] = 1;
+        rows[2831] = (-8i8) as u8;
+        rows[STRIDE..2 * STRIDE].fill(0x55);
+        rows[2 * STRIDE + 2800..2 * STRIDE + 2832].fill(1);
+        let original = rows.clone();
+        write_hidden_masks(&mut rows, &[true, false, true]);
+        let mask = |row: &[u8]| u32::from_le_bytes(row[HIDDEN_MASK..HIDDEN_MASK + 4].try_into().unwrap());
+        assert_eq!(mask(&rows), 0x8000_0001);
+        assert_eq!(mask(&rows[2 * STRIDE..]), u32::MAX);
+        assert_eq!(rows[STRIDE..2 * STRIDE], original[STRIDE..2 * STRIDE]);
+        for (before, after) in original.chunks(STRIDE).zip(rows.chunks(STRIDE)) {
+            assert_eq!(before[..ROW], after[..ROW]);
+        }
+        rows[2800..2832].fill(0);
+        write_hidden_masks(&mut rows, &[true, false, true]);
+        assert_eq!(mask(&rows), 0);
+    }
+
+    #[test]
     fn screen_capacity_follows_kepler_density_and_build_progress() {
         assert_eq!(screen_size(0.0, false), CAP);
         assert_eq!(screen_size(0.1, true), 4 * CAP);
@@ -1031,6 +1151,86 @@ mod tests {
             Some(pin.as_bytes()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn refresh_requires_additional_coverage_within_the_tess_limit() {
+        assert!(!worth_refresh(0, 0, 0));
+        assert!(!worth_refresh(400, 400, 800));
+        assert!(!worth_refresh(800, 801, 801));
+        assert!(worth_refresh(600, 800, 1024));
+        assert!(!worth_refresh(0, 1025, 1025));
+    }
+
+    #[test]
+    #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
+    fn switch_builders_with_a_retained_kepler_prefix() -> Result<(), String> {
+        use neb_pow::shares::{ShareBuffers, combined_ticket};
+        if !enabled() {
+            return Ok(());
+        }
+        let ds = public_data();
+        let kepler = Model::from_packed(
+            Arch::Kep1,
+            include_bytes!("../../../../pow/bench/results/2026-12-13-combined-pairs/recent/slot-0.bin"),
+        )?;
+        let sparse = Model::from_packed(Arch::Kep1, TESS)?;
+        let dense = Model::from_packed(
+            Arch::Kep1,
+            include_bytes!(
+                "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-1.weights"
+            ),
+        )?;
+        let mut a = MetalScanner::for_slot(ds[0].clone(), 0)?;
+        let mut b = MetalScanner::for_slot(ds[1].clone(), 1)?;
+        let mut slots = [&mut a, &mut b];
+        for slot in slots.iter_mut() {
+            slot.enable_screen();
+            slot.set_combined_mode(true)?;
+        }
+        slots[0].set_weights(&kepler)?;
+        let mut miner =
+            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
+        let mut scratch = ShareBuffers::new();
+        let mut previous = None;
+        for (model, triple) in [(&dense, false), (&sparse, true), (&dense, false)] {
+            slots[1].set_weights(model)?;
+            let mut plan = miner.prepare(&mut slots)?;
+            for _ in 0..16 {
+                if plan != Some(Plan::Building) {
+                    break;
+                }
+                plan = miner.prepare(&mut slots)?;
+            }
+            assert!(matches!(plan, Some(Plan::Scan(_))));
+            assert_eq!(miner.scan.as_ref().unwrap().can_triple, triple);
+            assert!(!miner.audited);
+            let c = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap();
+            if let Some((address, ready)) = previous {
+                assert_eq!(c.values.contents(), address);
+                assert!(c.args[0] > ready);
+            }
+            previous = Some((c.values.contents(), c.args[0]));
+            // Audit an actual batch on the current prefix against both CPU slots.
+            let header = [7; 80];
+            let reference = |n: u32| {
+                let mut h = header;
+                h[76..].copy_from_slice(&n.to_le_bytes());
+                let key = *blake3::hash(&h).as_bytes();
+                let first = scratch.slot_digest(&kepler, &*ds[0], &key, 0);
+                let second = scratch.slot_digest(model, &*ds[1], &key, 1);
+                combined_ticket(&[first, second], &key)
+            };
+            let mut published = false;
+            miner.mine(&mut slots, &header, (u32::MAX - 65535, 65536), &[0; 32], reference, |n, done, hits| {
+                assert_eq!(n, 65536);
+                assert!(done > 0 && hits.is_empty());
+                published = true;
+                Ok(true)
+            })?;
+            assert!(published && miner.audited);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1190,6 +1390,8 @@ mod tests {
         let t = slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap().triples.as_ref().unwrap();
         let reused = t.previous.as_ref().map_or(t.ready, |p| p.prefix);
         assert_eq!(reused, tetra(same as u32));
+        let end = t.previous.as_ref().and_then(|p| p.refresh.as_ref()).ok_or("refresh missing")?.end;
+        assert!(end > reused && end < tetra(n as u32));
         finish(&mut miner, &mut slots)?;
         eprintln!(
             "synthetic turnover offset={offset}, survivors={same}/{n}, reused={reused}, setup={cold:?}, refresh={:?}",
@@ -1203,6 +1405,7 @@ mod tests {
         let mut eligible_count = 0;
         let mut reused_hits = 0;
         let mut rebuilt_hits = 0;
+        let mut refreshed_hits = 0;
         let bound = [127; 32];
         for nonce in 0..65539u32 {
             h[76..].copy_from_slice(&nonce.to_le_bytes());
@@ -1215,14 +1418,18 @@ mod tests {
             }
             if live(1) == 3 {
                 let ranks = slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap().ranks.view();
-                if slot_indices(&key, 1, ds[1].n())
+                let high = slot_indices(&key, 1, ds[1].n())
                     .into_iter()
                     .map(|i| ranks.get(i as usize))
-                    .any(|r| r != u32::MAX && r >= same as u32)
-                {
-                    rebuilt_hits += 1;
-                } else {
+                    .filter(|&r| r != u32::MAX)
+                    .max()
+                    .unwrap();
+                if high < same as u32 {
                     reused_hits += 1;
+                } else if tetra(high + 1) <= end {
+                    refreshed_hits += 1;
+                } else {
+                    rebuilt_hits += 1;
                 }
             }
             eligible_count += 1;
@@ -1231,8 +1438,10 @@ mod tests {
                 expected.push(nonce);
             }
         }
-        assert!(reused_hits > 0 && rebuilt_hits > 0);
-        eprintln!("CPU parity eligible={eligible_count}, reused triples={reused_hits}, rebuilt triples={rebuilt_hits}");
+        assert!(reused_hits > 0 && refreshed_hits > 0 && rebuilt_hits > 0);
+        eprintln!(
+            "CPU parity eligible={eligible_count}, reused triples={reused_hits}, refreshed={refreshed_hits}, rebuilt triples={rebuilt_hits}"
+        );
         assert_eq!(miner.scan.as_mut().unwrap().run(&mut slots, &h, 0, 65539, &bound)?, (expected, eligible_count));
         Ok(())
     }

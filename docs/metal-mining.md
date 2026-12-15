@@ -67,15 +67,21 @@ To trace TESS share delivery on a new session, pass `--trace-tess-shares`. The s
 
 With `--combined-triples`, the miner screens Kepler first and builds the TESS triple table while mining. It uses pairs alone above 1,024 live TESS rows. Allow up to 5.35 GiB per triple table plus scratch space. Two generations can coexist during an update. Use `--combined-pairs` for the smaller cache. Both modes count only evaluated tickets and verify hits on the CPU. [Measurements and correctness tests](../pow/bench/results/2026-12-13-tess-reuse/README.md)
 
+When TESS weights change, the miner can reuse the hidden layer of a completed triple table. It keeps up to 3.56 MiB of old row data and updates the other layers when this covers more than 10% additional triples. The cache log separates immediately ready entries from exact matches that need remapping. A separate message counts refreshed triples. [Model-change replay and limitations](../pow/bench/results/2026-12-15-tess-refresh/README.md)
+
+In triple mode, the builder reads four aligned convolution weights at a time and reuses hidden error masks even when only pairs fit. The Kepler scanner changes how often it checks for a third live draw based on whether the TESS triple cache is available. Switching preserves an unchanged Kepler table and triggers another CPU audit. [Measurements and verification](../pow/bench/results/2026-12-15-supr94/README.md)
+
 For a 30-minute comparison from a separate checkout, replace `--combined-triples` with `--trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl`. The trial pauses the original worker, enables triples, then releases its pause and checks for fresh work.
 
 ## Dashboard
 
 **Screening** shows billions of nonces checked per active second (GN/s) and the percentage that yielded complete combined tickets. Both use the same interval as **Last rate**. At 2.000 GN/s and 5.50% eligible, the worker completes 110 MH/s. A change in model density or the number of cached combinations can move that percentage even at steady GPU load. A dash means the log lacks a usable interval.
 
+**GPU EFF** shows millions of completed combined tickets per joule (MH/W) and average GPU watts. The viewer samples the macOS IOReport GPU energy counter once a second and matches energy to the latest complete ticket interval using wall time. Other apps using the GPU contribute to the reading. CPU, Sky Search, DRAM and power supply losses are excluded. A dash means the viewer is warming up, the counter is unavailable or the data is stale.
+
 Check the hostname and port to see which server accepted the connection. The dashboard updates them after each reconnect and shows the Suprnova region when space permits.
 
-The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks old quotes as stale. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)
+The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks it stale when it reaches one hour old. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)
 
 GPU load covers the whole device. CPU load covers the miner, with 100% equal to one core. The dashboard abbreviates difficulty with K, M, G and T. A difficulty of 1G means one billion.
 

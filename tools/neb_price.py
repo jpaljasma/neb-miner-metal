@@ -14,7 +14,7 @@ from suprnova_stats import fetch_pool_json
 PRICE_PATH = "/api/pools/neb/price"
 PRICE_RESPONSE_LIMIT = 4096
 POLL_SECONDS = 60
-STALE_SECONDS = 600
+STALE_SECONDS = 60 * 60
 SOURCE = "SafeTrade"
 MARKET = "NEB/USDT"
 
@@ -66,7 +66,7 @@ def parse_quote(payload, *, now=None, monotonic=None):
     # Use the larger of the API's cache age and the local wall-clock estimate.
     # Once cached, the quote ages using the monotonic clock.
     age = max(0, finite_number(payload.get("ageSeconds")) or 0, now - fetched_epoch)
-    stale = payload.get("stale") is True or age >= STALE_SECONDS
+    stale = age >= STALE_SECONDS
     return PriceQuote(price, finite_number(payload.get("change24hPct")), fetched_at, stale,
                       _expires_at=monotonic + max(0, STALE_SECONDS - age))
 

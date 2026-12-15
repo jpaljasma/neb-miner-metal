@@ -23,7 +23,7 @@ using namespace metal;
 // The two dense layers store (32+768) and (2+32) signed byte factors.
 constant uint factor_offset = 2800;
 constant uint factor_count = 834;
-constant uint row_bytes = 3636;
+constant uint row_bytes = KEP1_ROW_BYTES;
 struct Factors { char4 v[4]; };
 
 #if DENSE_MATRIX
