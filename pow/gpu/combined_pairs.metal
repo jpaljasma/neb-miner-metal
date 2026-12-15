@@ -14,20 +14,40 @@ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
     slot_samples(key, slot, n, samples);
     constexpr uint tag = 1u<<(DEDICATED ? 15 : 27);
     uint sum=0, high=0, low=0xffffffffu;
-    #pragma clang loop unroll(full)
-    for (uint j=0;j<4;j++) {
-        uint4 p=samples[j];
-        uint4 t=uint4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
-        sum += t.x+t.y+t.z+t.w;
-        #if EARLY
-        // Sparse TESS rows rarely reject early. Let their rank loads overlap.
-        if ((slot==0 || !DEDICATED) && sum>=3u*tag) return missing;
-        #endif
-        if (TRIPLES && slot==1) {
-            uint4 v=t-1u; // idle zero wraps to UINT_MAX
-            low=min(low,min(min(v.x,v.y),min(v.z,v.w)));
+    #if DEDICATED
+    if (slot==0) {
+        // Rank tags fit in 16 bits. Widen before summing to preserve repeats.
+        // The sets of early checks differ, but the final bound applies to all draws.
+        ushort peak=0;
+        #pragma clang loop unroll(full)
+        for (uint k=0;k<8;k++) {
+            uint4 group=samples[k/2];
+            uint2 p=(k&1)?group.zw:group.xy;
+            ushort x=ranks[p.x], y=ranks[p.y];
+            sum+=uint(x)+uint(y);
+            bool check=TRIPLES ? (k==1 || k>=3) : (k==2 || k==4 || k==6);
+            if (check && sum>=3u*tag) return missing;
+            peak=max(peak,max(x,y));
         }
-        high=max(high,max(max(t.x,t.y),max(t.z,t.w)));
+        high=peak;
+    } else
+    #endif
+    {
+        #pragma clang loop unroll(full)
+        for (uint j=0;j<4;j++) {
+            uint4 p=samples[j];
+            uint4 t=uint4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
+            sum += t.x+t.y+t.z+t.w;
+            #if EARLY
+            // Sparse TESS rows rarely reject early. Let their rank loads overlap.
+            if ((slot==0 || !DEDICATED) && sum>=3u*tag) return missing;
+            #endif
+            if (TRIPLES && slot==1) {
+                uint4 v=t-1u; // idle zero wraps to UINT_MAX
+                low=min(low,min(min(v.x,v.y),min(v.z,v.w)));
+            }
+            high=max(high,max(max(t.x,t.y),max(t.z,t.w)));
+        }
     }
     if (sum>=(slot==1 && TRIPLES ? 4u : 3u)*tag) return missing;
     if (!sum) return single_tag;

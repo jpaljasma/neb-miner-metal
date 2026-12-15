@@ -135,7 +135,6 @@ kernel void build_combinations(
     }
     // Specialize once per pipeline. Both paths emit the same eight digest
     // words, so a retained Kepler prefix can span builder changes.
-    #if TRIPLES
     // The aligned builder rows permit four signed shorts per load.
     // Widen before addition. Fold each signed weight with its own salt.
     uint4 conv4=0;
@@ -154,37 +153,16 @@ kernel void build_combinations(
     halves+=simd_shuffle_xor(halves,4);
     uint word=(lane&4)?halves.y:halves.x;
     sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
-    #else
-    uint2 conv=0;
-    #pragma clang loop unroll(full)
-    for (uint p=lane;p<660;p+=32) {
-        int2 g=int2(((device const short2 *)(a+160))[p])+int2(((device const short2 *)(b+160))[p]);
-        if (triple) g+=int2(((device const short2 *)(c+160))[p]);
-        uint layer=p<320 ? 2 : (p<340 ? 3 : 4);
-        uint w=2*(p-(p<320 ? 0 : (p<340 ? 320 : 340)));
-        conv+=uint2(triple_fold(g.x,layer,w),triple_fold(g.y,layer,w+1));
-    }
-    // Restore the weight modulo eight mapping for the final lane reduction.
-    uint2 words=simd_shuffle(conv,lane/2)+simd_shuffle(conv,lane/2+16);
-    sum+=words[lane&1];
-    #endif
     device const char *fa=(device const char *)(a+2800);
     device const char *fb=(device const char *)(b+2800);
     device const char *fc=(device const char *)(c+2800);
     // Eight lanes read one folded pair output. Pick any row with zero
     // error to omit. Outputs with three nonzero errors are handled below.
     uint ab=pair_base(mid)+lo, ac=pair_base(hi)+lo, bc=pair_base(hi)+mid;
-    #if TRIPLES
     // Each row stores its exact nonzero hidden error mask in the padding.
     uint ma=*((device const uint *)(a+KEP1_HIDDEN_MASK));
     uint mb=*((device const uint *)(b+KEP1_HIDDEN_MASK));
     uint mc=triple ? *((device const uint *)(c+KEP1_HIDDEN_MASK)) : 0xffffffffu;
-    #else
-    // Each lane owns a distinct bit, so no addition can carry.
-    uint ma=simd_sum(uint(fa[lane]!=0)<<lane);
-    uint mb=simd_sum(uint(fb[lane]!=0)<<lane);
-    uint mc=triple ? simd_sum(uint(fc[lane]!=0)<<lane) : 0xffffffffu;
-    #endif
     uint common=ma&mb&mc;
     #pragma clang loop unroll(full)
     for (uint o=lane/8;o<32;o+=4) {
@@ -195,27 +173,27 @@ kernel void build_combinations(
             sum+=hidden[256*record+8*o+(lane&7)];
         }
     }
-    // Each lane's 24 inputs are identical for every common output.
-    // Keep the signed bytes in registers and widen before multiplication.
-    char4 ax[6], bx[6], cx[6];
-    #pragma clang loop unroll(full)
-    for (uint k=0;k<6;k++) {
-        uint i=32+4*lane+128*k;
-        ax[k]=*((device const char4 *)(fa+i));
-        bx[k]=*((device const char4 *)(fb+i));
-        if (triple) cx[k]=*((device const char4 *)(fc+i));
-    }
-    uint4 dense=0;
-    for (uint outputs=common;outputs;outputs&=outputs-1) {
-        uint o=ctz(outputs);
+    if (common) {
+        // Each lane's 24 inputs are identical for every common output.
+        // Keep the signed bytes in registers and widen before multiplication.
+        char4 ax[6], bx[6], cx[6];
         #pragma clang loop unroll(full)
         for (uint k=0;k<6;k++) {
-            short4 g=short4(ax[k])*short(fa[o])+short4(bx[k])*short(fb[o]);
-            if (triple) g+=short4(cx[k])*short(fc[o]);
-            dense+=fold_hidden(g,o,4*lane+128*k);
+            uint i=32+4*lane+128*k;
+            ax[k]=*((device const char4 *)(fa+i));
+            bx[k]=*((device const char4 *)(fb+i));
+            if (triple) cx[k]=*((device const char4 *)(fc+i));
         }
-    }
-    if (common) {
+        uint4 dense=0;
+        for (uint outputs=common;outputs;outputs&=outputs-1) {
+            uint o=ctz(outputs);
+            #pragma clang loop unroll(full)
+            for (uint k=0;k<6;k++) {
+                short4 g=short4(ax[k])*short(fa[o])+short4(bx[k])*short(fb[o]);
+                if (triple) g+=short4(cx[k])*short(fc[o]);
+                dense+=fold_hidden(g,o,4*lane+128*k);
+            }
+        }
         // Even and odd lanes start with columns 0..3 and 4..7. Reduce
         // within each group of eight, discarding half the components at
         // each step. Swap lane bits 0 and 2 to restore weight modulo 8

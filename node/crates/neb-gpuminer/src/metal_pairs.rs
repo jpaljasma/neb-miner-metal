@@ -752,7 +752,7 @@ impl PairMiner {
             self.audited = false;
             eprintln!("Metal combined pair tables enabled");
             if self.options.triples {
-                let builder = if can_triple { "short4 + hidden masks" } else { "short2" };
+                let builder = "short4 + hidden masks";
                 eprintln!("Metal lookup builder: {builder}");
             }
             let variant = match self.options {
