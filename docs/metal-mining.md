@@ -67,6 +67,8 @@ To trace TESS share delivery on a new session, pass `--trace-tess-shares`. The s
 
 With `--combined-triples`, the miner screens Kepler first and builds the TESS triple table while mining. It uses pairs alone above 1,024 live TESS rows. Allow up to 5.35 GiB per triple table plus scratch space. Two generations can coexist during an update. Use `--combined-pairs` for the smaller cache. Both modes count only evaluated tickets and verify hits on the CPU. [Measurements and correctness tests](../pow/bench/results/2026-12-13-tess-reuse/README.md)
 
+When TESS weights change, the miner can reuse the hidden layer of a completed triple table. It keeps up to 3.56 MiB of old row data and updates the other layers when this covers more than 10% additional triples. The cache log separates immediately ready entries from exact matches that need remapping. A separate message counts refreshed triples. [Model-change replay and limitations](../pow/bench/results/2026-12-15-tess-refresh/README.md)
+
 In triple mode, the builder reads four aligned convolution weights at a time and reuses hidden error masks even when only pairs fit. The Kepler scanner changes how often it checks for a third live draw based on whether the TESS triple cache is available. Switching preserves an unchanged Kepler table and triggers another CPU audit. [Measurements and verification](../pow/bench/results/2026-12-15-supr94/README.md)
 
 For a 30-minute comparison from a separate checkout, replace `--combined-triples` with `--trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl`. The trial pauses the original worker, enables triples, then releases its pause and checks for fresh work.

@@ -1535,26 +1535,35 @@ impl Scanner for MetalScanner {
             let previous_data = unsafe { std::slice::from_raw_parts(previous.buffer.contents().cast::<u8>(), len) };
             let old_ranks = old.ranks.view();
             let mut same = 0;
+            let mut hidden = Vec::new();
+            let refresh = old.triples.as_ref().is_some_and(|t| t.complete()) && !self.skip_unchanged;
             for (i, (dst, src)) in
                 previous_data.as_chunks::<STRIDE>().0.iter().zip(data.chunks_exact(stride)).enumerate()
             {
                 if live.get(i) == Some(&true) {
                     let rank = old_ranks.get(i);
                     let unchanged = rank != u32::MAX && dst[..ROW] == src[..ROW];
+                    if refresh && rank != u32::MAX && dst[2800..3600] == src[2800..3600] {
+                        hidden.push((i as u32, rank));
+                    }
                     same += usize::from(unchanged);
                     remap.push(if unchanged { rank } else { u32::MAX });
                 }
             }
             // If fewer than 10% of pairs can survive, a second random GPU read
             // and transient old table are unlikely to repay their cost.
-            if old.args[0] > 0 && same * (same + 1) * 10 > remap.len() * (remap.len() + 1) {
-                let ordered_ids = old.triples.as_ref().map(|_| metal_pairs::stable_order(&live, &mut remap));
+            let partial = metal_pairs::worth_refresh(same, hidden.len(), remap.len());
+            if old.args[0] > 0 && (partial || same * (same + 1) * 10 > remap.len() * (remap.len() + 1)) {
+                let mut ordered_ids = old.triples.as_ref().map(|_| metal_pairs::stable_order(&live, &mut remap));
                 let ranks = shared_buffer(&self.device, remap.len() * 4)?;
                 // SAFETY: new aligned shared storage with one u32 for every rank.
                 unsafe {
                     std::ptr::copy_nonoverlapping(remap.as_ptr(), ranks.contents().cast(), remap.len());
                 }
-                let old_triples = old.triples.as_ref().and_then(|t| t.previous(&ranks, &remap));
+                let mut old_triples = old.triples.as_ref().and_then(|t| t.previous(&ranks, &remap));
+                if partial && let (Some(prior), Some(ids)) = (&mut old_triples, &mut ordered_ids) {
+                    prior.prepare_refresh(&self.device, ids, same, &hidden, previous_data);
+                }
                 self.reuse_hint = Some(PairReuse {
                     ordered_ids,
                     ranks,

@@ -87,6 +87,83 @@ kernel void tess_remap(constant const uint *params [[buffer(0)]],
     current[idx]=previous[src];
 }
 
+template<bool triple>
+inline uint convolution(device const uchar *a, device const uchar *b, device const uchar *c, uint lane) {
+    uint sum=0;
+    for (uint w=lane;w<40;w+=32) {
+        int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
+        sum+=triple_fold(grad,1,w);
+    }
+    // Specialize once per pipeline. Both paths emit the same eight digest
+    // words, so a retained Kepler prefix can span builder changes.
+    // The aligned builder rows permit four signed shorts per load.
+    // Widen before addition. Fold each signed weight with its own salt.
+    uint4 conv4=0;
+    #pragma clang loop unroll(full)
+    for (uint q=lane;q<330;q+=32) {
+        int4 g=int4(((device const short4 *)(a+160))[q])+int4(((device const short4 *)(b+160))[q]);
+        if (triple) g+=int4(((device const short4 *)(c+160))[q]);
+        uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
+        uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
+        conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);
+    }
+    // Fold groups with equal weight mod 8. Select a component using
+    // lane bits 1 and 2, then move parity into bit 2 of the digest index.
+    conv4+=simd_shuffle_xor(conv4,2);
+    uint2 halves=(lane&2)?conv4.zw:conv4.xy;
+    halves+=simd_shuffle_xor(halves,4);
+    uint word=(lane&4)?halves.y:halves.x;
+    sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
+    return sum;
+}
+
+template<bool triple>
+inline uint final_layer(device const char *fa, device const char *fb, device const char *fc, uint lane) {
+    uint sum=0;
+    short3 final_input=triple_factors(fa,fb,fc,802+lane);
+    if (!triple) final_input.z=0;
+    for (uint o=0;o<2;o++) {
+        int g=triple_product(triple_factors(fa,fb,fc,800+o),final_input);
+        sum+=triple_fold(g,6,32*o+lane);
+    }
+    return sum;
+}
+
+inline uint outer_layers(device const uchar *a, device const uchar *b, device const uchar *c, uint lane) {
+    return convolution<true>(a,b,c,lane) +
+        final_layer<true>((device const char *)(a+2800),(device const char *)(b+2800),
+                          (device const char *)(c+2800),lane);
+}
+
+// All three hidden inputs and errors match byte-for-byte. Subtract the
+// old outer layers after clipping and folding, then add the new ones.
+kernel void tess_refresh(constant const uint *params [[buffer(0)]],
+                         device const uchar *rows [[buffer(1)]],
+                         device const uint *ids [[buffer(2)]],
+                         device uint *dest [[buffer(3)]],
+                         device const uchar *prior [[buffer(4)]],
+                         device const uint *old [[buffer(5)]],
+                         uint tid [[thread_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint index=params[0]+tid/32;
+    uint3 r=decode_tess(index,params[1]);
+    device const uchar *a=prior+KEP1_ROW_BYTES*r.x;
+    device const uchar *b=prior+KEP1_ROW_BYTES*r.y;
+    device const uchar *c=prior+KEP1_ROW_BYTES*r.z;
+    uint delta=outer_layers(rows+KEP1_ROW_BYTES*ids[r.x],rows+KEP1_ROW_BYTES*ids[r.y],
+                            rows+KEP1_ROW_BYTES*ids[r.z],lane)-outer_layers(a,b,c,lane);
+    delta+=simd_shuffle_xor(delta,8);
+    delta+=simd_shuffle_xor(delta,16);
+    if (lane<8) {
+        uint x=*((device const uint *)(a+KEP1_HIDDEN_MASK));
+        uint y=*((device const uint *)(b+KEP1_HIDDEN_MASK));
+        uint z=*((device const uint *)(c+KEP1_HIDDEN_MASK));
+        uint hi=max(x,max(y,z)),lo=min(x,min(y,z));
+        uint src=triple_base(hi)+pair_base(x+y+z-hi-lo)+lo;
+        dest[8*index+lane]=old[8*src+lane]+delta;
+    }
+}
+
 // Both the pair and triple paths reuse an output only if the omitted
 // error is zero. The other outputs must sum the original signed factors.
 template<bool triple>
@@ -128,31 +205,7 @@ kernel void build_combinations(
     device const uchar *a=rows+KEP1_ROW_BYTES*ids[lo];
     device const uchar *b=rows+KEP1_ROW_BYTES*ids[mid];
     device const uchar *c=rows+KEP1_ROW_BYTES*ids[hi];
-    uint sum=0;
-    for (uint w=lane;w<40;w+=32) {
-        int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
-        sum+=triple_fold(grad,1,w);
-    }
-    // Specialize once per pipeline. Both paths emit the same eight digest
-    // words, so a retained Kepler prefix can span builder changes.
-    // The aligned builder rows permit four signed shorts per load.
-    // Widen before addition. Fold each signed weight with its own salt.
-    uint4 conv4=0;
-    #pragma clang loop unroll(full)
-    for (uint q=lane;q<330;q+=32) {
-        int4 g=int4(((device const short4 *)(a+160))[q])+int4(((device const short4 *)(b+160))[q]);
-        if (triple) g+=int4(((device const short4 *)(c+160))[q]);
-        uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
-        uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
-        conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);
-    }
-    // Fold groups with equal weight mod 8. Select a component using
-    // lane bits 1 and 2, then move parity into bit 2 of the digest index.
-    conv4+=simd_shuffle_xor(conv4,2);
-    uint2 halves=(lane&2)?conv4.zw:conv4.xy;
-    halves+=simd_shuffle_xor(halves,4);
-    uint word=(lane&4)?halves.y:halves.x;
-    sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
+    uint sum=convolution<triple>(a,b,c,lane);
     device const char *fa=(device const char *)(a+2800);
     device const char *fb=(device const char *)(b+2800);
     device const char *fc=(device const char *)(c+2800);
@@ -205,12 +258,7 @@ kernel void build_combinations(
         uint source=(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u);
         sum+=simd_shuffle(term,source);
     }
-    short3 final_input=triple_factors(fa,fb,fc,802+lane);
-    if (!triple) final_input.z=0;
-    for (uint o=0;o<2;o++) {
-        int g=triple_product(triple_factors(fa,fb,fc,800+o),final_input);
-        sum+=triple_fold(g,6,32*o+lane);
-    }
+    sum+=final_layer<triple>(fa,fb,fc,lane);
     sum+=simd_shuffle_xor(sum,8);
     sum+=simd_shuffle_xor(sum,16);
     if (lane<8) dest[8*index+lane]=sum;
