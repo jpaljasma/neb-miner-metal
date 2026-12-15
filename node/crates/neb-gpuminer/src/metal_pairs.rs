@@ -87,6 +87,7 @@ impl PairScan {
             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
             &format!("#define DEDICATED {}\n", dedicated as u8)[..],
+            &format!("#define KEP1_ROW_BYTES {STRIDE}\n#define KEP1_HIDDEN_MASK {HIDDEN_MASK}\n")[..],
             BLAKE3_SHADER,
             metal_combined::COMMON_SHADER,
             include_str!("../../../../pow/gpu/combined_pairs.metal"),
@@ -696,8 +697,7 @@ impl PairMiner {
 
     fn prepare(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Result<Option<Plan>, String> {
         let mut probability = 1.;
-        let mut can_triple = self.options.triples;
-        for (slot, s) in slots.iter().enumerate() {
+        for s in slots.iter() {
             let Some(rows) = s.rows.as_ref() else { return Ok(None) };
             let n = rows.live.len();
             if !s.combined
@@ -716,39 +716,19 @@ impl PairMiner {
             if active > 6000 {
                 return Ok(None);
             }
-            if slot == 1 {
-                // Do not pay for a third-rank selector on a pairs-only model.
-                can_triple &= (1..=MAX_TESS as usize).contains(&active);
-            }
             probability *= eligibility(active, n, active * (active + 1) / 2);
         }
         // At 500 million screens/s a 0.5% joint rate yields 2.5 million tickets/s.
         if probability < 0.005 {
             return Ok(None);
         }
-        if self.scan.as_ref().is_none_or(|scan| scan.can_triple != can_triple) {
-            self.scan = Some(PairScan::configured(slots[0], true, true, self.options, can_triple)?);
-            self.audited = false;
-            eprintln!("Metal combined pair tables enabled");
-            let variant = match self.options {
-                Options { triples: true, .. } => "triples",
-                Options { overlap: true, indirect: true, .. } => "both",
-                Options { overlap: true, .. } => "overlap",
-                Options { indirect: true, .. } => "indirect",
-                _ => "control",
-            };
-            eprintln!("Metal cache variant {variant} enabled");
-        }
-        let mut available = 1.;
-        let mut settled = true;
-        let mut kepler = 1.;
         for (i, s) in slots.iter_mut().enumerate() {
             if s.rows.as_ref().unwrap().combos.is_none() {
                 s.prepare_combos(0, true)?;
                 self.audited = false;
                 let c = s.rows.as_mut().unwrap().combos.as_mut().unwrap();
                 let limit = c.ranks.live_ids().len() as u32;
-                if i == 1 && can_triple {
+                if i == 1 && self.options.triples && (1..=MAX_TESS).contains(&limit) {
                     let bytes = tetra(limit) as usize * 32;
                     if bytes as u64 <= s.device.max_buffer_length() {
                         let previous = c.reuse.as_mut().and_then(|r| r.old_triples.take());
@@ -762,6 +742,32 @@ impl PairMiner {
                     }
                 }
             }
+        }
+        // Select from the actual allocation. Dense TESS models and failed
+        // allocations keep the pair-only shader. A switch forces a new audit.
+        let can_triple =
+            self.options.triples && slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap().triples.is_some();
+        if self.scan.as_ref().is_none_or(|scan| scan.can_triple != can_triple) {
+            self.scan = Some(PairScan::configured(slots[0], true, true, self.options, can_triple)?);
+            self.audited = false;
+            eprintln!("Metal combined pair tables enabled");
+            if self.options.triples {
+                let builder = if can_triple { "short4 + hidden masks" } else { "short2" };
+                eprintln!("Metal lookup builder: {builder}");
+            }
+            let variant = match self.options {
+                Options { triples: true, .. } => "triples",
+                Options { overlap: true, indirect: true, .. } => "both",
+                Options { overlap: true, .. } => "overlap",
+                Options { indirect: true, .. } => "indirect",
+                _ => "control",
+            };
+            eprintln!("Metal cache variant {variant} enabled");
+        }
+        let mut available = 1.;
+        let mut settled = true;
+        let mut kepler = 1.;
+        for (i, s) in slots.iter_mut().enumerate() {
             let rows = s.rows.as_mut().unwrap();
             let c = rows.combos.as_mut().unwrap();
             if c.retire(&rows.buffer)? {
@@ -965,6 +971,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_masks_use_only_padding_and_refresh_all_bits() {
+        assert_eq!(STRIDE % 32, 0);
+        const { assert!(HIDDEN_MASK >= ROW && HIDDEN_MASK + 4 <= STRIDE) };
+        let mut rows = vec![0u8; 3 * STRIDE];
+        rows[2800] = 1;
+        rows[2831] = (-8i8) as u8;
+        rows[STRIDE..2 * STRIDE].fill(0x55);
+        rows[2 * STRIDE + 2800..2 * STRIDE + 2832].fill(1);
+        let original = rows.clone();
+        write_hidden_masks(&mut rows, &[true, false, true]);
+        let mask = |row: &[u8]| u32::from_le_bytes(row[HIDDEN_MASK..HIDDEN_MASK + 4].try_into().unwrap());
+        assert_eq!(mask(&rows), 0x8000_0001);
+        assert_eq!(mask(&rows[2 * STRIDE..]), u32::MAX);
+        assert_eq!(rows[STRIDE..2 * STRIDE], original[STRIDE..2 * STRIDE]);
+        for (before, after) in original.chunks(STRIDE).zip(rows.chunks(STRIDE)) {
+            assert_eq!(before[..ROW], after[..ROW]);
+        }
+        rows[2800..2832].fill(0);
+        write_hidden_masks(&mut rows, &[true, false, true]);
+        assert_eq!(mask(&rows), 0);
+    }
+
+    #[test]
     fn screen_capacity_follows_kepler_density_and_build_progress() {
         assert_eq!(screen_size(0.0, false), CAP);
         assert_eq!(screen_size(0.1, true), 4 * CAP);
@@ -1031,6 +1060,77 @@ mod tests {
             Some(pin.as_bytes()),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
+    fn switch_builders_with_a_retained_kepler_prefix() -> Result<(), String> {
+        use neb_pow::shares::{ShareBuffers, combined_ticket};
+        if !enabled() {
+            return Ok(());
+        }
+        let ds = public_data();
+        let kepler = Model::from_packed(
+            Arch::Kep1,
+            include_bytes!("../../../../pow/bench/results/2026-12-13-combined-pairs/recent/slot-0.bin"),
+        )?;
+        let sparse = Model::from_packed(Arch::Kep1, TESS)?;
+        let dense = Model::from_packed(
+            Arch::Kep1,
+            include_bytes!(
+                "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-1.weights"
+            ),
+        )?;
+        let mut a = MetalScanner::for_slot(ds[0].clone(), 0)?;
+        let mut b = MetalScanner::for_slot(ds[1].clone(), 1)?;
+        let mut slots = [&mut a, &mut b];
+        for slot in slots.iter_mut() {
+            slot.enable_screen();
+            slot.set_combined_mode(true)?;
+        }
+        slots[0].set_weights(&kepler)?;
+        let mut miner =
+            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
+        let mut scratch = ShareBuffers::new();
+        let mut previous = None;
+        for (model, triple) in [(&dense, false), (&sparse, true), (&dense, false)] {
+            slots[1].set_weights(model)?;
+            let mut plan = miner.prepare(&mut slots)?;
+            for _ in 0..16 {
+                if plan != Some(Plan::Building) {
+                    break;
+                }
+                plan = miner.prepare(&mut slots)?;
+            }
+            assert!(matches!(plan, Some(Plan::Scan(_))));
+            assert_eq!(miner.scan.as_ref().unwrap().can_triple, triple);
+            assert!(!miner.audited);
+            let c = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap();
+            if let Some((address, ready)) = previous {
+                assert_eq!(c.values.contents(), address);
+                assert!(c.args[0] > ready);
+            }
+            previous = Some((c.values.contents(), c.args[0]));
+            // Audit an actual batch on the current prefix against both CPU slots.
+            let header = [7; 80];
+            let reference = |n: u32| {
+                let mut h = header;
+                h[76..].copy_from_slice(&n.to_le_bytes());
+                let key = *blake3::hash(&h).as_bytes();
+                let first = scratch.slot_digest(&kepler, &*ds[0], &key, 0);
+                let second = scratch.slot_digest(model, &*ds[1], &key, 1);
+                combined_ticket(&[first, second], &key)
+            };
+            let mut published = false;
+            miner.mine(&mut slots, &header, (u32::MAX - 65535, 65536), &[0; 32], reference, |n, done, hits| {
+                assert_eq!(n, 65536);
+                assert!(done > 0 && hits.is_empty());
+                published = true;
+                Ok(true)
+            })?;
+            assert!(published && miner.audited);
+        }
+        Ok(())
     }
 
     #[test]

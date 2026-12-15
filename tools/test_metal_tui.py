@@ -10,12 +10,58 @@ from types import SimpleNamespace
 
 from test_metal_stratum import miner_log
 
-from mac_thermals import Thermals, _number, _sample
-from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, miner_cpu_usage, read_events, work_time
+from mac_thermals import Thermals, _gpu_joules, _number, _sample, gpu_energy_reader
+from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, gpu_efficiency, miner_cpu_usage, read_events, work_time
 from suprnova_stats import PoolStatus
 
 
 class Dashboard(unittest.TestCase):
+    def test_energy_units_and_missing_counter(self):
+        for unit, count in (("J", 1), ("mJ", 1000), ("uJ", 10**6), ("µJ", 10**6), ("nJ", 10**9)):
+            self.assertEqual(_gpu_joules(count, unit), 1)
+        self.assertIsNone(_gpu_joules(-1, "nJ"))
+        self.assertIsNone(_gpu_joules(1, "mW"))
+        with patch("mac_thermals.ct.CDLL", side_effect=OSError), gpu_energy_reader() as reader:
+            self.assertIsNone(reader)
+
+    def test_efficiency_interpolates_energy_and_waits_for_complete_samples(self):
+        tickets = [(1.5, 100), (3.5, 240_000_100)]
+        # 10 + 40 + 30 joules over two seconds.
+        energy = [(1, 100), (2, 120), (3, 160), (4, 220)]
+        self.assertEqual(gpu_efficiency(tickets, energy, 4), "3.00 MH/W · 40.0 W")
+        self.assertEqual(gpu_efficiency(tickets + [(4.5, 300_000_100)], energy, 4.5), "3.00 MH/W · 40.0 W")
+        for bad in ([], energy[1:], energy[:-1], [(1, 0), (4, 20)], [(1, 50), (2, 0), (4, 40)],
+                    [(1, 20), (2, 20), (4, 20)], [(1, 1), (2, 3), (4, float("inf"))]):
+            self.assertEqual(gpu_efficiency(tickets, bad, 4), "—")
+        self.assertEqual(gpu_efficiency(tickets, energy, 20), "—")
+        self.assertEqual(gpu_efficiency(tickets[::-1], energy, 4), "—")
+
+    def test_efficiency_uses_wall_time_and_resets_at_worker_boundaries(self):
+        state = Session()
+
+        def event(kind, at, conn=1, **fields):
+            state.update(dict(event=kind, slot=2, connection=conn,
+                              utc=datetime.fromtimestamp(at, timezone.utc).isoformat(), **fields))
+
+        event("job", 1, height=30420)
+        event("slot_sample", 2, evaluated=1, work_ns=100)
+        event("slot_sample", 4, evaluated=240_000_001, work_ns=10**9 + 100)
+        for width, height in ((72, 24), (45, 12)):
+            screen = Mock()
+            screen.getmaxyx.return_value = (height, width)
+            draw(screen, state, "90%", (1, 2, 3), 4, energy=[(2, 20), (3, 60), (4, 100)])
+            self.assertTrue(any("3.00 MH/W · 40.0 W" in c.args[2][:c.args[3]]
+                                for c in screen.addnstr.call_args_list))
+        for kind in ("slot_final", "miner_reaped", "miner_started", "reconnect", "paused", "error"):
+            state.ticket_samples.append((4, 100))
+            event(kind, 5)
+            self.assertFalse(state.ticket_samples)
+        event("slot_sample", 6, evaluated=240_000_101, work_ns=10**9 + 200)
+        event("slot_sample", 7, conn=2, evaluated=20, work_ns=100)
+        self.assertEqual(list(state.ticket_samples), [(7, 20)])
+        event("slot_sample", 8, conn=2, evaluated=10, work_ns=200)
+        self.assertFalse(state.ticket_samples)
+
     def test_screening_tracks_last_rate_across_gaps_and_connections(self):
         state = Session()
         model = state.models[2]
@@ -99,8 +145,8 @@ class Dashboard(unittest.TestCase):
         quote.stale = True
         screen = Mock()
         screen.getmaxyx.return_value = (24, 80)
-        draw(screen, state, "80%", (1, 2, 3), 1200, quote=quote)
-        self.assertTrue(any("stale 20m" in c.args[2] and c.args[-1] == 3 for c in screen.addnstr.call_args_list))
+        draw(screen, state, "80%", (1, 2, 3), 3600, quote=quote)
+        self.assertTrue(any("stale 60m" in c.args[2] and c.args[-1] == 3 for c in screen.addnstr.call_args_list))
 
     def test_display_units(self):
         self.assertEqual(compact_difficulty("2340000000"), "2.34G")

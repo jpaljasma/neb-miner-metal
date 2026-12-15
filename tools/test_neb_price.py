@@ -43,12 +43,13 @@ class QuoteParsing(unittest.TestCase):
         for invalid in (None, True, "-12.5", float("inf")):
             self.assertIsNone(neb_price.parse_quote(payload(change24hPct=invalid), now=NOW).change)
 
-    def test_stale_flag_and_both_ages_mark_valid_quotes_stale(self):
+    def test_quote_age_reaches_one_hour(self):
         self.assertIsNone(neb_price.parse_quote(payload(), now=FETCHED.timestamp()-31))
-        self.assertTrue(neb_price.parse_quote(payload(stale=True), now=NOW).stale)
-        self.assertTrue(neb_price.parse_quote(payload(ageSeconds=600), now=NOW).stale)
-        self.assertTrue(neb_price.parse_quote(payload(), now=FETCHED.timestamp()+601).stale)
-        quote = neb_price.parse_quote(payload(ageSeconds=585), now=NOW, monotonic=2000)
+        self.assertFalse(neb_price.parse_quote(payload(stale=True, ageSeconds=3599), now=NOW).stale)
+        self.assertTrue(neb_price.parse_quote(payload(ageSeconds=3600), now=NOW).stale)
+        self.assertFalse(neb_price.parse_quote(payload(stale=True), now=FETCHED.timestamp()+3599).stale)
+        self.assertTrue(neb_price.parse_quote(payload(), now=FETCHED.timestamp()+3600).stale)
+        quote = neb_price.parse_quote(payload(ageSeconds=3585), now=NOW, monotonic=2000)
         self.assertFalse(quote.current(2014.9).stale)
         self.assertTrue(quote.current(2015).stale)
         self.assertEqual(quote.current(2015).price, quote.price)

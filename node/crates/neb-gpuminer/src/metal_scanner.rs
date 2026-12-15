@@ -44,7 +44,21 @@ const BATCH: usize = 16384;
 const DISPATCH: usize = 2048;
 const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 const ROW: usize = 3634;
-const STRIDE: usize = ROW.next_multiple_of(4);
+// Keep one row layout across model changes. The nonzero hidden error
+// mask occupies four bytes of padding, outside the consensus row.
+const HIDDEN_MASK: usize = ROW.next_multiple_of(4);
+const STRIDE: usize = (HIDDEN_MASK + size_of::<u32>()).next_multiple_of(32);
+
+fn write_hidden_masks(rows: &mut [u8], live: &[bool]) {
+    debug_assert_eq!(rows.len(), STRIDE * live.len());
+    for (row, &active) in rows.as_chunks_mut::<STRIDE>().0.iter_mut().zip(live) {
+        if active {
+            let mask = row[2800..2832].iter().enumerate().fold(0u32, |bits, (i, &v)| bits | (u32::from(v != 0) << i));
+            row[HIDDEN_MASK..HIDDEN_MASK + 4].copy_from_slice(&mask.to_le_bytes());
+        }
+    }
+}
+
 // Support words by layer: 1,360 convolution weights, then 32×768 and 2×32 dense weights.
 const SUPPORT_WORDS: usize = 1360usize.div_ceil(32) + 32 * 24 + 2;
 const BLAKE3_SHADER: &str = include_str!("../../../../pow/gpu/blake3.metal");
@@ -198,7 +212,7 @@ fn table_pipeline_source(
         _ => 0,
     };
     let source = format!(
-        "#define WIDE_LOAD {wide}\n#define ROW_CACHE {}\n#define PLANAR {}\n#define SHORT_MAC {}\n#define SALT_BASE {}\n#define SINGLE_CACHE {}\n#define COMPACT_ROWS {}\n#define SHORT_DOT {}\n#define COMBO_BUILD {build}\n#define COMBO_READ {read}\n#define GROUP_WIDTH {width}\n{shader}",
+        "#define KEP1_ROW_BYTES {STRIDE}\n#define WIDE_LOAD {wide}\n#define ROW_CACHE {}\n#define PLANAR {}\n#define SHORT_MAC {}\n#define SALT_BASE {}\n#define SINGLE_CACHE {}\n#define COMPACT_ROWS {}\n#define SHORT_DOT {}\n#define COMBO_BUILD {build}\n#define COMBO_READ {read}\n#define GROUP_WIDTH {width}\n{shader}",
         mask & 1,
         (mask >> 1) & 1,
         (mask >> 2) & 1,
@@ -1557,6 +1571,11 @@ impl Scanner for MetalScanner {
             self.skipped_bytes = 0;
         }
         let buffer = if let Some(buffer) = next {
+            // A retained Kepler model can be paired with a later triple-eligible
+            // TESS model. Prepare its mask before publishing the shared buffer.
+            if self.combined && self.allow_screen && !live.is_empty() {
+                write_hidden_masks(data, &live);
+            }
             buffer
         } else {
             let dest = match &self.rows {
@@ -1576,6 +1595,9 @@ impl Scanner for MetalScanner {
                 } else {
                     dst[..ROW].copy_from_slice(src);
                 }
+            }
+            if self.combined && self.allow_screen && !live.is_empty() {
+                write_hidden_masks(out, &live);
             }
             dest
         };

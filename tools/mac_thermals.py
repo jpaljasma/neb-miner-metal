@@ -1,7 +1,7 @@
-"""Read-only AppleSMC temperatures and fan tachometers for the dashboard."""
+"""Read-only AppleSMC thermals and IOReport GPU energy for the dashboard."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes as ct
 from dataclasses import dataclass
 from functools import lru_cache
@@ -142,3 +142,87 @@ def read_thermals():
         except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
             pass
     return Thermals()
+
+
+def _gpu_joules(value, unit):
+    scale = {"nJ": 1e9, "uJ": 1e6, "µJ": 1e6, "mJ": 1e3, "J": 1}.get(unit)
+    return value / scale if scale and value >= 0 else None
+
+
+@contextmanager
+def gpu_energy_reader():
+    """Subscribe once to the optional, device-wide IOReport energy counter."""
+    with ExitStack() as resources:
+        try:
+            reader = _subscribe_gpu(resources) if sys.platform == "darwin" else None
+        except (AttributeError, OSError):
+            reader = None
+        yield reader
+
+
+def _subscribe_gpu(resources):
+    cf = ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    io = ct.CDLL("/usr/lib/libIOReport.dylib")
+    ptr, index = ct.c_void_p, ct.c_long
+    utf8 = 0x08000100
+
+    def bind(lib, name, result, *args):
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+
+    release = bind(cf, "CFRelease", None, ptr)
+    string = bind(cf, "CFStringCreateWithCString", ptr, ptr, ct.c_char_p, ct.c_uint32)
+    copy_text = bind(cf, "CFStringGetCString", ct.c_bool, ptr, ptr, index, ct.c_uint32)
+    mutable = bind(cf, "CFDictionaryCreateMutableCopy", ptr, ptr, index, ptr)
+    get = bind(cf, "CFDictionaryGetValue", ptr, ptr, ptr)
+    count = bind(cf, "CFArrayGetCount", index, ptr)
+    item = bind(cf, "CFArrayGetValueAtIndex", ptr, ptr, index)
+    channels = bind(io, "IOReportCopyChannelsInGroup", ptr, ptr, ptr, index, index, index)
+    subscribe = bind(io, "IOReportCreateSubscription", ptr, ptr, ptr, ct.POINTER(ptr), index, ptr)
+    sample = bind(io, "IOReportCreateSamples", ptr, ptr, ptr, ptr)
+    name = bind(io, "IOReportChannelGetChannelName", ptr, ptr)
+    unit = bind(io, "IOReportChannelGetUnitLabel", ptr, ptr)
+    value = bind(io, "IOReportSimpleGetIntegerValue", ct.c_int64, ptr, ct.c_int)
+
+    def own(obj):
+        if not obj:
+            raise OSError("GPU energy counter unavailable")
+        resources.callback(release, obj)
+        return obj
+
+    def text(obj):
+        buf = ct.create_string_buffer(128)
+        if obj and copy_text(obj, buf, len(buf), utf8):
+            return buf.value.decode("utf-8", errors="replace")
+        return ""
+
+    group = own(string(None, b"Energy Model", utf8))
+    key = own(string(None, b"IOReportChannels", utf8))
+    source = own(channels(group, None, 0, 0, 0))
+    selected = own(mutable(None, 0, source))
+    subscribed = ptr()
+    subscription = own(subscribe(None, selected, ct.byref(subscribed), 0, None))
+    if subscribed.value:
+        own(subscribed)
+
+    def read():
+        data = sample(subscription, selected, None)
+        if not data:
+            return None
+        try:
+            array = get(data, key)
+            total = None
+            for i in range(count(array) if array else 0):
+                channel = item(array, i)
+                if channel and text(name(channel)) == "GPU Energy":
+                    if total is not None:
+                        return None
+                    total = _gpu_joules(value(channel, 0), text(unit(channel)))
+                    if total is None:
+                        return None
+            return total
+        finally:
+            release(data)
+
+    return read

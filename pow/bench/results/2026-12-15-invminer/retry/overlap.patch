@@ -1,0 +1,48 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -862,7 +862,15 @@
+         }
+         let scan = self.scan.as_mut().ok_or("combined screen not ready")?;
+         let period = crate::AUDIT_BATCHES * u64::from(CAP);
++        let mut ahead = None;
+         if !self.audited || self.screened_since_audit + u64::from(count) > period {
++            // Run the first productive chunk while the CPU picks and verifies
++            // the probe. Probes use output zero and the same ordered queue.
++            // Never publish this chunk before both probes succeed. Submitted
++            // drains the command on any early return.
++            if scan.next.is_some() {
++                ahead = Some(scan.submit(slots, header, start, count.min(self.chunk), true, target)?);
++            }
+             self.screened_since_audit = 0;
+             // Select the audit nonce independently using the CPU's ChaCha8 and
+             // the ready prefix of each table. Exercise both target boundaries.
+@@ -908,14 +916,26 @@
+             publish(len, done, &verified)
+         };
+         if count <= self.chunk {
+-            complete(count, scan.run(slots, header, start, count, target)?)?;
++            let batch = match ahead {
++                Some(task) => scan.collect(task)?,
++                None => None,
++            };
++            // A full survivor buffer still requires the ordered split retry.
++            let batch = match batch {
++                Some(batch) => batch,
++                None => scan.run(slots, header, start, count, target)?,
++            };
++            complete(count, batch)?;
+             return Ok(());
+         }
+         // Keep one dispatch ahead of the CPU. The same Metal queue orders
+         // writes to shared scratch. Only counters and hits need two copies.
+         let mut offset = 0;
+-        let mut second = false;
+-        let mut task = scan.submit(slots, header, start, self.chunk, second, target)?;
++        let mut second = ahead.is_some();
++        let mut task = match ahead {
++            Some(task) => task,
++            None => scan.submit(slots, header, start, self.chunk, second, target)?,
++        };
+         loop {
+             let len = (count - offset).min(self.chunk);
+             let end = offset + len;
