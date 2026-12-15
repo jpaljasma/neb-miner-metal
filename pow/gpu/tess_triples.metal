@@ -1,4 +1,4 @@
-// One 32-lane SIMD group builds one exact unordered TESS triple. Repeated
+// One 32-lane SIMD group builds one exact unordered pair or triple. Repeated
 // ranks are valid. The host caps triple ranks at 1024, so these products fit in uint.
 inline uint pair_base(uint b) { return b*(b+1)/2; }
 inline uint triple_base(uint c) { return c*(c+1)*(c+2)/6; }
@@ -87,7 +87,8 @@ kernel void tess_remap(constant const uint *params [[buffer(0)]],
 
 // Both the pair and triple paths reuse an output only if the omitted
 // error is zero. The other outputs must sum the original signed factors.
-kernel void build_tess_triples(
+template<bool triple>
+kernel void build_combinations(
     constant const uint *params [[buffer(0)]],
     device const uchar *rows [[buffer(1)]],
     device const uint *ids [[buffer(2)]],
@@ -95,10 +96,9 @@ kernel void build_tess_triples(
     device const uint *remap [[buffer(4)]],
     device const uint *old [[buffer(5)]],
     device const uint *hidden [[buffer(6)]],
-    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    uint index=params[0]+group;
-    bool triple=params[1]!=0;
+    uint index=params[0]+tid/32;
     uint lo,mid,hi;
     if (triple) {
         uint3 ranks=decode_tess(index,params[1]);
@@ -151,9 +151,10 @@ kernel void build_tess_triples(
     // Eight lanes read one folded pair output. Pick any row with zero
     // error to omit. Outputs with three nonzero errors are handled below.
     uint ab=pair_base(mid)+lo, ac=pair_base(hi)+lo, bc=pair_base(hi)+mid;
-    uint ma=simd_or(uint(fa[lane]!=0)<<lane);
-    uint mb=simd_or(uint(fb[lane]!=0)<<lane);
-    uint mc=triple ? simd_or(uint(fc[lane]!=0)<<lane) : 0xffffffffu;
+    // Each lane owns a distinct bit, so no addition can carry.
+    uint ma=simd_sum(uint(fa[lane]!=0)<<lane);
+    uint mb=simd_sum(uint(fb[lane]!=0)<<lane);
+    uint mc=triple ? simd_sum(uint(fc[lane]!=0)<<lane) : 0xffffffffu;
     uint common=ma&mb&mc;
     #pragma clang loop unroll(full)
     for (uint o=lane/8;o<32;o+=4) {
@@ -164,15 +165,38 @@ kernel void build_tess_triples(
             sum+=hidden[256*record+8*o+(lane&7)];
         }
     }
+    // Each lane's 24 inputs are identical for every common output.
+    // Keep the signed bytes in registers and widen before multiplication.
+    char4 ax[6], bx[6], cx[6];
+    #pragma clang loop unroll(full)
+    for (uint k=0;k<6;k++) {
+        uint i=32+4*lane+128*k;
+        ax[k]=*((device const char4 *)(fa+i));
+        bx[k]=*((device const char4 *)(fb+i));
+        if (triple) cx[k]=*((device const char4 *)(fc+i));
+    }
     uint4 dense=0;
     for (uint outputs=common;outputs;outputs&=outputs-1) {
         uint o=ctz(outputs);
-        for (uint q=4*lane;q<768;q+=128) {
-            short4 g=hidden_product(fa,o,q)+hidden_product(fb,o,q)+(triple ? hidden_product(fc,o,q) : short4(0));
-            dense+=fold_hidden(g,o,q);
+        #pragma clang loop unroll(full)
+        for (uint k=0;k<6;k++) {
+            short4 g=short4(ax[k])*short(fa[o])+short4(bx[k])*short(fb[o]);
+            if (triple) g+=short4(cx[k])*short(fc[o]);
+            dense+=fold_hidden(g,o,4*lane+128*k);
         }
     }
-    uint extra=common ? hidden_word(dense,lane) : 0;
+    if (common) {
+        // Even and odd lanes start with columns 0..3 and 4..7. Reduce
+        // within each group of eight, discarding half the components at
+        // each step. Swap lane bits 0 and 2 to restore weight modulo 8
+        // before sharing the final two reductions with the other layers.
+        dense+=simd_shuffle_xor(dense,2);
+        uint2 pair=(lane&2) ? dense.zw : dense.xy;
+        pair+=simd_shuffle_xor(pair,4);
+        uint term=(lane&4) ? pair.y : pair.x;
+        uint source=(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u);
+        sum+=simd_shuffle(term,source);
+    }
     short3 final_input=triple_factors(fa,fb,fc,802+lane);
     if (!triple) final_input.z=0;
     for (uint o=0;o<2;o++) {
@@ -181,5 +205,15 @@ kernel void build_tess_triples(
     }
     sum+=simd_shuffle_xor(sum,8);
     sum+=simd_shuffle_xor(sum,16);
-    if (lane<8) dest[8*index+lane]=sum+extra;
+    if (lane<8) dest[8*index+lane]=sum;
 }
+
+// Specialize the common pair path so a third row consumes no registers.
+template [[host_name("build_cached_pairs")]]
+kernel void build_combinations<false>(constant const uint *, device const uchar *,
+    device const uint *, device uint *, device const uint *, device const uint *,
+    device const uint *, uint, uint);
+template [[host_name("build_tess_triples")]]
+kernel void build_combinations<true>(constant const uint *, device const uchar *,
+    device const uint *, device uint *, device const uint *, device const uint *,
+    device const uint *, uint, uint);

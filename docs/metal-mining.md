@@ -71,6 +71,8 @@ For a 30-minute comparison from a separate checkout, replace `--combined-triples
 
 ## Dashboard
 
+**Screening** shows billions of nonces checked per active second (GN/s) and the percentage that yielded complete combined tickets. Both use the same interval as **Last rate**. At 2.000 GN/s and 5.50% eligible, the worker completes 110 MH/s. A change in model density or the number of cached combinations can move that percentage even at steady GPU load. A dash means the log lacks a usable interval.
+
 Check the hostname and port to see which server accepted the connection. The dashboard updates them after each reconnect and shows the Suprnova region when space permits.
 
 The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks old quotes as stale. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)

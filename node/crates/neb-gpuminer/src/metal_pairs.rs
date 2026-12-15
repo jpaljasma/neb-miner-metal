@@ -106,11 +106,16 @@ impl PairScan {
             None
         };
         let triple_builder = if options.triples {
-            let f = library.get_function("build_tess_triples", None)?;
-            let build = device.new_compute_pipeline_state_with_function(&f)?;
-            if build.thread_execution_width() != 32 || build.max_total_threads_per_threadgroup() < 32 {
-                return Err("unsupported triple builder width".into());
-            }
+            let builder = |name| {
+                let f = library.get_function(name, None)?;
+                let state = device.new_compute_pipeline_state_with_function(&f)?;
+                if state.thread_execution_width() != 32 || state.max_total_threads_per_threadgroup() < 32 {
+                    return Err(String::from("unsupported lookup builder width"));
+                }
+                Ok(state)
+            };
+            let pairs = builder("build_cached_pairs")?;
+            let triples = builder("build_tess_triples")?;
             let hidden = device
                 .new_compute_pipeline_state_with_function(library.get_function("tess_hidden_pairs", None)?.as_ref())?;
             let remap =
@@ -121,7 +126,7 @@ impl PairScan {
             {
                 return Err("unsupported TESS auxiliary width".into());
             }
-            Some(TripleBuilder { build, hidden, remap })
+            Some(TripleBuilder { pairs, triples, hidden, remap })
         } else {
             None
         };
@@ -332,9 +337,17 @@ impl Options {
 }
 
 struct TripleBuilder {
-    build: ComputePipelineState,
+    pairs: ComputePipelineState,
+    triples: ComputePipelineState,
     hidden: ComputePipelineState,
     remap: ComputePipelineState,
+}
+
+// Each SIMD group writes one digest. Never round a partial slice up into
+// the unpublished suffix, including the very last entry of an allocation.
+fn dispatch_builder(enc: &metal::ComputeCommandEncoderRef, state: &ComputePipelineState, entries: u32) {
+    let groups = if entries.is_multiple_of(4) && state.max_total_threads_per_threadgroup() >= 128 { 4 } else { 1 };
+    enc.dispatch_thread_groups(MTLSize::new(u64::from(entries) / groups, 1, 1), MTLSize::new(32 * groups, 1, 1));
 }
 
 // Reorder ranks, never the consensus sample stream. Keep the two mappings
@@ -452,7 +465,7 @@ impl Triples {
                 self.hidden = Some(hidden);
             }
             let enc = checked_encoder(cmd)?;
-            enc.set_compute_pipeline_state(&pipeline.build);
+            enc.set_compute_pipeline_state(&pipeline.triples);
             enc.set_buffer(6, self.hidden.as_deref(), 0);
             enc.set_buffer(1, Some(rows), 0);
             enc.set_buffer(2, Some(ids), 0);
@@ -467,7 +480,7 @@ impl Triples {
                 enc.set_buffer(5, Some(rows), 0);
             }
             enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
-            enc.dispatch_thread_groups(MTLSize::new(u64::from(end - self.ready), 1, 1), MTLSize::new(32, 1, 1));
+            dispatch_builder(enc, &pipeline.triples, end - self.ready);
             enc.end_encoding();
             cmd.commit();
             Ok(Build { cmd: cmd.to_owned(), end, triple: true })
@@ -516,7 +529,7 @@ impl Combos {
                 self.single_hidden = Some(buf);
             }
             let enc = checked_encoder(cmd)?;
-            enc.set_compute_pipeline_state(&pipeline.build);
+            enc.set_compute_pipeline_state(&pipeline.pairs);
             let mut params = [start, 0, 0, 0];
             enc.set_buffer(1, Some(rows), 0);
             enc.set_buffer(2, Some(self.ranks.ids_buffer()), 0);
@@ -532,7 +545,7 @@ impl Combos {
             }
             enc.set_buffer(6, self.single_hidden.as_deref(), 0);
             enc.set_bytes(0, size_of_val(&params) as u64, params.as_ptr().cast());
-            enc.dispatch_thread_groups(MTLSize::new(len as u64, 1, 1), MTLSize::new(32, 1, 1));
+            dispatch_builder(enc, &pipeline.pairs, len);
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
