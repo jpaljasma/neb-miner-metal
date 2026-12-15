@@ -1,0 +1,140 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -370,24 +370,6 @@
+     remap: ComputePipelineState,
+ }
+
+-// Draws are uniform. For a cold partial cache, prefer rows with fewer
+-// nonzero hidden errors. Each zero allows the builder to reuse an output
+-// from a pair. On turnover, byte-identical surviving ranks take precedence.
+-fn cold_order(rows: &ModelRows) -> Result<Vec<u32>, String> {
+-    let len = rows.live.len() * STRIDE;
+-    if len as u64 > rows.buffer.length() {
+-        return Err("short packed model for triple selection".into());
+-    }
+-    // SAFETY: set_weights completed this immutable mapping, checked above.
+-    let packed = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>(), len) };
+-    let mut ids: Vec<_> = rows.live.iter().enumerate().filter_map(|(i, &live)| live.then_some(i as u32)).collect();
+-    ids.sort_by_cached_key(|&id| {
+-        let start = id as usize * STRIDE + 2800;
+-        packed[start..start + 32].iter().filter(|&&v| v != 0).count()
+-    });
+-    Ok(ids)
+-}
+-
+ // Reorder ranks, never the consensus sample stream. Keep the two mappings
+ // together so an unchanged row retains its address whenever possible.
+ pub(super) fn stable_order(live: &[bool], remap: &mut [u32]) -> Vec<u32> {
+@@ -463,7 +445,6 @@
+         pipeline: &TripleBuilder,
+         rows: &Buffer,
+         ids: &Buffer,
+-        slice: u32,
+     ) -> Result<Build, String> {
+         if let Some(old) = &self.previous
+             && self.ready < old.prefix
+@@ -489,7 +470,7 @@
+                 Ok(Build { cmd: cmd.to_owned(), end, triple: true })
+             });
+         }
+-        let end = (self.ready + slice).min(tetra(self.limit));
++        let end = (self.ready + TRIPLE_SLICE).min(tetra(self.limit));
+         let mut args = [self.ready, self.limit, 0, 0];
+         autoreleasepool(|| {
+             let cmd = checked_command(queue)?;
+@@ -821,16 +802,10 @@
+         }
+         let mut available = 1.;
+         let mut settled = true;
+-        let mut full_screen = true;
+         let mut kepler = 1.;
+         for (i, s) in slots.iter_mut().enumerate() {
+             if s.rows.as_ref().unwrap().combos.is_none() {
+-                let cold = if limits[i] > 0 && (limits[i] as usize) < models[i].0 && s.reuse_hint.is_none() {
+-                    Some(cold_order(s.rows.as_ref().unwrap())?)
+-                } else {
+-                    None
+-                };
+-                s.prepare_ordered_combos(0, true, cold.as_deref())?;
++                s.prepare_combos(0, true)?;
+                 self.audited = false;
+                 let c = s.rows.as_mut().unwrap().combos.as_mut().unwrap();
+                 let limit = limits[i];
+@@ -887,10 +862,7 @@
+                     kepler += triple_probability(c.ranks.live_ids().len(), rows.live.len(), t.limit);
+                 }
+             }
+-            let complete = c.triples.as_ref().is_none_or(|t| t.ready == tetra(t.limit));
+-            settled &= c.args[0] == total && complete;
+-            full_screen &= c.args[0] == total
+-                && (complete || i == 0 || c.triples.as_ref().is_some_and(|t| (t.limit as usize) < models[i].0));
++            settled &= c.args[0] == total && c.triples.as_ref().is_none_or(|t| t.ready == tetra(t.limit));
+             available *= rate;
+         }
+         if (can_triple || kepler_triples)
+@@ -913,11 +885,7 @@
+                     let pipeline =
+                         self.scan.as_ref().and_then(|s| s.triple_builder.as_ref()).ok_or("missing triple builder")?;
+                     let queue = self.queues[i].get_or_insert_with(|| rows.buffer.device().new_command_queue());
+-                    // Do not let speculative triples monopolize the GPU.
+-                    // Preserve the original full TESS construction cadence.
+-                    let partial = i == 0 || (t.limit as usize) < models[i].0;
+-                    let slice = if partial { 1 << 15 } else { TRIPLE_SLICE };
+-                    c.builder = Some(t.submit(queue, pipeline, &rows.buffer, c.ranks.ids_buffer(), slice)?);
++                    c.builder = Some(t.submit(queue, pipeline, &rows.buffer, c.ranks.ids_buffer())?);
+                     break;
+                 }
+             }
+@@ -927,7 +895,7 @@
+         if available < 0.004 {
+             return Ok(self.options.triples.then_some(Plan::Building));
+         }
+-        let size = if self.options.triples { screen_size(kepler, full_screen) } else { CAP };
++        let size = if self.options.triples { screen_size(kepler, settled) } else { CAP };
+         self.chunk = size;
+         // Reserve at most one audit interval on immutable tables. Keep the
+         // original cadence while the prefix grows or the model needs probing.
+@@ -1108,7 +1076,7 @@
+             ..PairMiner::default()
+         };
+         let mut prefix = 0;
+-        for _ in 0..1500 {
++        for _ in 0..800 {
+             miner.prepare(&mut slots)?;
+             let c = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap();
+             prefix = c.triples.as_ref().ok_or("missing partial Kepler cache")?.ready;
+@@ -1653,7 +1621,6 @@
+             scan.triple_builder.as_ref().unwrap(),
+             &rows.buffer,
+             c.ranks.ids_buffer(),
+-            TRIPLE_SLICE,
+         )?;
+         build.cmd.wait_until_completed();
+         assert_eq!(build.cmd.status(), MTLCommandBufferStatus::Completed);
+--- a/node/crates/neb-gpuminer/src/metal_scanner.rs
++++ b/node/crates/neb-gpuminer/src/metal_scanner.rs
+@@ -1063,14 +1063,6 @@
+         self.prepare_combos(triple_mib, false)
+     }
+     fn prepare_combos(&mut self, triple_mib: usize, progressive: bool) -> Result<(), String> {
+-        self.prepare_ordered_combos(triple_mib, progressive, None)
+-    }
+-    fn prepare_ordered_combos(
+-        &mut self,
+-        triple_mib: usize,
+-        progressive: bool,
+-        cold_order: Option<&[u32]>,
+-    ) -> Result<(), String> {
+         self.finish_preload();
+         let rows = self.rows.as_mut().ok_or("missing model rows")?;
+         let n = rows.live.iter().filter(|&&live| live).count();
+@@ -1087,8 +1079,7 @@
+             return Err("combination table exceeds the replay budget or is empty".into());
+         }
+         let layout = PairTuning::production(self.compact_tickets, self.dataset.n()).ranks;
+-        // A remap is indexed in its own rank order. Never reorder it independently.
+-        let order = self.reuse_hint.as_ref().map_or(cold_order, |r| r.ordered_ids.as_deref());
++        let order = self.reuse_hint.as_ref().and_then(|r| r.ordered_ids.as_deref());
+         let ranks = ComboRanks::prepare(&self.device, &rows.live, n, layout, order)?;
+         let values = shared_buffer(&self.device, bytes.max(32))?;
+         let reuse = self.reuse_hint.take();

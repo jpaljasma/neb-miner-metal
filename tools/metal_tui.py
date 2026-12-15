@@ -79,6 +79,8 @@ class ModelStats:
     tickets: int = 0
     work_ns: int = 0
     last_rate: float | None = None
+    screen_rate: float | None = None
+    eligible_pct: float | None = None
     peak: float | None = None
     height: int | None = None
     difficulty: str = "—"
@@ -95,12 +97,22 @@ class ModelStats:
     def average(self):
         return self.tickets * 1e9 / self.work_ns if self.work_ns else None
 
-    def add_work(self, tickets, work_ns):
+    @property
+    def screening(self):
+        if self.screen_rate is None:
+            return "—"
+        return f"{self.screen_rate / 1e9:.3f} GN/s · {self.eligible_pct:.2f}% eligible"
+
+    def add_work(self, tickets, work_ns, screens=None):
         self.tickets += tickets
         self.work_ns += work_ns
         if work_ns > 0:
             self.last_rate = tickets * 1e9 / work_ns
             self.peak = max(self.peak or 0, self.last_rate)
+            self.screen_rate = self.eligible_pct = None
+            if screens is not None and screens > 0 and screens >= tickets:
+                self.screen_rate = screens * 1e9 / work_ns
+                self.eligible_pct = 100 * tickets / screens
 
 
 class Session:
@@ -236,10 +248,15 @@ class Session:
             self.difficulty = r["value"]
         elif name in ("slot_sample", "slot_final") and model:
             current = (r.get("evaluated"), r.get("work_ns"))
-            prev = self.previous.get(slot, (0, 0))
-            if all(type(value) is int and prior <= value < 1 << 64 for prior, value in zip(prev, current)):
-                model.add_work(current[0] - prev[0], current[1] - prev[1])
-                self.previous[slot] = current
+            prev = self.previous.get(slot, (0, 0, 0))
+            if all(type(value) is int and prior <= value < 1 << 64 for prior, value in zip(prev[:2], current)):
+                # Older logs can lack screened. Never span two intervals to fill a gap.
+                screened = r.get("screened")
+                if type(screened) is not int or not current[0] <= screened < 1 << 64:
+                    screened = None
+                screens = screened - prev[2] if screened is not None and prev[2] is not None else None
+                model.add_work(current[0] - prev[0], current[1] - prev[1], screens)
+                self.previous[slot] = (*current, screened)
                 if self.solo_started is not None and (slot == COMBINED_SLOT) == self.solo_combined:
                     self.solo_sample_at = max(self.solo_sample_at or self.solo_started, self.last)
                     if name == "slot_sample" and current[0] > prev[0] and current[1] > prev[1]:
@@ -527,6 +544,9 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             put(line, 0, title, green if active else dim)
             put(line, len(title), f" {mh(model.last_rate):>12}  {model.accepted} ok  {model.rejected} rej")
         hardware_y = len(slots) + 1
+        if combined and height >= 10:
+            put(hardware_y, 0, "Screen  " + s.models[COMBINED_SLOT].screening, dim)
+            hardware_y += 1
         if server:
             put(hardware_y, 0, server_label(server, width-1), dim)
             hardware_y += 1
@@ -609,7 +629,10 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             ("LAST ENGINE", model.engine),
             ("CANDIDATES", model.candidates),
             ("UNCONFIRMED", model.unconfirmed),
-        ][:height - panel_y - 4]
+        ]
+        if combined:
+            rows.insert(1, ("SCREENING", model.screening))
+        rows = rows[:height - panel_y - 4]
         x, w = (0, panel_width) if combined else ((0, left) if i == 0 else (left + 1, panel_width - left - 1))
         panel(x, w,
               f"{SLOTS[i].upper()}  {state}", rows, active=active)

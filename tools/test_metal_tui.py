@@ -16,6 +16,35 @@ from suprnova_stats import PoolStatus
 
 
 class Dashboard(unittest.TestCase):
+    def test_screening_tracks_last_rate_across_gaps_and_connections(self):
+        state = Session()
+        model = state.models[2]
+
+        def event(kind, conn=1, **fields):
+            state.update(dict(event=kind, slot=2, connection=conn,
+                              utc="1970-01-01T00:01:00+00:00", **fields))
+
+        event("job", height=30420)
+        event("slot_sample", evaluated=10, screened=100, work_ns=100)
+        event("slot_sample", evaluated=21, screened=300, work_ns=200)
+        event("slot_final", evaluated=21, screened=300, work_ns=200)
+        self.assertEqual(model.last_rate, 110e6)
+        self.assertEqual(model.screening, "2.000 GN/s · 5.50% eligible")
+        for width, height in ((58, 18), (45, 12)):
+            screen = Mock()
+            screen.getmaxyx.return_value = (height, width)
+            draw(screen, state, "85%", (1, 2, 3), 60)
+            self.assertTrue(any(model.screening in c.args[2][:c.args[3]] for c in screen.addnstr.call_args_list))
+
+        for i, count in enumerate((None, "bad", 600, 550, 550), 3):
+            event("slot_sample", evaluated=i * 10, work_ns=i * 100, screened=count)
+            self.assertEqual(model.screening, "—")
+        event("slot_sample", conn=2, evaluated=8, screened=40, work_ns=50)
+        self.assertEqual(model.screening, "0.800 GN/s · 20.00% eligible")
+        self.assertEqual(model.tickets, 78)
+        event("slot_sample", conn=2, evaluated=8, screened=100, work_ns=100)
+        self.assertEqual(model.screening, "1.200 GN/s · 0.00% eligible")
+
     def test_combined_dashboard_counts_one_ticket_and_uses_combined_solo_rate(self):
         state = Session()
 
@@ -36,6 +65,7 @@ class Dashboard(unittest.TestCase):
         event("slot_final", 1222, slot=2, evaluated=24_200, work_ns=100 * 10**9)
         self.assertEqual([m.accepted for m in state.models], [0, 0, 1])
         self.assertEqual(state.models[2].tickets, 24_200)
+        self.assertEqual(state.models[2].screening, "—")
         self.assertEqual(state.models[2].engine, "combined")
         self.assertEqual(state.models[2].ack_ms, 31)
         self.assertIn("Combined share accepted", [text for _, _, text in state.recent])

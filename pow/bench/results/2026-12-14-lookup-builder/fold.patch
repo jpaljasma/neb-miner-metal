@@ -1,0 +1,152 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -467,7 +467,7 @@
+                 enc.set_buffer(5, Some(rows), 0);
+             }
+             enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
+-            enc.dispatch_thread_groups(MTLSize::new(u64::from(end - self.ready), 1, 1), MTLSize::new(32, 1, 1));
++            let n=u64::from(end - self.ready); let w=1u64<<((MASK.load(std::sync::atomic::Ordering::Relaxed)>>6)&3);let w=if n%w==0 {w}else{1}; enc.dispatch_thread_groups(MTLSize::new(n/w, 1, 1), MTLSize::new(32*w, 1, 1));
+             enc.end_encoding();
+             cmd.commit();
+             Ok(Build { cmd: cmd.to_owned(), end, triple: true })
+@@ -532,7 +532,7 @@
+             }
+             enc.set_buffer(6, self.single_hidden.as_deref(), 0);
+             enc.set_bytes(0, size_of_val(&params) as u64, params.as_ptr().cast());
+-            enc.dispatch_thread_groups(MTLSize::new(len as u64, 1, 1), MTLSize::new(32, 1, 1));
++            let n=u64::from(len); let w=1u64<<((MASK.load(std::sync::atomic::Ordering::Relaxed)>>6)&3);let w=if n%w==0 {w}else{1}; enc.dispatch_thread_groups(MTLSize::new(n/w, 1, 1), MTLSize::new(32*w, 1, 1));
+             enc.end_encoding();
+             cmd.commit();
+             cmd.wait_until_completed();
+@@ -1574,12 +1574,12 @@
+             assert_eq!(b.cmd.status(),MTLCommandBufferStatus::Completed);
+         }
+         for block in 0..=blocks {
+-            let start=if cap==len {0}else{(u64::from(block)*1234567 % u64::from(cap-len+1)) as u32};
++            let start=if cap==len {0}else{(u64::from(block)*3441133 % u64::from(cap-len+1)) as u32};
+             let mut reference=None;
+             for i in 0..arms.len(){
+                 let j=(i+block as usize*5)%arms.len();
+                 let j=if block%2==0 {j}else{arms.len()-1-j};
+-                let pipe=&libs[j][triple as usize];
++                let pipe=&libs[j][triple as usize]; MASK.store(arms[j],std::sync::atomic::Ordering::Relaxed);
+                 let begin=std::time::Instant::now();
+                 let dest=if triple{
+                     t.ready=start;
+--- a/pow/gpu/tess_triples.metal
++++ b/pow/gpu/tess_triples.metal
+@@ -98,9 +98,9 @@
+     device const uint *remap [[buffer(4)]],
+     device const uint *old [[buffer(5)]],
+     device const uint *hidden [[buffer(6)]],
+-    uint group [[threadgroup_position_in_grid]],
++    uint tid [[thread_position_in_grid]],
+     uint lane [[thread_index_in_simdgroup]]) {
+-    uint index=params[0]+group;
++    uint index=params[0]+tid/32;
+     bool triple=params[1]!=0;
+     uint lo,mid,hi;
+     if (triple) {
+@@ -200,7 +200,18 @@
+             dense+=fold_hidden(g,o,q);
+         }
+     }
++    #if OPT & 32
++    if (common) {
++        dense+=simd_shuffle_xor(dense,2);
++        uint2 pair=(lane&2) ? dense.zw : dense.xy;
++        pair+=simd_shuffle_xor(pair,4);
++        uint term=(lane&4) ? pair.y : pair.x;
++        sum+=simd_shuffle(term,(lane&24)|((lane&1)<<2)|(lane&2)|((lane>>2)&1));
++    }
++    uint extra=0;
++    #else
+     uint extra=common ? hidden_word(dense,lane) : 0;
++    #endif
+     short3 final_input=triple_factors(fa,fb,fc,802+lane);
+     if (!triple) final_input.z=0;
+     for (uint o=0;o<2;o++) {
+@@ -211,6 +222,7 @@
+     sum+=simd_shuffle_xor(sum,16);
+     if (lane<8) dest[8*index+lane]=sum+extra;
+ }
++
+
+ #if OPT & 1
+ kernel void build_pairs(
+@@ -221,9 +233,9 @@
+     device const uint *remap [[buffer(4)]],
+     device const uint *old [[buffer(5)]],
+     device const uint *hidden [[buffer(6)]],
+-    uint group [[threadgroup_position_in_grid]],
++    uint tid [[thread_position_in_grid]],
+     uint lane [[thread_index_in_simdgroup]]) {
+-    uint index=params[0]+group;
++    uint index=params[0]+tid/32;
+     constexpr bool triple=false;
+     uint lo,mid,hi;
+     if (triple) {
+@@ -323,7 +335,18 @@
+             dense+=fold_hidden(g,o,q);
+         }
+     }
++    #if OPT & 32
++    if (common) {
++        dense+=simd_shuffle_xor(dense,2);
++        uint2 pair=(lane&2) ? dense.zw : dense.xy;
++        pair+=simd_shuffle_xor(pair,4);
++        uint term=(lane&4) ? pair.y : pair.x;
++        sum+=simd_shuffle(term,(lane&24)|((lane&1)<<2)|(lane&2)|((lane>>2)&1));
++    }
++    uint extra=0;
++    #else
+     uint extra=common ? hidden_word(dense,lane) : 0;
++    #endif
+     short3 final_input=triple_factors(fa,fb,fc,802+lane);
+     if (!triple) final_input.z=0;
+     for (uint o=0;o<2;o++) {
+@@ -334,6 +357,7 @@
+     sum+=simd_shuffle_xor(sum,16);
+     if (lane<8) dest[8*index+lane]=sum+extra;
+ }
++
+ kernel void build_triples(
+     constant const uint *params [[buffer(0)]],
+     device const uchar *rows [[buffer(1)]],
+@@ -342,9 +366,9 @@
+     device const uint *remap [[buffer(4)]],
+     device const uint *old [[buffer(5)]],
+     device const uint *hidden [[buffer(6)]],
+-    uint group [[threadgroup_position_in_grid]],
++    uint tid [[thread_position_in_grid]],
+     uint lane [[thread_index_in_simdgroup]]) {
+-    uint index=params[0]+group;
++    uint index=params[0]+tid/32;
+     constexpr bool triple=true;
+     uint lo,mid,hi;
+     if (triple) {
+@@ -444,7 +468,18 @@
+             dense+=fold_hidden(g,o,q);
+         }
+     }
++    #if OPT & 32
++    if (common) {
++        dense+=simd_shuffle_xor(dense,2);
++        uint2 pair=(lane&2) ? dense.zw : dense.xy;
++        pair+=simd_shuffle_xor(pair,4);
++        uint term=(lane&4) ? pair.y : pair.x;
++        sum+=simd_shuffle(term,(lane&24)|((lane&1)<<2)|(lane&2)|((lane>>2)&1));
++    }
++    uint extra=0;
++    #else
+     uint extra=common ? hidden_word(dense,lane) : 0;
++    #endif
+     short3 final_input=triple_factors(fa,fb,fc,802+lane);
+     if (!triple) final_input.z=0;
+     for (uint o=0;o<2;o++) {
+@@ -456,4 +491,5 @@
+     if (lane<8) dest[8*index+lane]=sum+extra;
+ }
+
++
+ #endif
