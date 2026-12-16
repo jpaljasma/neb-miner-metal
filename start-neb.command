@@ -42,6 +42,7 @@ while (( $# )); do
     -h|--help)
       print 'start-neb.command [--pool URL ...] [--pool-strategy LowestTCPLatency|LowestStratumLatency|LeastBusy]'
       print '                  [--trace-tess-shares] [--combined-pairs|--combined-triples] [--trial-30m BASELINE_EVENTS]'
+      print 'Default: neb.suprnova.cc:7804. Use --pool-strategy for regional selection or --pool to override.'
       print 'The 30-minute trial pauses the baseline, enables experimental triples, then resumes it.'
       print '                  [--sky http://HOST:PORT [--sky-threads N] [--sky-address ADDRESS] [--sky-device TEXT]]'
       exit 0 ;;
@@ -56,7 +57,9 @@ cd "$root"
 python=/Library/Frameworks/Python.framework/Versions/3.11/bin/python3
 [[ -x "$python" ]] || python=$(command -v python3)
 pool_config="$root/tools/metal_launch_config.py"
-resolved=$("$python" "$pool_config" configure "$pool_strategy" "${explicit_pools[@]}")
+action=configure
+if (( strategy_explicit )); then action=configure-regional; fi
+resolved=$("$python" "$pool_config" "$action" "$pool_strategy" "${explicit_pools[@]}")
 pool_urls=("${(@f)resolved}")
 legacy_pool=${pool_urls[1]}
 pool_urls[1]=()

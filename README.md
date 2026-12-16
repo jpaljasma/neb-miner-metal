@@ -31,7 +31,7 @@ Save your NEB payout address in `.neb-payout-address` next to `start-neb.command
 
 ## Mine with Suprnova
 
-For a 24-hour PPLNS session, run one of these commands.
+The launcher defaults to `neb.suprnova.cc:7804` for a 24-hour PPLNS session. Add `--pool-strategy LowestStratumLatency` to compare regions and switch automatically.
 
 **Default settings**
 

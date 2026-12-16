@@ -346,6 +346,7 @@ fn turnover_tables(
 }
 
 struct Combos {
+    recovery: metal_pairs::Decision,
     anchors: metal_anchor::AnchorRoute,
     split_diagonal: bool,
     global_pair_rate: Option<f64>,
@@ -1122,6 +1123,7 @@ impl MetalScanner {
             idle.powi(14) * (idle * idle + 16.0 * live * idle + 120.0 * live * live)
         });
         rows.combos = Some(Combos {
+            recovery: metal_pairs::Decision::Unknown,
             anchors: metal_anchor::AnchorRoute::Pending,
             // The two-word exit won in this Kepler density band; denser models favored four-word checks.
             split_diagonal: !self.compact_tickets && 3 * n >= rows.live.len() && 8 * n <= 3 * rows.live.len(),
