@@ -1,0 +1,640 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -4,6 +4,9 @@
+ use metal_combined::{checked_command, checked_encoder};
+ use metal_screen::RankLayout;
+
++#[cfg(target_arch = "aarch64")]
++#[path = "assist.rs"]
++mod assist;
+ #[path = "metal_recovery.rs"]
+ mod recovery;
+ pub(super) use recovery::Decision;
+@@ -1145,49 +1148,72 @@
+             complete(count, scan.run_path::<RECOVER>(slots, header, start, count, target)?)?;
+             return Ok(());
+         }
+-        // Keep one dispatch ahead of the CPU. The same Metal queue orders
+-        // writes to shared scratch. Only counters and hits need two copies.
+-        let mut offset = 0;
+-        let mut second = false;
+-        let mut task = scan.submit::<RECOVER>(slots, header, start, self.chunk, second, target)?;
+-        loop {
+-            let len = (count - offset).min(self.chunk);
+-            let end = offset + len;
+-            let next = if end < count {
+-                Some(scan.submit::<RECOVER>(
+-                    slots,
+-                    header,
+-                    start + end,
+-                    (count - end).min(self.chunk),
+-                    !second,
+-                    target,
+-                )?)
+-            } else {
+-                None
++        let mut drive =
++            |slots: &mut [&mut MetalScanner; 2], tail: &std::sync::atomic::AtomicU32| -> Result<bool, String> {
++                // Keep one dispatch ahead of the CPU. The same Metal queue orders
++                // writes to shared scratch. Only counters and hits need two copies.
++                let mut count = count;
++                let mut offset = 0;
++                let mut second = false;
++                let mut task = scan.submit::<RECOVER>(slots, header, start, self.chunk, second, target)?;
++                loop {
++                    let len = (count - offset).min(self.chunk);
++                    let end = offset + len;
++                    if count - end == self.chunk {
++                        let cutoff = tail.swap(0, std::sync::atomic::Ordering::Relaxed);
++                        if cutoff != 0 {
++                            count = cutoff;
++                        }
++                    }
++                    let next = if end < count {
++                        Some(scan.submit::<RECOVER>(
++                            slots,
++                            header,
++                            start + end,
++                            (count - end).min(self.chunk),
++                            !second,
++                            target,
++                        )?)
++                    } else {
++                        None
++                    };
++                    let batch = scan.collect::<RECOVER>(task)?;
++                    let Some(batch) = batch else {
++                        // Discard the speculative dispatch before reusing either
++                        // output. Only replay the suffix that has not been published.
++                        drop(next);
++                        let cutoff = tail.swap(0, std::sync::atomic::Ordering::Relaxed);
++                        if cutoff != 0 {
++                            count = cutoff;
++                        }
++                        while offset < count {
++                            let n = self.chunk.min(count - offset);
++                            if !complete(n, scan.run_path::<RECOVER>(slots, header, start + offset, n, target)?)? {
++                                return Ok(false);
++                            }
++                            offset += n;
++                        }
++                        return Ok(true);
++                    };
++                    if !complete(len, batch)? {
++                        return Ok(false);
++                    }
++                    let Some(t) = next else {
++                        break;
++                    };
++                    task = t;
++                    second = !second;
++                    offset = end;
++                }
++                Ok(true)
+             };
+-            let batch = scan.collect::<RECOVER>(task)?;
+-            let Some(batch) = batch else {
+-                // Discard the speculative dispatch before reusing either
+-                // output. Only replay the suffix that has not been published.
+-                drop(next);
+-                while offset < count {
+-                    let n = self.chunk.min(count - offset);
+-                    if !complete(n, scan.run_path::<RECOVER>(slots, header, start + offset, n, target)?)? {
+-                        break;
+-                    }
+-                    offset += n;
+-                }
+-                return Ok(());
+-            };
+-            if !complete(len, batch)? {
+-                break;
+-            }
+-            let Some(t) = next else {
+-                break;
+-            };
+-            task = t;
+-            second = !second;
+-            offset = end;
++        #[cfg(not(target_arch = "aarch64"))]
++        drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
++        #[cfg(target_arch = "aarch64")]
++        if RECOVER || !self.options.triples {
++            drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
++        } else if let Some((len, hits, done)) = assist::split(slots, header, start, count, self.chunk, target, drive)? {
++            complete(len, (hits, done))?;
+         }
+         Ok(())
+     }
+@@ -1607,6 +1633,8 @@
+                 expected.push(nonce);
+             }
+         }
++        #[cfg(target_arch = "aarch64")]
++        assist::check(&mut slots, &h, &bound, &expected, eligible_count);
+         assert!(reused_hits > 0 && refreshed_hits > 0 && rebuilt_hits > 0);
+         eprintln!(
+             "CPU parity eligible={eligible_count}, reused triples={reused_hits}, refreshed={refreshed_hits}, rebuilt triples={rebuilt_hits}"
+@@ -1984,3 +2012,64 @@
+         Ok(())
+     }
+ }
++
++use std::sync::atomic::{AtomicU32,Ordering};
++static THREADS:AtomicU32=AtomicU32::new(0);
++static SCREENS:AtomicU32=AtomicU32::new(0);
++pub fn trial(slots:&mut [&mut MetalScanner;2],mut reference:impl FnMut([u8;80])->[u8;32],arms:Vec<u32>, blocks:u8, reps:u32)->Result<(),String>{
++ let mut miner=PairMiner::experiment();
++ for _step in 0..1000{
++  miner.prepare(slots)?;
++  let mut settled=true;
++  for slot in slots.iter(){
++   let c=slot.rows.as_ref().unwrap().combos.as_ref().unwrap();
++   if let Some(b)=&c.builder {b.cmd.wait_until_completed();}
++   settled &= c.args[0]==c.args[2] && c.triples.as_ref().is_none_or(|t| t.ready==tetra(t.limit));
++  }
++  if settled {break;} assert!(_step<999);
++ }
++
++ assert!(miner.scan.as_ref().unwrap().can_triple);
++ let count=miner.chunk*16;
++ let mut target=[255;32];target[30..].fill(0);target[29]=15;
++ for block in 0..=blocks{
++  let mut h=[block;80];
++  h[0..32].copy_from_slice(blake3::hash(&[207,block]).as_bytes());
++  h[64..76].copy_from_slice(&blake3::hash(&[block,177]).as_bytes()[..12]);
++  let mut prev=None;
++  for i in 0..arms.len(){
++   let j=(i+block as usize/2)%arms.len();
++   let threads=arms[if block%2==0 {j}else{arms.len()-1-j}];
++   THREADS.store(threads,Ordering::Relaxed);
++   SCREENS.store(0,Ordering::Relaxed);
++   let mut hits=vec![];let mut screened=0;let mut done=0;
++   miner.audited=true;
++   miner.screened_since_audit=0;
++   let now=std::time::Instant::now();
++   for n in 0..reps {
++    let start=if block%2==1 {n*count}else{u32::MAX-(reps-n)*count+1};
++    miner.mine(slots,&h,(start,count),&target,|nonce|{
++      let mut input=h;
++      input[76..].copy_from_slice(&nonce.to_le_bytes());
++      reference(input)
++    },|len,tickets,list|{
++      screened+=len;done+=tickets;
++      for &(nonce,hash) in list{
++       assert!(hash.iter().rev().cmp(target.iter().rev()).is_le());
++       hits.push(nonce);
++      }
++      Ok(true)
++    })?;
++   }
++   let dt=now.elapsed().as_secs_f64();
++   let cpu=SCREENS.load(Ordering::Relaxed);
++   assert_eq!(threads>0,cpu>0);
++   assert_eq!(screened,count*reps);
++   assert!(hits.windows(2).all(|v|v[0]<v[1]));
++   println!("{block},{threads},{screened},{done},{dt:.9},{:.6},{cpu},{}",done as f64/dt/1e6,hits.len());
++   if let Some((expected,old))=&prev{assert_eq!(*expected,done);assert_eq!(old,&hits);}
++   prev=Some((done,hits));
++  }
++ }
++ Ok(())
++}
+--- a/node/crates/neb-gpuminer/examples/combined_pairs.rs
++++ b/node/crates/neb-gpuminer/examples/combined_pairs.rs
+@@ -16,11 +16,11 @@
+         Scanner,
+         metal_scanner::{MetalScanner, metal_pairs::*},
+     };
+-    use neb_pow::shares::{Arch, Model, combined_ticket, load_datasets, slot_indices};
++    use neb_pow::shares::{Arch, Model, combined_ticket, load_datasets};
+     use std::{env, fs, path::Path, time::Instant};
+     pub fn run() -> Result<(), String> {
+         let args: Vec<_> = env::args().collect();
+-        if args.len() != 3 || !enabled() {
++        if args.len() != 6 || !enabled() {
+             return Err("use NEB_COMBINED_PAIRS=1 combined_pairs DATASET FIXTURE_DIR".into());
+         }
+         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
+@@ -40,90 +40,18 @@
+             s.enable_screen();
+             s.set_combined_mode(true)?;
+             s.set_weights(&models[i])?;
+-            s.build_combos(0)?;
++
+             scanners.push(s);
+         }
+         eprintln!("setup {:.3}s", t.elapsed().as_secs_f64());
+         let [a, b] = scanners.as_mut_slice() else { unreachable!() };
+         let mut slots = [a, b];
+-        let mut arms = Vec::new();
+-        for i in 0..4 {
+-            arms.push(PairScan::new(slots[0], i & 1 != 0, i & 2 != 0)?);
+-        }
+-        let tables: Vec<_> = (0..2).map(|i| Table::build(&models[i], &*ds[i], 6, vec![]).unwrap()).collect();
+-        let mut scratch = vec![];
+-        for (start, count) in [(0, 65536), (u32::MAX - 2050, 2051)] {
+-            let mut h = std::array::from_fn(|i| i as u8);
+-            let mut expected = vec![];
+-            let mut tickets = vec![];
+-            for i in 0..count {
+-                let n = start + i;
+-                h[76..].copy_from_slice(&n.to_le_bytes());
+-                let key = *blake3::hash(&h).as_bytes();
+-                if (0..2).all(|slot| {
+-                    slot_indices(&key, slot, ds[slot].n())
+-                        .iter()
+-                        .filter(|&&r| tables[slot].live_rows()[r as usize])
+-                        .count()
+-                        <= 2
+-                }) {
+-                    expected.push(n);
+-                    let digests: [_; 2] =
+-                        std::array::from_fn(|slot| tables[slot].eval_slot(&key, slot, &mut scratch).digest);
+-                    tickets.push(combined_ticket(&digests, &key));
+-                }
+-            }
+-            for arm in &mut arms {
+-                let (hits, done) = arm.run(&mut slots, &h, start, count, &[255; 32])?;
+-                assert_eq!(done as usize, expected.len());
+-                assert_eq!(hits, expected);
+-                for target in tickets.iter().take(5) {
+-                    let want: Vec<_> = expected
+-                        .iter()
+-                        .zip(&tickets)
+-                        .filter_map(|(&n, t)| (t.iter().rev().cmp(target.iter().rev()).is_le()).then_some(n))
+-                        .collect();
+-                    assert_eq!(arm.run(&mut slots, &h, start, count, target)?.0, want);
+-                }
+-            }
+-            // Requiring equality and rejecting the predecessor proves all 256 bits
+-            // of the production arm's ticket, including the second ChaCha stream.
+-            for (&nonce, &ticket) in expected.iter().zip(&tickets) {
+-                assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &ticket)?, (vec![nonce], 1));
+-                let mut lower = ticket;
+-                for b in &mut lower {
+-                    *b = b.wrapping_sub(1);
+-                    if *b != 255 {
+-                        break;
+-                    }
+-                }
+-                if ticket != [0; 32] {
+-                    assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &lower)?, (vec![], 1));
+-                }
+-            }
+-            eprintln!("CPU parity {count} screened {} eligible", expected.len());
+-        }
+-        for block in 0..8 {
+-            let mut h = [0u8; 80];
+-            h[..32].copy_from_slice(blake3::hash(&[17, block]).as_bytes());
+-            let mut reference = None;
+-            for &arm in &[[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]][block as usize % 4] {
+-                let mut target = [255; 32];
+-                target[30..].fill(0);
+-                let now = Instant::now();
+-                let mut results = vec![];
+-                for i in 0..8 {
+-                    results.push(arms[arm].run(&mut slots, &h, i * CAP, CAP, &target)?);
+-                }
+-                let dt = now.elapsed().as_secs_f64();
+-                let done: u32 = results.iter().map(|r| r.1).sum();
+-                println!("{block},{arm},{},{done},{dt:.6},{:.2}", 8 * CAP, done as f64 / dt);
+-                if let Some(previous) = reference.as_ref() {
+-                    assert_eq!(&results, previous);
+-                }
+-                reference = Some(results);
+-            }
+-        }
+-        Ok(())
++        let tables: Vec<_> = (0..2).map(|i| Table::build(&models[i], &*ds[i], 4, vec![]).unwrap()).collect();
++        let mut scratch = Vec::new();
++        trial(&mut slots,|h| {
++           let key=*blake3::hash(&h).as_bytes();
++           let digests:[_;2]=std::array::from_fn(|slot|tables[slot].eval_slot(&key,slot,&mut scratch).digest);
++           combined_ticket(&digests,&key)
++        },args[3].split(',').map(|x|x.parse().unwrap()).collect(),args[4].parse().unwrap(),args[5].parse().unwrap())
+     }
+ }
+diff --git a/node/crates/neb-gpuminer/src/assist.rs b/node/crates/neb-gpuminer/src/assist.rs
+new file mode 100644
+--- /dev/null
++++ b/node/crates/neb-gpuminer/src/assist.rs
+@@ -0,0 +1,319 @@
++//! Scan a bounded suffix of settled triple-enabled jobs on Apple silicon.
++//! Four consecutive nonces occupy the four independent NEON lanes.
++use super::*;
++use std::arch::aarch64::*;
++use std::sync::atomic::{AtomicU32, Ordering};
++type V = uint32x4_t;
++#[inline(always)]
++fn rot<const L: i32, const R: i32>(v: V) -> V {
++    // SAFETY: Apple silicon has NEON. Each shift pair sums to 32.
++    unsafe { vsriq_n_u32::<R>(vshlq_n_u32::<L>(v), v) }
++}
++#[inline(always)]
++fn mix<const HASH: bool>(s: &mut [V; 16], i: usize, j: usize, k: usize, l: usize, x: V, y: V) {
++    // SAFETY: NEON is part of the Apple silicon target.
++    unsafe {
++        s[i] = vaddq_u32(vaddq_u32(s[i], s[j]), x);
++        s[l] = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(s[l], s[i]))));
++        s[k] = vaddq_u32(s[k], s[l]);
++        let t = veorq_u32(s[j], s[k]);
++        s[j] = if HASH { rot::<20, 12>(t) } else { rot::<12, 20>(t) };
++        s[i] = vaddq_u32(vaddq_u32(s[i], s[j]), y);
++        let t = veorq_u32(s[l], s[i]);
++        s[l] = if HASH { rot::<24, 8>(t) } else { rot::<8, 24>(t) };
++        s[k] = vaddq_u32(s[k], s[l]);
++        let t = veorq_u32(s[j], s[k]);
++        s[j] = if HASH { rot::<25, 7>(t) } else { rot::<7, 25>(t) };
++    }
++}
++#[inline(always)]
++fn round<const HASH: bool>(s: &mut [V; 16], m: &[V; 16], p: [usize; 16], first: bool) {
++    if !first {
++        mix::<HASH>(s, 0, 4, 8, 12, m[p[0]], m[p[1]]);
++        mix::<HASH>(s, 1, 5, 9, 13, m[p[2]], m[p[3]]);
++        mix::<HASH>(s, 2, 6, 10, 14, m[p[4]], m[p[5]]);
++        mix::<HASH>(s, 3, 7, 11, 15, m[p[6]], m[p[7]]);
++    }
++    mix::<HASH>(s, 0, 5, 10, 15, m[p[8]], m[p[9]]);
++    mix::<HASH>(s, 1, 6, 11, 12, m[p[10]], m[p[11]]);
++    mix::<HASH>(s, 2, 7, 8, 13, m[p[12]], m[p[13]]);
++    mix::<HASH>(s, 3, 4, 9, 14, m[p[14]], m[p[15]]);
++}
++#[inline(always)]
++fn four(args: &[u32; 41], start: u32, n: u32) -> ([[u32; 4]; 8], [[u32; 4]; 16]) {
++    // SAFETY: Apple silicon has NEON. The load reads exactly four valid u32s.
++    // The vector and array representations contain the same four u32 lanes.
++    unsafe {
++        let zero = vdupq_n_u32(0);
++        let mut m = [zero; 16];
++        for i in 0..3 {
++            m[i] = vdupq_n_u32(args[8 + i]);
++        }
++        m[3] = vld1q_u32([start, start.wrapping_add(1), start.wrapping_add(2), start.wrapping_add(3)].as_ptr());
++        // prepare_header stopped at the nonce word in the second BLAKE3 column.
++        let mut s = std::array::from_fn(|i| vdupq_n_u32(args[24 + i]));
++        s[1] = vaddq_u32(vaddq_u32(s[1], s[5]), m[3]);
++        s[13] = rot::<24, 8>(veorq_u32(s[13], s[1]));
++        s[9] = vaddq_u32(s[9], s[13]);
++        s[5] = rot::<25, 7>(veorq_u32(s[5], s[9]));
++        round::<true>(&mut s, &m, [8; 16], true);
++        round::<true>(&mut s, &m, [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8], false);
++        round::<true>(&mut s, &m, [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1], false);
++        round::<true>(&mut s, &m, [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6], false);
++        round::<true>(&mut s, &m, [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4], false);
++        round::<true>(&mut s, &m, [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7], false);
++        round::<true>(&mut s, &m, [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13], false);
++        let key: [V; 8] = std::array::from_fn(|i| veorq_u32(s[i], s[i + 8]));
++        // Slot zero has a zero ChaCha8 counter.
++        let mut c = [zero; 16];
++        c[..4].copy_from_slice(&[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574].map(|x| vdupq_n_u32(x)));
++        c[4..12].copy_from_slice(&key);
++        let mut x = c;
++        for _ in 0..4 {
++            round::<false>(&mut x, &[zero; 16], [0; 16], false);
++        }
++        let indices: [V; 16] = std::array::from_fn(|i| {
++            let a = vaddq_u32(x[i], c[i]);
++            vuzp2q_u32(
++                vreinterpretq_u32_u64(vmull_n_u32(vget_low_u32(a), n)),
++                vreinterpretq_u32_u64(vmull_high_n_u32(a, n)),
++            )
++        });
++        (std::mem::transmute::<[V; 8], [[u32; 4]; 8]>(key), std::mem::transmute::<[V; 16], [[u32; 4]; 16]>(indices))
++    }
++}
++// Hold strong references until every scoped reader exits. Only the rank
++// bindings and output buffers may change while these commands run.
++struct Table {
++    ranks: Buffer,
++    ids: Buffer,
++    live: usize,
++    samples: usize,
++    single: Buffer,
++    pairs: Buffer,
++    triples: Option<Buffer>,
++}
++impl Table {
++    fn new(slot: &mut MetalScanner) -> Result<Self,String> {
++        let rows = slot.rows.as_mut().ok_or("missing model")?;
++        let c = rows.combos.as_mut().ok_or("missing pairs")?;
++        if c.builder.is_some() || c.args[0]!=c.args[2] || c.triples.as_ref().is_some_and(|t|t.ready!=tetra(t.limit)){
++            return Err("unsettled shared tables".into());
++        }
++        // The dedicated GPU scan already requested Tagged16 bindings.
++        // Retain the same Metal allocations until all CPU readers finish.
++        let live=c.ranks.checked_live_ids()?.len();
++        let samples=rows.live.len();
++        let (ids,ranks)=c.ranks.bindings(||&slot.device,RankLayout::Tagged16)?;
++        if ranks.length() < (samples*2) as u64 || ids.length() < (live*4) as u64 {
++            return Err("short combined rank buffer".into());
++        }
++        Ok(Self {
++            ranks:ranks.clone(),
++            ids:ids.clone(),
++            live,samples,
++            single: rows.singles.as_ref().ok_or("missing singles")?.clone(),
++            pairs: c.values.clone(),
++            triples: c.triples.as_ref().map(|t|t.values.clone()),
++        })
++    }
++    fn view(&self) -> View<'_> {
++        fn bytes(b: &Buffer) -> &[u8] {
++            // SAFETY: These are initialized shared buffers. The completed table
++            // cannot be refreshed or released during this scoped scan.
++            unsafe { std::slice::from_raw_parts(b.contents().cast::<u8>(), b.length() as usize) }
++        }
++        View {
++            // SAFETY: checked lengths, shared aligned buffers and no writer
++            // during this scan. Only the initialized live IDs are read.
++            ranks: unsafe { std::slice::from_raw_parts(self.ranks.contents().cast::<u16>(),self.samples) },
++            // SAFETY: same completed bindings and lifetime as ranks.
++            ids: unsafe { std::slice::from_raw_parts(self.ids.contents().cast::<u32>(),self.live) },
++            single: bytes(&self.single),
++            pairs: bytes(&self.pairs),
++            triples: self.triples.as_ref().map_or(&[], bytes),
++        }
++    }
++}
++struct View<'a> {
++    ranks: &'a [u16],
++    ids: &'a [u32],
++    single: &'a [u8],
++    pairs: &'a [u8],
++    triples: &'a [u8],
++}
++impl View<'_> {
++    fn digest(&self, sum: u32, hi: u32, lo: u32) -> [u8; 32] {
++        let (b, off) = if sum < 65536 {
++            let id = if sum == 0 { 0 } else { 1 + self.ids[(hi - 32768) as usize] };
++            (self.single, (9 * id + 1) as usize * 4)
++        } else if sum < 98304 {
++            let h = hi - 32768;
++            (self.pairs, (h * (h + 1) / 2 + sum - hi - 32768) as usize * 32)
++        } else {
++            let h = hi - 32768;
++            let mid = sum - hi - lo - 32768;
++            (self.triples, (tetra(h) + mid * (mid + 1) / 2 + lo - 32768) as usize * 32)
++        };
++        b[off..off + 32].try_into().unwrap()
++    }
++}
++fn cpu(t: &[View<'_>; 2], args: &[u32; 41], start: u32, count: u32, target: &[u8; 32], hits: &mut Vec<u32>) -> u32 {
++    let mut done = 0;
++    for i in (0..count).step_by(4) {
++        let (keys, ix) = four(args, start + i, t[0].ranks.len() as u32);
++        for lane in 0..(count - i).min(4) as usize {
++            // Each live draw adds a tag and its rank. Even three ranks
++            // below 6000 sum to less than a single tag. Count repeats.
++            let mut sum = 0;
++            let mut hi = 0;
++            for row in ix {
++                let r = t[0].ranks[row[lane] as usize] as u32;
++                sum += r;
++                hi = hi.max(r);
++                if sum >= 98304 {
++                    break;
++                }
++            }
++            if sum >= 98304 {
++                continue;
++            }
++            let words: [u32; 8] = std::array::from_fn(|w| keys[w][lane]);
++            // SAFETY: Eight little-endian words have exactly 32 bytes and no padding.
++            let key: [u8; 32] = unsafe { std::mem::transmute(words) };
++            let mut b = 0;
++            let mut max = 0;
++            let mut min = u32::MAX;
++            for row in slot_indices(&key, 1, t[1].ranks.len() as u32) {
++                let r = t[1].ranks[row as usize] as u32;
++                b += r;
++                max = max.max(r);
++                if r != 0 {
++                    min = min.min(r);
++                }
++            }
++            if b >= 131072 {
++                continue;
++            }
++            let mut msg = [0; 96];
++            msg[..32].copy_from_slice(&t[0].digest(sum, hi, 0));
++            msg[32..64].copy_from_slice(&t[1].digest(b, max, min));
++            msg[64..].copy_from_slice(&key);
++            let hash = blake3::hash(&msg);
++            if hash.as_bytes().iter().rev().cmp(target.iter().rev()).is_le() {
++                hits.push(start + i + lane as u32);
++            }
++            done += 1;
++        }
++    }
++    done
++}
++
++// The GPU owns the prefix and always keeps at least one partial dispatch.
++// Freeze the end atomically before the last submission or an overflow replay.
++// A canceled scan drops every speculative CPU hit.
++type Suffix = (u32, Vec<u32>, u32);
++pub(super) fn split(
++    slots: &mut [&mut MetalScanner; 2],
++    header: &[u8; 80],
++    start: u32,
++    count: u32,
++    chunk: u32,
++    target: &[u8; 32],
++    mut run: impl FnMut(&mut [&mut MetalScanner; 2], &AtomicU32) -> Result<bool, String>,
++) -> Result<Option<Suffix>, String> {
++    const TILE: u32 = 8192;
++    let threads=super::THREADS.load(Ordering::Relaxed);
++    if threads==0 || count < 8 * chunk
++        || !count.is_multiple_of(chunk)
++        || slots.iter().any(|s| {
++            s.rows.as_ref().and_then(|r| r.combos.as_ref()).is_none_or(|c| {
++                c.builder.is_some()
++                    || c.args[0] != c.args[2]
++                    || c.triples.as_ref().is_some_and(|t| t.ready != tetra(t.limit))
++            })
++        })
++        || slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap().triples.is_none()
++    {
++        run(slots, &AtomicU32::new(0))?;
++        return Ok(None);
++    }
++    let tables = [Table::new(slots[0])?, Table::new(slots[1])?];
++    let t = &tables.each_ref().map(Table::view);
++    let mut a = [0; 41];
++    metal_screen::prepare_header(&mut a, (&header[..76]).try_into().unwrap(), true);
++    let a = &a;
++    let cursor = &AtomicU32::new(count);
++    std::thread::scope(|scope| {
++        let mut workers = vec![];
++        for _ in 0..threads {
++            let f = move || {
++                let mut hits = vec![];
++                let mut n = 0;
++                let mut done = 0;
++                while let Ok(end) = cursor.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
++                    if v > count - chunk + TILE { Some(v - TILE) } else { None }
++                }) {
++                    done += cpu(t, a, start + (end - TILE), TILE, target, &mut hits);
++                    n += TILE;
++                }
++                (n, hits, done)
++            };
++            if let Ok(w) = std::thread::Builder::new().spawn_scoped(scope, f) {
++                workers.push(w);
++            }
++        }
++        let status = run(slots, cursor);
++        cursor.store(0, Ordering::Relaxed);
++        let mut hits = vec![];
++        let mut len = 0;
++        let mut done = 0;
++        for w in workers {
++            let (n, h, d) = w.join().map_err(|_| "CPU assist failed")?;
++            hits.extend(h);
++            len += n;
++            done += d;
++        }
++        super::SCREENS.fetch_add(len,Ordering::Relaxed);
++        hits.sort_unstable();
++        Ok((status? && len != 0).then_some((len, hits, done)))
++    })
++}
++
++#[cfg(test)]
++#[test]
++fn four_lanes_match_reference_even_at_nonce_wrap() {
++    for prefix in [0, 255, 101] {
++        let mut a = [0; 41];
++        let mut h = [prefix; 80];
++        metal_screen::prepare_header(&mut a, (&h[..76]).try_into().unwrap(), true);
++        for start in [0, 77, u32::MAX - 2] {
++            for rows in [1, 13404, 16384] {
++                let (keys, indices) = four(&a, start, rows);
++                for lane in 0..4 {
++                    h[76..].copy_from_slice(&start.wrapping_add(lane as u32).to_le_bytes());
++                    let key = *blake3::hash(&h).as_bytes();
++                    assert_eq!(keys.map(|k| k[lane].to_le_bytes()).as_flattened(), &key);
++                    assert_eq!(indices.map(|ids| ids[lane]), slot_indices(&key, 0, rows));
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++pub(super) fn check(
++    slots: &mut [&mut MetalScanner; 2],
++    h: &[u8; 80],
++    target: &[u8; 32],
++    expected: &[u32],
++    eligible: u32,
++) {
++    let tables = [Table::new(slots[0]).unwrap(), Table::new(slots[1]).unwrap()];
++    let views = tables.each_ref().map(Table::view);
++    let mut args = [0; 41];
++    metal_screen::prepare_header(&mut args, (&h[..76]).try_into().unwrap(), true);
++    let mut hits = Vec::new();
++    assert_eq!(cpu(&views, &args, 0, 65539, target, &mut hits), eligible);
++    assert_eq!(hits, expected);
++}

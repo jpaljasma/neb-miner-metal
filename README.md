@@ -39,7 +39,15 @@ The launcher defaults to `neb.suprnova.cc:7804` for a 24-hour PPLNS session. Add
 ./start-neb.command
 ```
 
-**Experimental TESS triple cache with four Sky Search threads**
+**Experimental triple cache**
+
+```sh
+./start-neb.command --combined-triples
+```
+
+On Apple silicon, six CPU helpers share the GPU tables once both pair tables and the TESS triple table are ready. With Sky off, this improved [two offline M1 Max replays](pow/bench/results/2026-12-16-cpu-assist/README.md) by **2.24% and 2.09%** including startup and a model change.
+
+**Optional Sky Search with four background threads**
 
 ```sh
 ./start-neb.command --combined-triples --sky http://sky.neuralenginebyte.org --sky-threads 4

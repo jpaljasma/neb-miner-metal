@@ -194,14 +194,15 @@ pub fn run(raw: &[u8]) -> Result<Vec<u8>, BatchError> {
 /// # Errors
 /// When the batch file is refused.
 pub fn run_threads(raw: &[u8], threads: usize) -> Result<Vec<u8>, BatchError> {
-    Ok(search_curves(raw, &read_batch(raw)?, threads).0)
+    Ok(search_curves(raw, &read_batch(raw)?, threads, || {}).0)
 }
 
-fn search_curves(raw: &[u8], curves: &[&[u8]], threads: usize) -> (Vec<u8>, usize) {
+fn search_curves(raw: &[u8], curves: &[&[u8]], threads: usize, prepare: fn()) -> (Vec<u8>, usize) {
     let mut found = vec![[Entry::default(); KEEP]; curves.len()];
     let workers = threads.max(1).min(curves.len());
     if workers > 0 {
         let search_chunk = |curves: &[&[u8]], out: &mut [[Entry; KEEP]]| {
+            prepare();
             for (c, o) in curves.iter().zip(out) {
                 let x: Vec<i8> = c.iter().map(|&b| b as i8).collect();
                 *o = search(&x);
@@ -284,7 +285,12 @@ mod tests {
                 raw.extend_from_slice(&40u16.to_le_bytes());
                 raw.extend((0..40u32).map(|j| (j * (i + 1)) as u8));
             }
-            let (parallel, workers) = search_curves(&raw, &read_batch(&raw).unwrap(), 10);
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static PREPARED: AtomicUsize = AtomicUsize::new(0);
+            let (parallel, workers) = search_curves(&raw, &read_batch(&raw).unwrap(), 10, || {
+                PREPARED.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(PREPARED.swap(0, Ordering::Relaxed), expected);
             assert_eq!(workers, expected);
             assert_eq!(parallel, run(&raw).unwrap());
         }

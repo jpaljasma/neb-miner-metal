@@ -73,7 +73,7 @@ In triple mode, the builder reads four aligned convolution weights at a time and
 
 On M1 Max, `--combined-triples` can also recover Kepler triples when both pair tables are complete and TESS has no triple table. The miner checks each Kepler model before allocating the extra cache. It keeps the ordinary scanner when the projected increase in eligible tickets is below 15%. A qualifying model logs `Metal Kepler recovery ready`. [Selection rules, memory use and paired results](../pow/bench/results/2026-12-15-adaptive-recovery/README.md)
 
-For a 30-minute comparison from a separate checkout, replace `--combined-triples` with `--trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl`. The trial pauses the original worker, enables triples, then releases its pause and checks for fresh work.
+For a 30-minute run with triples, use `./start-neb.command --trial-30m` when no miner is running. If another checkout is mining, use `./start-neb.command --trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl` with its active log. The trial pauses that worker, then releases its pause and checks for fresh work. Omit the log if you already stopped the worker.
 
 ## Dashboard
 
@@ -89,7 +89,7 @@ Mining pauses briefly during the reconnect. Totals include both modes. A fresh l
 
 The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks it stale when it reaches one hour old. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)
 
-GPU load covers the whole device. CPU load covers the miner, with 100% equal to one core. The dashboard abbreviates difficulty with K, M, G and T. A difficulty of 1G means one billion.
+GPU load covers the whole device. CPU load uses the change in miner CPU time between samples, including helpers that exited between polls. Each busy core counts as 100%. A dash appears until two readings are available for the same worker. The dashboard abbreviates difficulty with K, M, G and T. A difficulty of 1G means one billion.
 
 On M1 Macs, the lower right corner updates every five seconds. A dash means the reading is unavailable.
 

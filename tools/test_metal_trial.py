@@ -31,6 +31,24 @@ class TrialGuard(unittest.IsolatedAsyncioTestCase):
             rows[-1]["fallbacks"] = 1
             self.assertFalse(predicate(rows))
 
+    async def test_finished_or_reaped_worker_never_gets_a_pause(self):
+        for event in ("miner_reaped", "summary", "start"):
+            with self.subTest(event=event):
+                with self.log.open("a") as stream:
+                    print(json.dumps(dict(event=event, pid=1234)), file=stream)
+                with patch("metal_trial.os.kill") as probe, self.assertRaisesRegex(RuntimeError, "without a log"):
+                    async with metal_trial.timed_trial(self.log, self.labels.append):
+                        self.fail("must not run")
+                probe.assert_not_called()
+                self.assertFalse(self.pause.exists())
+
+    async def test_worker_exited_before_pid_check(self):
+        with patch("metal_trial.os.kill", side_effect=ProcessLookupError()), \
+                self.assertRaisesRegex(RuntimeError, "without a log"):
+            async with metal_trial.timed_trial(self.log, self.labels.append):
+                self.fail("must not run")
+        self.assertFalse(self.pause.exists())
+
     async def test_trial_failure_restores_original(self):
         with patch("metal_trial.os.kill", side_effect=[None, ProcessLookupError()]), \
                 patch("metal_trial.wait_until", self.check):
