@@ -165,9 +165,51 @@ inline uint outer_layers(device const uchar *a, device const uchar *b, device co
                           (device const char *)(c+2800),lane);
 }
 
-// All three hidden inputs and errors match byte-for-byte. Subtract the
-// old outer layers after clipping and folding, then add the new ones.
-kernel void tess_refresh(constant const uint *params [[buffer(0)]],
+inline uint refresh_word(device const uchar *row, uint word) {
+    return ((device const uint *)(row+2800))[word];
+}
+
+// The hidden factors match. A weight cancels if all three terms are
+// unchanged. For every other weight, clip and salt each full sum separately.
+inline uint sparse_delta(device const uchar *a, device const uchar *b, device const uchar *c,
+                         device const uchar *na, device const uchar *nb, device const uchar *nc, uint lane) {
+    uint flags=refresh_word(a,8)|refresh_word(b,8)|refresh_word(c,8);
+    uint delta=0;
+    if (flags&1u) {
+        for (uint w=lane;w<40;w+=32) {
+            int before=((device const int *)a)[w]+((device const int *)b)[w]+((device const int *)c)[w];
+            int after=((device const int *)na)[w]+((device const int *)nb)[w]+((device const int *)nc)[w];
+            delta+=triple_fold(after,1,w)-triple_fold(before,1,w);
+        }
+    }
+    // Each group of eight lanes covers one digest word per lane.
+    uint group=lane/8;
+    for (uint bank=0;bank<2;bank++) {
+        uint j=2*group+bank;
+        uint changed=refresh_word(a,j)|refresh_word(b,j)|refresh_word(c,j);
+        for (;changed;changed&=changed-1) {
+            uint q=128*bank+4*ctz(changed)+group;
+            uint i=8*q+(lane&7);
+            uint layer=q<80 ? 2 : (q<85 ? 3 : 4);
+            uint w=i-(q<80 ? 0 : (q<85 ? 640 : 680));
+            int before=int(((device const short *)(a+160))[i])+int(((device const short *)(b+160))[i])
+                      +int(((device const short *)(c+160))[i]);
+            int after=int(((device const short *)(na+160))[i])+int(((device const short *)(nb+160))[i])
+                     +int(((device const short *)(nc+160))[i]);
+            delta+=triple_fold(after,layer,w)-triple_fold(before,layer,w);
+        }
+    }
+    if (flags&2u) {
+        delta+=final_layer<true>((device const char *)(na+2800),(device const char *)(nb+2800),
+                                 (device const char *)(nc+2800),lane)
+              -final_layer<true>((device const char *)(a+2800),(device const char *)(b+2800),
+                                 (device const char *)(c+2800),lane);
+    }
+    return delta;
+}
+
+template<bool sparse>
+kernel void refresh_triples(constant const uint *params [[buffer(0)]],
                          device const uchar *rows [[buffer(1)]],
                          device const uint *ids [[buffer(2)]],
                          device uint *dest [[buffer(3)]],
@@ -180,8 +222,11 @@ kernel void tess_refresh(constant const uint *params [[buffer(0)]],
     device const uchar *a=prior+KEP1_ROW_BYTES*r.x;
     device const uchar *b=prior+KEP1_ROW_BYTES*r.y;
     device const uchar *c=prior+KEP1_ROW_BYTES*r.z;
-    uint delta=outer_layers(rows+KEP1_ROW_BYTES*ids[r.x],rows+KEP1_ROW_BYTES*ids[r.y],
-                            rows+KEP1_ROW_BYTES*ids[r.z],lane)-outer_layers(a,b,c,lane);
+    device const uchar *na=rows+KEP1_ROW_BYTES*ids[r.x];
+    device const uchar *nb=rows+KEP1_ROW_BYTES*ids[r.y];
+    device const uchar *nc=rows+KEP1_ROW_BYTES*ids[r.z];
+    uint delta=sparse ? sparse_delta(a,b,c,na,nb,nc,lane)
+                      : outer_layers(na,nb,nc,lane)-outer_layers(a,b,c,lane);
     delta+=simd_shuffle_xor(delta,8);
     delta+=simd_shuffle_xor(delta,16);
     if (lane<8) {
@@ -193,6 +238,13 @@ kernel void tess_refresh(constant const uint *params [[buffer(0)]],
         dest[8*index+lane]=old[8*src+lane]+delta;
     }
 }
+
+template [[host_name("tess_refresh")]]
+kernel void refresh_triples<false>(constant const uint *, device const uchar *, device const uint *,
+    device uint *, device const uchar *, device const uint *, uint, uint);
+template [[host_name("tess_sparse_refresh")]]
+kernel void refresh_triples<true>(constant const uint *, device const uchar *, device const uint *,
+    device uint *, device const uchar *, device const uint *, uint, uint);
 
 // Both the pair and triple paths reuse an output only if the omitted
 // error is zero. The other outputs must sum the original signed factors.

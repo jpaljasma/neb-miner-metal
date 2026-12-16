@@ -1,0 +1,156 @@
+diff --git a/node/crates/neb-gpuminer/src/metal_pairs.rs b/node/crates/neb-gpuminer/src/metal_pairs.rs
+index 7492b1a..d42b06c 100644
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -453,6 +453,20 @@ struct Refresh {
+     end: u32,
+ }
+
++// The old snapshot needs no hidden factors. Store the changed outer weights
++// there instead. Each set of eight lanes handles every fourth group of
++// eight shorts. Two words per set cover all 165 groups.
++fn refresh_mask(old: &[u8], new: &[u8]) -> [u32; 9] {
++    let mut mask = [0; 9];
++    for (q, (a, b)) in old[160..2800].as_chunks::<16>().0.iter().zip(new[160..2800].as_chunks::<16>().0).enumerate() {
++        if a != b {
++            mask[2 * (q % 4) + q / 128] |= 1 << ((q / 4) % 32);
++        }
++    }
++    mask[8] = u32::from(old[..160] != new[..160]) | (u32::from(old[3600..ROW] != new[3600..ROW]) << 1);
++    mask
++}
++
+ pub(super) fn worth_refresh(same: usize, hidden: usize, total: usize) -> bool {
+     total <= MAX_TESS as usize
+         && hidden > same
+@@ -467,6 +481,7 @@ impl Previous {
+         same: usize,
+         hidden: &[(u32, u32)],
+         old: &[u8],
++        new: &[u8],
+     ) {
+         // Prefer an in-place prefix over allocating a second full table.
+         if self.identical && self.prefix > 0 && ids.len() <= self.limit as usize {
+@@ -488,6 +503,10 @@ impl Previous {
+             debug_assert!(rank < self.limit);
+             row[..2800].copy_from_slice(&old[at..at + 2800]);
+             row[3600..ROW].copy_from_slice(&old[at + 3600..at + ROW]);
++            let mask = refresh_mask(&old[at..at + ROW], &new[at..at + ROW]);
++            for (dst, word) in row[2800..2836].as_chunks_mut::<4>().0.iter_mut().zip(mask) {
++                dst.copy_from_slice(&word.to_le_bytes());
++            }
+             row[HIDDEN_MASK..HIDDEN_MASK + 4].copy_from_slice(&rank.to_le_bytes());
+         }
+         self.refresh = Some(Refresh { rows, end: tetra(hidden.len() as u32) });
+@@ -1260,6 +1279,31 @@ mod tests {
+         .unwrap()
+     }
+
++    #[test]
++    fn refresh_mask_covers_each_outer_weight_once() {
++        let old = [0u8; ROW];
++        let mut new = old;
++        assert_eq!(refresh_mask(&old, &new), [0; 9]);
++        for at in 0..ROW {
++            new[at] = 1;
++            let mask = refresh_mask(&old, &new);
++            new[at] = 0;
++            let mut expected = [0u32; 9];
++            match at {
++                0..160 => expected[8] = 1,
++                160..2800 => {
++                    // Invert the shader's q = 128 * bank + 4 * bit + group.
++                    let q = (at - 160) / 16;
++                    let (bank, local) = (q / 128, q % 128);
++                    expected[2 * (local % 4) + bank] = 1 << (local / 4);
++                }
++                2800..3600 => {}
++                _ => expected[8] = 2,
++            }
++            assert_eq!(mask, expected, "packed byte {at}");
++        }
++    }
++
+     #[test]
+     fn refresh_requires_additional_coverage_within_the_tess_limit() {
+         assert!(!worth_refresh(0, 0, 0));
+diff --git a/node/crates/neb-gpuminer/src/metal_scanner.rs b/node/crates/neb-gpuminer/src/metal_scanner.rs
+index 03a7f7f..eb973cd 100644
+--- a/node/crates/neb-gpuminer/src/metal_scanner.rs
++++ b/node/crates/neb-gpuminer/src/metal_scanner.rs
+@@ -1564,7 +1564,7 @@ impl Scanner for MetalScanner {
+                 }
+                 let mut old_triples = old.triples.as_ref().and_then(|t| t.previous(&ranks, &remap));
+                 if partial && let (Some(prior), Some(ids)) = (&mut old_triples, &mut ordered_ids) {
+-                    prior.prepare_refresh(&self.device, ids, same, &hidden, previous_data);
++                    prior.prepare_refresh(&self.device, ids, same, &hidden, previous_data, data);
+                 }
+                 self.reuse_hint = Some(PairReuse {
+                     ordered_ids,
+diff --git a/pow/gpu/tess_triples.metal b/pow/gpu/tess_triples.metal
+index 55e1df4..c40f4b6 100644
+--- a/pow/gpu/tess_triples.metal
++++ b/pow/gpu/tess_triples.metal
+@@ -159,14 +159,12 @@ inline uint final_layer(device const char *fa, device const char *fb, device con
+     return sum;
+ }
+
+-inline uint outer_layers(device const uchar *a, device const uchar *b, device const uchar *c, uint lane) {
+-    return convolution<true>(a,b,c,lane) +
+-        final_layer<true>((device const char *)(a+2800),(device const char *)(b+2800),
+-                          (device const char *)(c+2800),lane);
++inline uint refresh_word(device const uchar *row, uint word) {
++    return ((device const uint *)(row+2800))[word];
+ }
+
+-// All three hidden inputs and errors match byte-for-byte. Subtract the
+-// old outer layers after clipping and folding, then add the new ones.
++// The hidden factors match. A weight cancels if all three terms are
++// unchanged. For every other weight, clip and salt each full sum separately.
+ kernel void tess_refresh(constant const uint *params [[buffer(0)]],
+                          device const uchar *rows [[buffer(1)]],
+                          device const uint *ids [[buffer(2)]],
+@@ -180,8 +178,41 @@ kernel void tess_refresh(constant const uint *params [[buffer(0)]],
+     device const uchar *a=prior+KEP1_ROW_BYTES*r.x;
+     device const uchar *b=prior+KEP1_ROW_BYTES*r.y;
+     device const uchar *c=prior+KEP1_ROW_BYTES*r.z;
+-    uint delta=outer_layers(rows+KEP1_ROW_BYTES*ids[r.x],rows+KEP1_ROW_BYTES*ids[r.y],
+-                            rows+KEP1_ROW_BYTES*ids[r.z],lane)-outer_layers(a,b,c,lane);
++    device const uchar *na=rows+KEP1_ROW_BYTES*ids[r.x];
++    device const uchar *nb=rows+KEP1_ROW_BYTES*ids[r.y];
++    device const uchar *nc=rows+KEP1_ROW_BYTES*ids[r.z];
++    uint flags=refresh_word(a,8)|refresh_word(b,8)|refresh_word(c,8);
++    uint delta=0;
++    if (flags&1u) {
++        for (uint w=lane;w<40;w+=32) {
++            int before=((device const int *)a)[w]+((device const int *)b)[w]+((device const int *)c)[w];
++            int after=((device const int *)na)[w]+((device const int *)nb)[w]+((device const int *)nc)[w];
++            delta+=triple_fold(after,1,w)-triple_fold(before,1,w);
++        }
++    }
++    // Each group of eight lanes covers one digest word per lane.
++    uint group=lane/8;
++    for (uint bank=0;bank<2;bank++) {
++        uint j=2*group+bank;
++        uint changed=refresh_word(a,j)|refresh_word(b,j)|refresh_word(c,j);
++        for (;changed;changed&=changed-1) {
++            uint q=128*bank+4*ctz(changed)+group;
++            uint i=8*q+(lane&7);
++            uint layer=q<80 ? 2 : (q<85 ? 3 : 4);
++            uint w=i-(q<80 ? 0 : (q<85 ? 640 : 680));
++            int before=int(((device const short *)(a+160))[i])+int(((device const short *)(b+160))[i])
++                      +int(((device const short *)(c+160))[i]);
++            int after=int(((device const short *)(na+160))[i])+int(((device const short *)(nb+160))[i])
++                     +int(((device const short *)(nc+160))[i]);
++            delta+=triple_fold(after,layer,w)-triple_fold(before,layer,w);
++        }
++    }
++    if (flags&2u) {
++        delta+=final_layer<true>((device const char *)(na+2800),(device const char *)(nb+2800),
++                                 (device const char *)(nc+2800),lane)
++              -final_layer<true>((device const char *)(a+2800),(device const char *)(b+2800),
++                                 (device const char *)(c+2800),lane);
++    }
+     delta+=simd_shuffle_xor(delta,8);
+     delta+=simd_shuffle_xor(delta,16);
+     if (lane<8) {

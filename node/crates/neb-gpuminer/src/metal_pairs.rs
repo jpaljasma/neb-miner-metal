@@ -157,7 +157,14 @@ impl PairScan {
             {
                 return Err("unsupported TESS auxiliary width".into());
             }
-            Some(TripleBuilder { pairs, triples, hidden, remap, refresh: builder("tess_refresh")? })
+            Some(TripleBuilder {
+                pairs,
+                triples,
+                hidden,
+                remap,
+                refresh: builder("tess_refresh")?,
+                sparse_refresh: builder("tess_sparse_refresh")?,
+            })
         } else {
             None
         };
@@ -411,6 +418,7 @@ struct TripleBuilder {
     hidden: ComputePipelineState,
     remap: ComputePipelineState,
     refresh: ComputePipelineState,
+    sparse_refresh: ComputePipelineState,
 }
 
 // Each SIMD group writes one digest. Never round a partial slice up into
@@ -448,9 +456,28 @@ fn retained_prefix(remap: &[u32], ready: u32, limit: u32) -> u32 {
 // A completed digest is a modular sum of independently folded layers.
 // The same hidden factors keep their exact contribution even when the
 // convolution or final layer changes. Retain just the old outer layers.
+// Restrict the mask path to large refreshes. Smaller changes did not
+// clear the whole-worker gate even when the refresh itself was faster.
+const SPARSE_REFRESH_MIN: u32 = 20_000_000;
+
 struct Refresh {
+    sparse: bool,
     rows: Buffer,
     end: u32,
+}
+
+// The old snapshot needs no hidden factors. Store the changed outer weights
+// there instead. Each set of eight lanes handles every fourth group of
+// eight shorts. Two words per set cover all 165 groups.
+fn refresh_mask(old: &[u8], new: &[u8]) -> [u32; 9] {
+    let mut mask = [0; 9];
+    for (q, (a, b)) in old[160..2800].as_chunks::<16>().0.iter().zip(new[160..2800].as_chunks::<16>().0).enumerate() {
+        if a != b {
+            mask[2 * (q % 4) + q / 128] |= 1 << ((q / 4) % 32);
+        }
+    }
+    mask[8] = u32::from(old[..160] != new[..160]) | (u32::from(old[3600..ROW] != new[3600..ROW]) << 1);
+    mask
 }
 
 pub(super) fn worth_refresh(same: usize, hidden: usize, total: usize) -> bool {
@@ -467,6 +494,7 @@ impl Previous {
         same: usize,
         hidden: &[(u32, u32)],
         old: &[u8],
+        new: &[u8],
     ) {
         // Prefer an in-place prefix over allocating a second full table.
         if self.identical && self.prefix > 0 && ids.len() <= self.limit as usize {
@@ -474,6 +502,8 @@ impl Previous {
         }
         // Only the exact prefix has non-sentinel pair ranks. Rearranging
         // the tail therefore leaves the pair and full-triple remaps valid.
+        let end = tetra(hidden.len() as u32);
+        let sparse = end.saturating_sub(self.prefix) >= SPARSE_REFRESH_MIN;
         let Ok(rows) = shared_buffer(device, hidden.len() * STRIDE) else { return };
         let mut ranks = vec![u32::MAX; old.len() / STRIDE];
         for &(id, rank) in hidden {
@@ -488,9 +518,15 @@ impl Previous {
             debug_assert!(rank < self.limit);
             row[..2800].copy_from_slice(&old[at..at + 2800]);
             row[3600..ROW].copy_from_slice(&old[at + 3600..at + ROW]);
+            if sparse {
+                let mask = refresh_mask(&old[at..at + ROW], &new[at..at + ROW]);
+                for (dst, word) in row[2800..2836].as_chunks_mut::<4>().0.iter_mut().zip(mask) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+            }
             row[HIDDEN_MASK..HIDDEN_MASK + 4].copy_from_slice(&rank.to_le_bytes());
         }
-        self.refresh = Some(Refresh { rows, end: tetra(hidden.len() as u32) });
+        self.refresh = Some(Refresh { rows, end, sparse });
     }
 }
 
@@ -582,14 +618,15 @@ impl Triples {
             return autoreleasepool(|| {
                 let cmd = checked_command(queue)?;
                 let enc = checked_encoder(cmd)?;
-                enc.set_compute_pipeline_state(&pipeline.refresh);
+                let state = if refresh.sparse { &pipeline.sparse_refresh } else { &pipeline.refresh };
+                enc.set_compute_pipeline_state(state);
                 enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
                 enc.set_buffer(1, Some(rows), 0);
                 enc.set_buffer(2, Some(ids), 0);
                 enc.set_buffer(3, Some(&self.values), 0);
                 enc.set_buffer(4, Some(&refresh.rows), 0);
                 enc.set_buffer(5, Some(&old.values), 0);
-                dispatch_builder(enc, &pipeline.refresh, end - self.ready);
+                dispatch_builder(enc, state, end - self.ready);
                 enc.end_encoding();
                 cmd.commit();
                 Ok(Build { cmd: cmd.to_owned(), end, triple: true })
@@ -1258,6 +1295,31 @@ mod tests {
             Some(pin.as_bytes()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn refresh_mask_covers_each_outer_weight_once() {
+        let old = [0u8; ROW];
+        let mut new = old;
+        assert_eq!(refresh_mask(&old, &new), [0; 9]);
+        for at in 0..ROW {
+            new[at] = 1;
+            let mask = refresh_mask(&old, &new);
+            new[at] = 0;
+            let mut expected = [0u32; 9];
+            match at {
+                0..160 => expected[8] = 1,
+                160..2800 => {
+                    // Invert the shader's q = 128 * bank + 4 * bit + group.
+                    let q = (at - 160) / 16;
+                    let (bank, local) = (q / 128, q % 128);
+                    expected[2 * (local % 4) + bank] = 1 << (local / 4);
+                }
+                2800..3600 => {}
+                _ => expected[8] = 2,
+            }
+            assert_eq!(mask, expected, "packed byte {at}");
+        }
     }
 
     #[test]

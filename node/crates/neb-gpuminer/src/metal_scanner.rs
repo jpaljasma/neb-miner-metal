@@ -1564,7 +1564,7 @@ impl Scanner for MetalScanner {
                 }
                 let mut old_triples = old.triples.as_ref().and_then(|t| t.previous(&ranks, &remap));
                 if partial && let (Some(prior), Some(ids)) = (&mut old_triples, &mut ordered_ids) {
-                    prior.prepare_refresh(&self.device, ids, same, &hidden, previous_data);
+                    prior.prepare_refresh(&self.device, ids, same, &hidden, previous_data, data);
                 }
                 self.reuse_hint = Some(PairReuse {
                     ordered_ids,
