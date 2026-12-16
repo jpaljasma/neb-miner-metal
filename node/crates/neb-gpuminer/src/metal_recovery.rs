@@ -1,0 +1,328 @@
+//! Optional Kepler recovery for dense, pair-only combined jobs.
+//! The decision and residuals belong to one immutable model and rank order.
+use super::*;
+
+const _: () = assert!(MAX_SCREEN <= 1 << 24);
+const ANCHOR: u16 = 1 << 15;
+const ORDINARY: u16 = ANCHOR | 1 << 14;
+
+pub(in crate::metal_scanner) enum Decision {
+    Unknown,
+    Off,
+    Ready(Box<Residuals>),
+}
+
+pub(in crate::metal_scanner) struct Residuals {
+    tags: Buffer,
+    masks: Buffer,
+    tails: Buffer,
+    table: Buffer,
+}
+
+impl Residuals {
+    pub(super) fn buffers(&self) -> [&Buffer; 4] {
+        [&self.tags, &self.masks, &self.tails, &self.table]
+    }
+}
+
+pub(super) struct Pipeline {
+    pub(super) scan: PairScan,
+    builder: ComputePipelineState,
+}
+
+// Estimate the added probability of exactly three live draws relative to the
+// existing 0-2 draws. The independent TESS probability cancels. Sampling is
+// for scheduling only. The shader checks every actual draw, including repeats.
+fn projected_gain(rows: usize, masks: &[u32], anchors: &[bool]) -> f64 {
+    let n = masks.len();
+    if n == 0 || n >= rows || anchors.len() != n {
+        return 0.0;
+    }
+    const TRIALS: usize = 32768;
+    let mut state = 0x9e37_79b9u32;
+    let mut draw = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        ((u64::from(state) * n as u64) >> 32) as usize
+    };
+    let mut accepted = 0;
+    for _ in 0..TRIALS {
+        let (a, b, c) = (draw(), draw(), draw());
+        if (anchors[a] || anchors[b] || anchors[c]) && masks[a] & masks[b] & masks[c] == 0 {
+            accepted += 1;
+        }
+    }
+    let odds = n as f64 / (rows - n) as f64;
+    let relative = 560.0 * odds.powi(3) / (1.0 + 16.0 * odds + 120.0 * odds * odds);
+    relative * accepted as f64 / TRIALS as f64
+}
+
+pub(super) fn select(s: &mut MetalScanner, pipeline: &mut Option<Pipeline>) -> bool {
+    let Some(c) = s.rows.as_ref().and_then(|r| r.combos.as_ref()) else { return false };
+    if c.args[0] != c.args[2] {
+        return false;
+    }
+    match c.recovery {
+        Decision::Ready(_) => return pipeline.is_some(),
+        Decision::Off => return false,
+        Decision::Unknown => {}
+    }
+    let decision = match build(s, pipeline) {
+        Ok(Some(data)) => {
+            eprintln!("Metal Kepler recovery ready");
+            Decision::Ready(Box::new(data))
+        }
+        Ok(None) => Decision::Off,
+        Err(e) => {
+            eprintln!("Metal Kepler recovery unavailable: {e}");
+            Decision::Off
+        }
+    };
+    let ready = matches!(decision, Decision::Ready(_));
+    s.rows.as_mut().unwrap().combos.as_mut().unwrap().recovery = decision;
+    ready
+}
+
+fn upload<T: Copy>(device: &Device, source: &[T]) -> Result<Buffer, String> {
+    let buffer = shared_buffer(device, size_of_val(source))?;
+    // SAFETY: newly allocated, non-aliasing buffer of the exact mapping size.
+    unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), buffer.contents().cast::<T>(), source.len()) }
+    Ok(buffer)
+}
+
+fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Residuals>, String> {
+    let rows = s.rows.as_ref().ok_or("missing Kepler model")?;
+    let c = rows.combos.as_ref().ok_or("missing Kepler pairs")?;
+    let ids = c.ranks.checked_live_ids()?;
+    let n = ids.len();
+    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=6000).contains(&n) {
+        return Ok(None);
+    }
+    let len = rows.live.len() * STRIDE;
+    if rows.buffer.length() < len as u64 || c.args[2] as usize != n * (n + 1) / 2 {
+        return Err("invalid Kepler row or pair count".into());
+    }
+    // SAFETY: prepare retired the last pair slice. Packed rows remain read-only.
+    let data = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>(), len) };
+    let mut anchors = Vec::with_capacity(n);
+    for &sample in ids {
+        if sample as usize >= rows.live.len() {
+            return Err("invalid Kepler sample".into());
+        }
+        let offset = sample as usize * STRIDE;
+        anchors.push(data[offset..offset + 2800].iter().all(|&x| x == 0));
+    }
+    // Discovery found wins above 5% anchors and ~17% more eligible tickets.
+    // Avoid even the mask scan on low-coverage models.
+    if anchors.iter().filter(|&&a| a).count() * 20 < n {
+        return Ok(None);
+    }
+    let row = |sample: u32| &data[sample as usize * STRIDE..][..ROW];
+    let masks: Vec<u32> = ids
+        .iter()
+        .map(|&sample| {
+            let r = row(sample);
+            if r[2832..3600].iter().all(|&v| v == 0) {
+                return 0;
+            }
+            r[2800..2832].iter().enumerate().fold(0, |m, (i, &v)| m | (u32::from(v != 0) << i))
+        })
+        .collect();
+    if projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
+        return Ok(None);
+    }
+
+    let mut tags = vec![0u16; rows.live.len()];
+    // Last record is the empty row, also used for singleton residuals.
+    let mut tails = vec![[0i8; 64]; n + 1];
+    for (rank, &sample) in ids.iter().enumerate() {
+        let r = row(sample);
+        tags[sample as usize] = rank as u16 | if anchors[rank] { ANCHOR } else { ORDINARY };
+        for (w, term) in tails[rank].iter_mut().enumerate() {
+            *term = (r[3600 + w / 32] as i8) * (r[3602 + w % 32] as i8);
+        }
+    }
+    let args = [c.args[2], n as u32];
+    let count = args[0] + args[1] + 1;
+    let result = Residuals {
+        tags: upload(&s.device, &tags)?,
+        masks: upload(&s.device, &masks)?,
+        tails: upload(&s.device, &tails)?,
+        table: shared_buffer(&s.device, count as usize * 32)?,
+    };
+    if pipeline.is_none() {
+        let options = Options { overlap: false, indirect: true, triples: true };
+        let (scan, builder) = PairScan::compile(s, true, true, options, false, true)?;
+        *pipeline = Some(Pipeline { scan, builder: builder.ok_or("missing residual builder")? });
+    }
+    let singles = rows.singles.as_ref().ok_or("missing singles")?;
+    let cmd = checked_command(&s.queue)?;
+    let enc = checked_encoder(cmd)?;
+    enc.set_compute_pipeline_state(&pipeline.as_ref().unwrap().builder);
+    for (i, b) in [&c.values, singles, c.ranks.ids_buffer(), &result.tails, &result.table].into_iter().enumerate() {
+        enc.set_buffer(i as u64, Some(b), 0);
+    }
+    enc.set_bytes(5, size_of_val(&args) as u64, args.as_ptr().cast());
+    enc.dispatch_thread_groups(MTLSize::new(u64::from(count.div_ceil(128)), 1, 1), MTLSize::new(128, 1, 1));
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+    if cmd.status() != MTLCommandBufferStatus::Completed {
+        return Err("residual dispatch failed".into());
+    }
+    Ok(Some(result))
+}
+
+// Independent selector for the audit. Read the original packed samples,
+// without using GPU tags, ranks, masks or the estimated probability.
+pub(super) fn recoverable(s: &MetalScanner, key: &[u8; 32]) -> bool {
+    let rows = s.rows.as_ref().unwrap();
+    let mut count = 0;
+    let mut anchor = false;
+    let mut common = u32::MAX;
+    for sample in slot_indices(key, 0, s.dataset.n()) {
+        if !rows.live[sample as usize] {
+            continue;
+        }
+        count += 1;
+        if count > 3 {
+            return false;
+        }
+        let offset = sample as usize * STRIDE;
+        // SAFETY: checked by build before the immutable cache became ready.
+        let r = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>().add(offset), ROW) };
+        anchor |= r[..2800].iter().all(|&v| v == 0);
+        if r[2832..3600].iter().all(|&v| v == 0) {
+            common = 0;
+        } else {
+            for (o, &v) in r[2800..2832].iter().enumerate() {
+                if v == 0 {
+                    common &= !(1 << o);
+                }
+            }
+        }
+    }
+    count == 3 && anchor && common == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn projection_counts_repeats_and_checks_shared_outputs() {
+        let full = projected_gain(10, &[0; 4], &[true; 4]);
+        let p = 0.4f64;
+        let expected = 560.0 * p.powi(3) * (1.0 - p).powi(13) / eligibility(4, 10, 10);
+        assert!((full - expected).abs() < 1e-12);
+        assert_eq!(projected_gain(10, &[4; 4], &[true; 4]), 0.);
+        assert_eq!(projected_gain(10, &[0; 4], &[false; 4]), 0.);
+        assert_eq!(projected_gain(10, &[], &[]), 0.);
+    }
+    #[test]
+    #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
+    fn adaptive_recovery_matches_cpu_after_turnover() -> Result<(), String> {
+        use neb_pow::shares::combined_ticket;
+        let ds = super::super::tests::public_data();
+        let mut a = MetalScanner::for_slot(ds[0].clone(), 0)?;
+        let mut b = MetalScanner::for_slot(ds[1].clone(), 1)?;
+        let mut slots = [&mut a, &mut b];
+        for s in slots.iter_mut() {
+            s.enable_screen();
+            s.set_combined_mode(true)?;
+        }
+        let mut miner =
+            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..Default::default() };
+        let rpc = include_bytes!(
+            "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-0.weights"
+        );
+        let hf =
+            include_bytes!("../../../../pow/bench/results/2026-12-04-combined-finish/fixtures/hf-15899/slot-0.weights");
+        let trained = include_bytes!("../../../../pow/bench/results/2026-11-28-m1-max/fixtures/kepler-C.weights");
+        let tess = Model::from_packed(
+            Arch::Kep1,
+            include_bytes!(
+                "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-1.weights"
+            ),
+        )?;
+        let table1 = Table::build(&tess, &*ds[1], 4, vec![])?;
+        slots[1].set_weights(&tess)?;
+        for (weights, active) in [(trained, false), (rpc, true), (hf, true), (trained, false)] {
+            let model = Model::from_packed(Arch::Kep1, weights)?;
+            slots[0].set_weights(&model)?;
+            let table0 = Table::build(&model, &*ds[0], 4, vec![])?;
+            for _ in 0..32 {
+                miner.prepare(&mut slots)?;
+                let c = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap();
+                if c.args[0] == c.args[2] {
+                    break;
+                }
+                assert!(!miner.use_recovery);
+            }
+            assert_eq!(miner.use_recovery, active);
+            let base = miner.scan.as_mut().unwrap();
+            assert_eq!(base.output.counts.length(), 12);
+            assert_eq!(base.pending.length(), 40 * u64::from(SURVIVORS));
+            let mut h = [0x62u8; 80];
+            let start = u32::MAX - 65538;
+            let mut expected = Vec::new();
+            let mut extra = None;
+            let mut below = Vec::new();
+            let mut scratch = vec![];
+            let t = slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap().ranks.view();
+            let k = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().ranks.view();
+            let target = [127; 32];
+            for nonce in start..=u32::MAX {
+                h[76..].copy_from_slice(&nonce.to_le_bytes());
+                let key = *blake3::hash(&h).as_bytes();
+                let live = |slot: usize, ranks: &metal_screen::RankView<'_>| {
+                    slot_indices(&key, slot, ds[slot].n())
+                        .into_iter()
+                        .filter(|&i| ranks.get(i as usize) != u32::MAX)
+                        .count()
+                };
+                if live(1, &t) > 2 {
+                    continue;
+                }
+                let count = live(0, &k);
+                if count > 2 && !(active && recoverable(slots[0], &key)) {
+                    continue;
+                }
+                let digests =
+                    [table0.eval_slot(&key, 0, &mut scratch).digest, table1.eval_slot(&key, 1, &mut scratch).digest];
+                let ticket = combined_ticket(&digests, &key);
+                if count == 3 {
+                    extra = Some((nonce, ticket));
+                }
+                if ticket.iter().rev().cmp(target.iter().rev()).is_le() {
+                    below.push(nonce);
+                }
+                expected.push(nonce);
+            }
+            let total = expected.len() as u32;
+            if active {
+                let (nonce, mut bound) = extra.ok_or("no recovery witness")?;
+                let scan = &mut miner.recovery.as_mut().unwrap().scan;
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &bound)?, (vec![nonce], 1));
+                for b in &mut bound {
+                    *b = b.wrapping_sub(1);
+                    if *b != 255 {
+                        break;
+                    }
+                }
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &bound)?, (vec![], 1));
+                // Force overflow in the split queues and check ordered replay.
+                let small = shared_buffer(&slots[0].device, 80 * 128)?;
+                let full = std::mem::replace(&mut scan.pending, small);
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, start, 65539, &[255; 32])?, (expected, total));
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, start, 65539, &target)?, (below, total));
+                scan.pending = full;
+            } else {
+                assert!(matches!(slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery, Decision::Off));
+                assert_eq!(base.run(&mut slots, &h, start, 65539, &[255; 32])?, (expected, total));
+                assert_eq!(base.run(&mut slots, &h, start, 65539, &target)?, (below, total));
+            }
+        }
+        Ok(())
+    }
+}

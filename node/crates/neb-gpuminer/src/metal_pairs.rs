@@ -4,6 +4,10 @@ use super::*;
 use metal_combined::{checked_command, checked_encoder};
 use metal_screen::RankLayout;
 
+#[path = "metal_recovery.rs"]
+mod recovery;
+pub(super) use recovery::Decision;
+
 pub const CAP: u32 = 1 << 22;
 const MAX_SCREEN: u32 = 4 * CAP;
 const SURVIVORS: u32 = CAP / 2;
@@ -43,8 +47,8 @@ struct Output {
 }
 
 impl Output {
-    fn new(device: &Device, records: usize) -> Result<Self, String> {
-        Ok(Self { counts: shared_buffer(device, 12)?, hits: shared_buffer(device, records * 4)? })
+    fn new(device: &Device, records: usize, counters: usize) -> Result<Self, String> {
+        Ok(Self { counts: shared_buffer(device, counters * 4)?, hits: shared_buffer(device, records * 4)? })
     }
 }
 
@@ -77,13 +81,25 @@ impl PairScan {
         options: Options,
         can_triple: bool,
     ) -> Result<Self, String> {
+        Self::compile(s, split, early, options, can_triple, false).map(|(scan, _)| scan)
+    }
+
+    fn compile(
+        s: &MetalScanner,
+        split: bool,
+        early: bool,
+        options: Options,
+        can_triple: bool,
+        recover: bool,
+    ) -> Result<(Self, Option<ComputePipelineState>), String> {
+        debug_assert!(!recover || (options.triples && options.indirect && !can_triple));
         // The dedicated scanner still uses narrow ranks and cached pair builds
         // when this model exceeds the TESS triple limit.
         let dedicated = options.triples;
         debug_assert!(!dedicated || split);
         debug_assert!(!can_triple || dedicated);
         let device = &s.device;
-        let source = [
+        let mut source = [
             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
             &format!("#define DEDICATED {}\n", dedicated as u8)[..],
@@ -94,19 +110,33 @@ impl PairScan {
             if options.triples { include_str!("../../../../pow/gpu/tess_triples.metal") } else { "" },
         ]
         .join("\n");
+        if recover {
+            source.push('\n');
+            source.push_str(include_str!("../../../../pow/gpu/kepler_recovery.metal"));
+        }
         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
-        let function = library.get_function("combined_pairs", None)?;
+        let residual = if recover {
+            let f = library.get_function("build_residual", None)?;
+            let builder = device.new_compute_pipeline_state_with_function(&f)?;
+            if builder.max_total_threads_per_threadgroup() < 128 {
+                return Err("unsupported residual builder width".into());
+            }
+            Some(builder)
+        } else {
+            None
+        };
+        let function = library.get_function(if recover { "finish_recovery" } else { "combined_pairs" }, None)?;
         let pipeline = device.new_compute_pipeline_state_with_function(&function)?;
         if pipeline.thread_execution_width() != 32 || pipeline.max_total_threads_per_threadgroup() < 128 {
             return Err("incompatible pair kernel width".into());
         }
         let groups = if options.indirect && split {
-            let f = library.get_function("survivor_groups", None)?;
+            let f = library.get_function(if recover { "recovery_groups" } else { "survivor_groups" }, None)?;
             Some((device.new_compute_pipeline_state_with_function(&f)?, shared_buffer(device, 12)?))
         } else {
             None
         };
-        let triple_builder = if options.triples {
+        let triple_builder = if options.triples && !recover {
             let builder = |name| {
                 let f = library.get_function(name, None)?;
                 let state = device.new_compute_pipeline_state_with_function(&f)?;
@@ -132,7 +162,7 @@ impl PairScan {
             None
         };
         let first = if dedicated {
-            let f = library.get_function("screen_kepler", None)?;
+            let f = library.get_function(if recover { "screen_recovery" } else { "screen_kepler" }, None)?;
             let p = device.new_compute_pipeline_state_with_function(&f)?;
             if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 128 {
                 return Err("unsupported Kepler screen".into());
@@ -141,27 +171,40 @@ impl PairScan {
         } else {
             None
         };
+        let counters = if recover { 4 } else { 3 };
         let records = if dedicated { SURVIVORS } else { CAP } as usize;
-        Ok(Self {
-            header_cache: None,
-            first,
-            can_triple,
-            layout: if dedicated { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
-            groups,
-            triple_builder,
-            pipeline,
-            output: Output::new(device, records)?,
-            next: dedicated.then(|| Output::new(device, records)).transpose()?,
-            pending: shared_buffer(device, if split { records * 40 } else { 40 })?,
-            split,
-        })
+        Ok((
+            Self {
+                header_cache: None,
+                first,
+                can_triple,
+                layout: if dedicated { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
+                groups,
+                triple_builder,
+                pipeline,
+                output: Output::new(device, records, counters)?,
+                next: dedicated.then(|| Output::new(device, records, counters)).transpose()?,
+                pending: shared_buffer(
+                    device,
+                    if recover {
+                        records * 80
+                    } else if split {
+                        records * 40
+                    } else {
+                        40
+                    },
+                )?,
+                split,
+            },
+            residual,
+        ))
     }
 
     fn output(&self, second: bool) -> Result<&Output, String> {
         if second { self.next.as_ref().ok_or_else(|| "missing second output".into()) } else { Ok(&self.output) }
     }
 
-    fn submit(
+    fn submit<const RECOVER: bool>(
         &mut self,
         slots: &mut [&mut MetalScanner; 2],
         header: &[u8; 80],
@@ -189,7 +232,7 @@ impl PairScan {
         }
         let out = self.output(second)?;
         args[..41].copy_from_slice(&self.header_cache.as_ref().unwrap().1);
-        args[43] = (self.pending.length() / 40) as u32;
+        args[43] = (self.pending.length() / if RECOVER { 80 } else { 40 }) as u32;
         args[11] = start;
         args[41] = count;
         for (word, b) in args[16..24].iter_mut().zip(target.as_chunks::<4>().0) {
@@ -198,9 +241,9 @@ impl PairScan {
         let queue = slots[0].queue.clone();
         autoreleasepool(|| -> Result<_, String> {
             // SAFETY: the previous submission completed and no GPU command can
-            // access these three shared counters before commit.
+            // access these shared counters before commit.
             unsafe {
-                out.counts.contents().cast::<u32>().write_bytes(0, 3);
+                out.counts.contents().cast::<u32>().write_bytes(0, if RECOVER { 4 } else { 3 });
             }
             let cmd = checked_command(&queue)?;
             for pass in 0..=u32::from(self.split) {
@@ -237,6 +280,13 @@ impl PairScan {
                         enc.set_buffer((1 + i * 4 + j) as u64, Some(b), 0);
                     }
                 }
+                if RECOVER {
+                    let cache = &slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery;
+                    let Decision::Ready(table) = cache else { return Err("missing Kepler residuals".into()) };
+                    for (i, b) in table.buffers().into_iter().enumerate() {
+                        enc.set_buffer(13 + i as u64, Some(b), 0);
+                    }
+                }
                 args[40] = pass;
                 enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
                 enc.set_buffer(9, Some(&out.counts), 0);
@@ -260,7 +310,7 @@ impl PairScan {
         })
     }
 
-    fn collect(&self, task: Submitted) -> Result<Option<(Vec<u32>, u32)>, String> {
+    fn collect<const RECOVER: bool>(&self, task: Submitted) -> Result<Option<(Vec<u32>, u32)>, String> {
         let Submitted { ref cmd, start, count, second } = task;
         let out = self.output(second)?;
         cmd.wait_until_completed();
@@ -269,11 +319,18 @@ impl PairScan {
         }
         // SAFETY: after the wait both buffers are CPU-owned. Validate the
         // number of reported nonces against the allocation before reading.
-        let [done, n, pending] = unsafe { out.counts.contents().cast::<[u32; 3]>().read() };
+        let [done, n, pending] = if RECOVER {
+            // SAFETY: the recovery dispatch has completed and initialized all four counters.
+            let [done, n, ordinary, extra] = unsafe { out.counts.contents().cast::<[u32; 4]>().read() };
+            [done, n, ordinary.checked_add(extra).ok_or("bad survivor total")?]
+        } else {
+            // SAFETY: the ordinary dispatch has completed and initialized three counters.
+            unsafe { out.counts.contents().cast::<[u32; 3]>().read() }
+        };
         if done > count || n > done || pending > count || (self.split && done > pending) {
             return Err("bad combined pair counters".into());
         }
-        if self.first.is_some() && pending > (self.pending.length() / 40) as u32 {
+        if self.first.is_some() && pending > (self.pending.length() / if RECOVER { 80 } else { 40 }) as u32 {
             return Ok(None);
         }
         if u64::from(n) * 4 > out.hits.length() {
@@ -296,15 +353,26 @@ impl PairScan {
         count: u32,
         target: &[u8; 32],
     ) -> Result<(Vec<u32>, u32), String> {
-        let task = self.submit(slots, header, start, count, false, target)?;
-        if let Some(batch) = self.collect(task)? {
+        self.run_path::<false>(slots, header, start, count, target)
+    }
+
+    fn run_path<const RECOVER: bool>(
+        &mut self,
+        slots: &mut [&mut MetalScanner; 2],
+        header: &[u8; 80],
+        start: u32,
+        count: u32,
+        target: &[u8; 32],
+    ) -> Result<(Vec<u32>, u32), String> {
+        let task = self.submit::<RECOVER>(slots, header, start, count, false, target)?;
+        if let Some(batch) = self.collect::<RECOVER>(task)? {
             return Ok(batch);
         }
         // No results from the overflowing pass were published. Replay its
         // immutable halves in nonce order. A full buffer always fits one nonce.
         let left = count / 2;
-        let (mut hits, done) = self.run(slots, header, start, left, target)?;
-        let (tail, more) = self.run(slots, header, start + left, count - left, target)?;
+        let (mut hits, done) = self.run_path::<RECOVER>(slots, header, start, left, target)?;
+        let (tail, more) = self.run_path::<RECOVER>(slots, header, start + left, count - left, target)?;
         hits.extend(tail);
         Ok((hits, done + more))
     }
@@ -764,6 +832,8 @@ pub(crate) enum Plan {
 #[derive(Default)]
 pub(crate) struct PairMiner {
     scan: Option<PairScan>,
+    recovery: Option<recovery::Pipeline>,
+    use_recovery: bool,
     queues: [Option<CommandQueue>; 2],
     options: Options,
     disabled: bool,
@@ -921,6 +991,15 @@ impl PairMiner {
         if available < 0.004 {
             return Ok(self.options.triples.then_some(Plan::Building));
         }
+        let recover = settled
+            && self.options.triples
+            && self.options.indirect
+            && !can_triple
+            && recovery::select(slots[0], &mut self.recovery);
+        if recover != self.use_recovery {
+            self.audited = false;
+            self.use_recovery = recover;
+        }
         let size = if self.options.triples { screen_size(kepler, settled) } else { CAP };
         self.chunk = size;
         // Reserve at most one audit interval on immutable tables. Keep the
@@ -950,6 +1029,22 @@ impl PairMiner {
         header: &[u8; 80],
         range: (u32, u32),
         target: &[u8; 32],
+        reference: impl FnMut(u32) -> [u8; 32],
+        publish: impl FnMut(u32, u32, &[(u32, [u8; 32])]) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        if self.use_recovery {
+            self.mine_path::<true>(slots, header, range, target, reference, publish)
+        } else {
+            self.mine_path::<false>(slots, header, range, target, reference, publish)
+        }
+    }
+
+    fn mine_path<const RECOVER: bool>(
+        &mut self,
+        slots: &mut [&mut MetalScanner; 2],
+        header: &[u8; 80],
+        range: (u32, u32),
+        target: &[u8; 32],
         mut reference: impl FnMut(u32) -> [u8; 32],
         mut publish: impl FnMut(u32, u32, &[(u32, [u8; 32])]) -> Result<bool, String>,
     ) -> Result<(), String> {
@@ -957,19 +1052,23 @@ impl PairMiner {
         if self.chunk == 0 || count == 0 || u64::from(start) + u64::from(count) > 1 << 32 {
             return Err("invalid combined scan window".into());
         }
-        let scan = self.scan.as_mut().ok_or("combined screen not ready")?;
+        let scan = if RECOVER { self.recovery.as_mut().map(|r| &mut r.scan) } else { self.scan.as_mut() }
+            .ok_or("combined screen not ready")?;
         let period = crate::AUDIT_BATCHES * u64::from(CAP);
         if !self.audited || self.screened_since_audit + u64::from(count) > period {
             self.screened_since_audit = 0;
             // Select the audit nonce independently using the CPU's ChaCha8 and
             // the ready prefix of each table. Exercise both target boundaries.
             let mut h = *header;
-            let nonce = (0..4096)
+            let nonce = (0..if RECOVER { 16384 } else { 4096 })
                 .map(|i| start.wrapping_add(i))
                 .find(|n| {
                     h[76..].copy_from_slice(&n.to_le_bytes());
                     let key = *blake3::hash(&h).as_bytes();
                     slots.iter().enumerate().all(|(i, s)| {
+                        if RECOVER && i == 0 {
+                            return recovery::recoverable(s, &key);
+                        }
                         let c = s.rows.as_ref().unwrap().combos.as_ref().unwrap();
                         let ranks = c.ranks.view();
                         let live = slot_indices(&key, i, s.dataset.n()).into_iter().map(|r| ranks.get(r as usize));
@@ -978,7 +1077,7 @@ impl PairMiner {
                 })
                 .ok_or("no eligible audit nonce")?;
             let mut bound = reference(nonce);
-            if scan.run(slots, header, nonce, 1, &bound)? != (vec![nonce], 1) {
+            if scan.run_path::<RECOVER>(slots, header, nonce, 1, &bound)? != (vec![nonce], 1) {
                 return Err("combined pair equality probe failed".into());
             }
             if bound != [0; 32] {
@@ -988,7 +1087,7 @@ impl PairMiner {
                         break;
                     }
                 }
-                if scan.run(slots, header, nonce, 1, &bound)? != (vec![], 1) {
+                if scan.run_path::<RECOVER>(slots, header, nonce, 1, &bound)? != (vec![], 1) {
                     return Err("combined pair lower probe failed".into());
                 }
             }
@@ -1005,30 +1104,37 @@ impl PairMiner {
             publish(len, done, &verified)
         };
         if count <= self.chunk {
-            complete(count, scan.run(slots, header, start, count, target)?)?;
+            complete(count, scan.run_path::<RECOVER>(slots, header, start, count, target)?)?;
             return Ok(());
         }
         // Keep one dispatch ahead of the CPU. The same Metal queue orders
         // writes to shared scratch. Only counters and hits need two copies.
         let mut offset = 0;
         let mut second = false;
-        let mut task = scan.submit(slots, header, start, self.chunk, second, target)?;
+        let mut task = scan.submit::<RECOVER>(slots, header, start, self.chunk, second, target)?;
         loop {
             let len = (count - offset).min(self.chunk);
             let end = offset + len;
             let next = if end < count {
-                Some(scan.submit(slots, header, start + end, (count - end).min(self.chunk), !second, target)?)
+                Some(scan.submit::<RECOVER>(
+                    slots,
+                    header,
+                    start + end,
+                    (count - end).min(self.chunk),
+                    !second,
+                    target,
+                )?)
             } else {
                 None
             };
-            let batch = scan.collect(task)?;
+            let batch = scan.collect::<RECOVER>(task)?;
             let Some(batch) = batch else {
                 // Discard the speculative dispatch before reusing either
                 // output. Only replay the suffix that has not been published.
                 drop(next);
                 while offset < count {
                     let n = self.chunk.min(count - offset);
-                    if !complete(n, scan.run(slots, header, start + offset, n, target)?)? {
+                    if !complete(n, scan.run_path::<RECOVER>(slots, header, start + offset, n, target)?)? {
                         break;
                     }
                     offset += n;
@@ -1144,7 +1250,7 @@ mod tests {
     }
 
     const TESS: &[u8] = include_bytes!("../../../../pow/bench/results/2026-12-13-combined-pairs/recent/slot-1.bin");
-    fn public_data() -> Vec<SharedDataset> {
+    pub(super) fn public_data() -> Vec<SharedDataset> {
         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
         neb_pow::shares::load_datasets(
             std::path::Path::new(&std::env::var("NEB_MAINNET_DATASET").unwrap()),

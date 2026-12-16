@@ -24,7 +24,7 @@
 ## Qualification
 
 1. Pin the baseline revision and release binary. Use matched jobs, separate discovery from confirmation, and rotate run order. Keep the GPU exclusive during timing. Report geometric mean throughput separately from dashboard peaks. A shorter loop or a smaller buffer alone does not establish a cycle count.
-2. Follow the [paired replay](pow/bench/results/2026-12-13-vector-conv/README.md). The current gate requires the lower end of the two-sided 95% paired log-ratio interval to exceed +0.5% on **each** holdout. Keep all completed pairs. Record actual Sky activity and distinguish synthetic work from live throughput.
+2. Follow the [paired replay](pow/bench/results/2026-12-13-vector-conv/README.md). The lower end of the two-sided 95% paired log-ratio interval must exceed +0.5% on **each** performance holdout, with a +0.25% threshold for adaptive Kepler eligibility recovery. Keep all completed pairs. Record actual Sky activity and distinguish synthetic work from live throughput.
 3. Compare both slots with `metal_factorial` using `exhaustive-dense SLOT 4 6 2147483648` on all three fixtures. Check byte parity, CPU spot checks, partial batches ending at the maximum nonce and exact ordered worker results. Run the release library, `combined_worker` and `metal_combined` tests plus the ignored device tests with `NEB_MAINNET_DATASET` set. Serialize device tests.
 4. Archive the source revision, replay commands, raw offline measurements, confidence intervals and rejected variants. Report threadgroup storage separately from total memory and distinguish measured throughput from hardware counters.
 
@@ -33,6 +33,7 @@
 - Compare like workloads. The single-slot figures predate activation at 30,420. The combined worker needs both digests for each counted ticket. Use completed tickets and wall time, including initial setup, model changes and extranonce rolls. Keep screened nonces separate.
 - [Paired lookup replay](pow/bench/results/2026-12-13-combined-pairs/README.md) uses a Kepler pass followed by a TESS pass over packed survivors. [Warp-aggregated filtering](https://developer.nvidia.com/blog/cuda-pro-tip-optimized-filtering-warp-aggregated-atomics/) maps to one allocation per nonempty SIMD group with a prefix sum. Count repeated row draws, bound every read by the ready prefix, and keep equality and predecessor probes. Verify every submitted share on CPU.
 - An unchanged model can retain its table across headers. Changed models can share pair entries only if both packed rows match exactly. Before expanding to triples, compare the extra completed tickets with construction cost and the number of headers the table survives. Use the [example](node/crates/neb-gpuminer/examples/combined_pairs.rs) on both ordinary and end-of-range nonces.
+- [Adaptive Kepler recovery](pow/bench/results/2026-12-15-adaptive-recovery/README.md) uses the estimated gain in eligible tickets to decide whether to build a residual table. Keep the original shader on the ordinary path. For each recovered triple, require a zero-convolution row and an empty intersection of the hidden masks. Recompute the final layer, audit a recovered ticket against the CPU and replay both queues on overflow. Check unchanged paths with ordered full headers and measure enabled paths with fresh paired jobs.
 
 ### Applying the lookup strategy to another miner
 
