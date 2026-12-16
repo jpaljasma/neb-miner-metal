@@ -8,7 +8,10 @@ from metal_pool_endpoints import STRATEGIES, pool_endpoints
 from suprnova_stats import official_pool
 
 
-def configured_pools(explicit, strategy, pool_file):
+DEFAULT_POOL = "stratum+tcp://neb.suprnova.cc:7804"
+
+
+def configured_pools(explicit, strategy, pool_file, *, strategy_explicit=False):
     if strategy not in STRATEGIES:
         raise ValueError(f"Pool strategy must be one of {', '.join(STRATEGIES)}.")
     if explicit:
@@ -17,9 +20,16 @@ def configured_pools(explicit, strategy, pool_file):
         lines = tuple(line.strip() for line in pool_file.read_text().splitlines() if line.strip())
     except FileNotFoundError:
         lines = ()
-    if len(lines) == 1 and official_pool(lines[0]):
-        return pool_endpoints(template=lines[0]), pool_endpoints(lines)[0]
-    return pool_endpoints(lines), "-"
+    if lines and (len(lines) > 1 or not official_pool(lines[0])):
+        return pool_endpoints(lines), "-"
+
+    # A single official URL selects a transport and port. Keep TLS, SOLO
+    # and nonstandard difficulty templates on their own port.
+    template = lines[0] if lines else DEFAULT_POOL
+    candidates = pool_endpoints(template=template)
+    if not strategy_explicit and DEFAULT_POOL in candidates:
+        candidates = (DEFAULT_POOL,)
+    return candidates, pool_endpoints(lines)[0] if lines else "-"
 
 
 def legacy_pool(command):
@@ -61,9 +71,10 @@ def running_pools(log, command, strategy, strategy_explicit, legacy, configured,
 if __name__ == "__main__":
     action, *values = sys.argv[1:]
     try:
-        if action == "configure":
+        if action in ("configure", "configure-regional"):
             strategy, *explicit = values
-            endpoints, old_pool = configured_pools(explicit, strategy, Path(".neb-pool-url"))
+            endpoints, old_pool = configured_pools(explicit, strategy, Path(".neb-pool-url"),
+                                                    strategy_explicit=action == "configure-regional")
             print(old_pool, *endpoints, sep="\n")
         elif action == "running":
             log, command, strategy, strategy_explicit, old_pool, worker, trace, *requested = values

@@ -26,13 +26,13 @@ To [report a benchmark](https://github.com/jpaljasma/neb-miner-metal/issues/new)
 
 ## Pool settings
 
-Save your NEB payout address in `.neb-payout-address` in the repository root. The Python 3 launcher defaults to Suprnova’s eight PPLNS regions on TCP port 7804. It probes the candidates when connecting. Add `--pool-strategy LowestStratumLatency` to keep checking regions during mining. [Suprnova pool setup](https://neb.suprnova.cc/StartMining.html)
+Save your NEB payout address in `.neb-payout-address` in the repository root. The launcher connects to `neb.suprnova.cc:7804` by default (TCP, PPLNS). Pass `--pool-strategy LowestStratumLatency` to compare all eight regions and keep checking them during mining. [Suprnova pool setup](https://neb.suprnova.cc/StartMining.html)
 
 Follow the [launch instructions](../README.md#mine-with-suprnova) to start the worker and dashboard in separate Terminal windows. Stop any worker in another checkout before starting a new session.
 
 Pass `--pool URL` once to pin a region. Repeat it to list candidates in tie-break order. To save the list, put one URL per line in `.neb-pool-url`. Git ignores this file.
 
-A single official URL **in the file** enables all regions on that transport and port. Several URLs restrict selection to those servers. Use one transport and one payout mode per list.
+A single official URL **in the file** sets the transport and port. TCP port 7804 uses the default host unless you pass `--pool-strategy`. Other official ports retain regional selection. Several URLs restrict selection to those servers. Use one transport and one payout mode per list.
 
 | Payout mode | TCP | TLS |
 | --- | ---: | ---: |

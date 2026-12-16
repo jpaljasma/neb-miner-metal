@@ -93,14 +93,36 @@ class Launcher(unittest.TestCase):
         self.assertEqual(worker[worker.index("--pool-strategy")+1], strategy)
         return dashboard
 
-    def test_missing_file_launches_all_official_endpoints(self):
+    def test_missing_file_pins_default_pplns_endpoint(self):
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
-        dashboard = self.assert_worker_pools([f"stratum+tcp://{host}:7804" for host in SUPRNOVA_HOSTS],
-                                             "LowestTCPLatency")
+        dashboard = self.assert_worker_pools([EU], "LowestTCPLatency")
         self.assertIn("--suprnova-stats", dashboard)
         self.assertNotIn("--trace-tess-shares", self.terminals()[0])
         self.assertNotIn("NEB_COMBINED_PAIRS=1", self.terminals()[0])
+
+    def test_single_pplns_template_uses_default_host_with_triples(self):
+        self.pool_file.write_text(f"{US}\n")
+        result = self.launch("--combined-triples", "--sky-threads", "4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_worker_pools([EU], "LowestTCPLatency")
+
+    def test_explicit_strategy_restores_regional_selection(self):
+        result = self.launch("--pool-strategy", "LowestTCPLatency")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_worker_pools([f"stratum+tcp://{host}:7804" for host in SUPRNOVA_HOSTS], "LowestTCPLatency")
+
+    def test_explicit_strategy_expands_saved_template(self):
+        self.pool_file.write_text(f"{EU}\n")
+        result = self.launch("--pool-strategy", "LowestStratumLatency")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_worker_pools([f"stratum+tcp://{host}:7804" for host in SUPRNOVA_HOSTS], "LowestStratumLatency")
+
+    def test_default_does_not_change_saved_tls_or_solo(self):
+        self.pool_file.write_text("stratum+ssl://neb.suprnova.cc:7807\n")
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_worker_pools([f"stratum+ssl://{host}:7807" for host in SUPRNOVA_HOSTS], "LowestTCPLatency")
 
     def test_combined_pairs_are_opt_in_and_reach_only_the_worker(self):
         result = self.launch("--combined-pairs", "--sky", "http://localhost", "--sky-threads", "4")
