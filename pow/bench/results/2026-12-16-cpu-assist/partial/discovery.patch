@@ -1,0 +1,341 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -36,6 +36,8 @@
+     output: Output,
+     next: Option<Output>,
+     pending: Buffer,
++    prefix: u32,
++    assist: Option<[Buffer;2]>,
+     split: bool,
+     groups: Option<(ComputePipelineState, Buffer)>,
+     triple_builder: Option<TripleBuilder>,
+@@ -99,7 +101,9 @@
+         debug_assert!(!dedicated || split);
+         debug_assert!(!can_triple || dedicated);
+         let device = &s.device;
++        let partial=PARTIAL.load(std::sync::atomic::Ordering::Relaxed);
+         let mut source = [
++            &format!("#define PARTIAL {}\n", partial as u8)[..],
+             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
+             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
+             &format!("#define DEDICATED {}\n", dedicated as u8)[..],
+@@ -182,6 +186,8 @@
+         let records = if dedicated { SURVIVORS } else { CAP } as usize;
+         Ok((
+             Self {
++                prefix:0,
++                assist:if partial{Some([shared_buffer(device, 98304*40)?,shared_buffer(device, 98304*40)?])}else{None},
+                 header_cache: None,
+                 first,
+                 can_triple,
+@@ -231,7 +237,7 @@
+             return Err("incompatible combined pair dataset or adapter".into());
+         }
+         let prefix: &[u8; 76] = header[..76].try_into().unwrap();
+-        let mut args = [0u32; 44];
++        let mut args = [0u32; 45]; args[44]=self.prefix;
+         if self.header_cache.as_ref().is_none_or(|(key, _)| key != prefix) {
+             let mut prepared = [0; 41];
+             metal_screen::prepare_header(&mut prepared, prefix, true);
+@@ -293,6 +299,9 @@
+                     for (i, b) in table.buffers().into_iter().enumerate() {
+                         enc.set_buffer(13 + i as u64, Some(b), 0);
+                     }
++                }
++                if pass==0 && let Some(buffers)=&self.assist {
++                    enc.set_buffer(13,Some(&buffers[second as usize]),0);
+                 }
+                 args[40] = pass;
+                 enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
+@@ -1984,3 +1993,140 @@
+         Ok(())
+     }
+ }
++
++struct View<'a> {
++    ranks: &'a [u16],
++    ids: &'a [u32],
++    single: &'a [u8],
++    pairs: &'a [u8],
++    triples: &'a [u8],
++}
++impl View<'_> {
++    fn digest(&self, sum: u32, hi: u32, lo: u32) -> [u8; 32] {
++        let (b, off) = if sum < 65536 {
++            let id = if sum == 0 { 0 } else { 1 + self.ids[(hi - 32768) as usize] };
++            (self.single, (9 * id + 1) as usize * 4)
++        } else if sum < 98304 {
++            let h = hi - 32768;
++            (self.pairs, (h * (h + 1) / 2 + sum - hi - 32768) as usize * 32)
++        } else {
++            let h = hi - 32768;
++            let mid = sum - hi - lo - 32768;
++            (self.triples, (tetra(h) + mid * (mid + 1) / 2 + lo - 32768) as usize * 32)
++        };
++        b[off..off + 32].try_into().unwrap()
++    }
++}
++static PARTIAL: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
++#[repr(C)]
++struct PendingItem { key:[u8;32],nonce:u32,index:u32 }
++const _:()=assert!(std::mem::size_of::<PendingItem>()==40);
++fn shared_bytes(b:&Buffer)->&[u8]{
++    // SAFETY: callers only pass complete immutable tables.
++    unsafe{std::slice::from_raw_parts(b.contents().cast::<u8>(),b.length() as usize)}
++}
++fn view(slot:&MetalScanner)->View<'_>{
++    let rows=slot.rows.as_ref().unwrap();
++    let c=rows.combos.as_ref().unwrap();
++    let ranks=match c.ranks.view(){metal_screen::RankView::Tagged16(r)=>r,_=>&[]};
++    View{ranks,ids:c.ranks.live_ids(),single:shared_bytes(rows.singles.as_ref().unwrap()),pairs:shared_bytes(&c.values),triples:c.triples.as_ref().map_or(&[],|t|shared_bytes(&t.values))}
++}
++fn finish(items:&[PendingItem],tables:&[View<'_>;2],target:&[u8;32],hits:&mut Vec<u32>)->u32{
++ let mut done=0;
++ for item in items{
++    let mut sum=0;let mut hi=0;let mut lo=u32::MAX;
++    for row in slot_indices(&item.key,1,tables[1].ranks.len() as u32){
++        let x=tables[1].ranks[row as usize] as u32;
++        sum+=x; hi=hi.max(x); if x!=0{lo=lo.min(x);}
++    }
++    if sum>=131072 {continue;}
++    let mut data=[0;96];
++    let id=item.index;
++    let (bytes,offset)=if id>>31==1 {(tables[0].single,((id^(1<<31))*9+1) as usize*4)}else{(tables[0].pairs,id as usize*32)};
++    data[..32].copy_from_slice(&bytes[offset..offset+32]);
++    data[32..64].copy_from_slice(&tables[1].digest(sum,hi,lo));
++    data[64..].copy_from_slice(&item.key);
++    if blake3::hash(&data).as_bytes().iter().rev().cmp(target.iter().rev()).is_le(){hits.push(item.nonce);}
++    done+=1;
++ }
++ done
++}
++pub fn trial(slots:&mut [&mut MetalScanner;2],mut reference:impl FnMut([u8;80])->[u8;32],arms:Vec<u32>, blocks:u8, reps:u32)->Result<(),String>{
++ let mut miner=PairMiner::experiment();
++ for _step in 0..1000{
++  miner.prepare(slots)?;
++  let mut settled=true;
++  for slot in slots.iter(){
++   let c=slot.rows.as_ref().unwrap().combos.as_ref().unwrap();
++   if let Some(b)=&c.builder {b.cmd.wait_until_completed();}
++   settled &= c.args[0]==c.args[2] && c.triples.as_ref().is_none_or(|t| t.ready==tetra(t.limit));
++  }
++  if settled {break;} assert!(_step<999);
++ }
++
++ assert!(miner.scan.as_ref().unwrap().can_triple);
++
++ let count=miner.chunk;
++ let mut target=[255;32];target[30..].fill(0);target[29]=15;
++ let mut base=miner.scan.take().unwrap();
++ PARTIAL.store(true,std::sync::atomic::Ordering::Relaxed);
++ let mut alt=PairScan::configured(slots[0],true,true,miner.options,true)?;
++ let mut scratch=vec![Vec::with_capacity(8);8];
++ for block in 0..=blocks{
++  let mut h=[block;80];
++  h[0..32].copy_from_slice(blake3::hash(&[200,block]).as_bytes());
++  h[64..76].copy_from_slice(&blake3::hash(&[block,188]).as_bytes()[..12]);
++  let mut prev=None;
++  for i in 0..arms.len(){
++   let j=(i+block as usize/2)%arms.len();
++   let arm=arms[if block%2==0 {j}else{arms.len()-1-j}];
++   let n=arm/100;
++   let amount=arm%100*1024;
++   let scan=if arm==0{&mut base}else{&mut alt};
++   scan.prefix=n*amount;
++   assert!(scan.prefix<=98304);
++   let mut hits=Vec::with_capacity(150);let mut done=0;let mut cpu=0;
++   let start=if block%2==1 {0}else{u32::MAX-reps*count+1};
++   let now=std::time::Instant::now();
++   let mut task=scan.submit::<false>(slots,&h,start,count,false,&target)?;
++   for idx in 0..reps{
++     let second=idx%2==1;
++     let next=if idx+1<reps{Some(scan.submit::<false>(slots,&h,start+(idx+1)*count,count,!second,&target)?)}else{None};
++     let (gpu,completed)=scan.collect::<false>(task)?.ok_or("overflow")?;
++     hits.extend(gpu);done+=completed;
++     if n!=0{
++       let out=scan.output(second)?;
++       // SAFETY: collect waited for the command. The pending prefix has
++       // its own buffer per in-flight dispatch. All reads join before reuse.
++       let len=unsafe{out.counts.contents().cast::<u32>().add(2).read()}.min(scan.prefix) as usize;
++       let source=&scan.assist.as_ref().unwrap()[second as usize];
++       assert!(len*40<=source.length() as usize);
++       // SAFETY: only the published prefix is initialized, with a 40-byte stride.
++       let items=unsafe{std::slice::from_raw_parts(source.contents().cast::<PendingItem>(),len)};
++       let tables=&[view(slots[0]),view(slots[1])];
++       assert!(!tables[1].ranks.is_empty());let target=&target;
++       let results=&mut scratch[..n as usize];
++       for r in results.iter_mut(){r.clear();}
++       cpu+=std::thread::scope(|scope|{
++         let mut work=vec![];
++         for (chunk,out) in items.chunks(amount as usize).zip(results.iter_mut()){
++           work.push(scope.spawn(move||finish(chunk,tables,target,out)));
++         }
++         work.into_iter().map(|w|w.join().unwrap()).sum::<u32>()
++       });
++       for r in results.iter(){hits.extend_from_slice(r);}
++     }
++     if let Some(x)=next{task=x;}else{break;}
++   }
++   done+=cpu;
++   hits.sort_unstable();
++   let dt=now.elapsed().as_secs_f64();
++   assert!(hits.windows(2).all(|v|v[0]<v[1]));
++   for nonce in &hits{let mut input=h;input[76..].copy_from_slice(&nonce.to_le_bytes());assert!(reference(input).iter().rev().cmp(target.iter().rev()).is_le());}
++   println!("{block},{arm},{},{done},{dt:.9},{:.6},{cpu},{}",count*reps,done as f64/dt/1e6,hits.len());
++   if let Some((expected,old))=&prev{assert_eq!(*expected,done);assert_eq!(old,&hits);}
++   prev=Some((done,hits));
++  }
++ }
++ Ok(())
++}
+--- a/node/crates/neb-gpuminer/examples/combined_pairs.rs
++++ b/node/crates/neb-gpuminer/examples/combined_pairs.rs
+@@ -16,11 +16,11 @@
+         Scanner,
+         metal_scanner::{MetalScanner, metal_pairs::*},
+     };
+-    use neb_pow::shares::{Arch, Model, combined_ticket, load_datasets, slot_indices};
++    use neb_pow::shares::{Arch, Model, combined_ticket, load_datasets};
+     use std::{env, fs, path::Path, time::Instant};
+     pub fn run() -> Result<(), String> {
+         let args: Vec<_> = env::args().collect();
+-        if args.len() != 3 || !enabled() {
++        if args.len() != 6 || !enabled() {
+             return Err("use NEB_COMBINED_PAIRS=1 combined_pairs DATASET FIXTURE_DIR".into());
+         }
+         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
+@@ -40,90 +40,18 @@
+             s.enable_screen();
+             s.set_combined_mode(true)?;
+             s.set_weights(&models[i])?;
+-            s.build_combos(0)?;
++
+             scanners.push(s);
+         }
+         eprintln!("setup {:.3}s", t.elapsed().as_secs_f64());
+         let [a, b] = scanners.as_mut_slice() else { unreachable!() };
+         let mut slots = [a, b];
+-        let mut arms = Vec::new();
+-        for i in 0..4 {
+-            arms.push(PairScan::new(slots[0], i & 1 != 0, i & 2 != 0)?);
+-        }
+-        let tables: Vec<_> = (0..2).map(|i| Table::build(&models[i], &*ds[i], 6, vec![]).unwrap()).collect();
+-        let mut scratch = vec![];
+-        for (start, count) in [(0, 65536), (u32::MAX - 2050, 2051)] {
+-            let mut h = std::array::from_fn(|i| i as u8);
+-            let mut expected = vec![];
+-            let mut tickets = vec![];
+-            for i in 0..count {
+-                let n = start + i;
+-                h[76..].copy_from_slice(&n.to_le_bytes());
+-                let key = *blake3::hash(&h).as_bytes();
+-                if (0..2).all(|slot| {
+-                    slot_indices(&key, slot, ds[slot].n())
+-                        .iter()
+-                        .filter(|&&r| tables[slot].live_rows()[r as usize])
+-                        .count()
+-                        <= 2
+-                }) {
+-                    expected.push(n);
+-                    let digests: [_; 2] =
+-                        std::array::from_fn(|slot| tables[slot].eval_slot(&key, slot, &mut scratch).digest);
+-                    tickets.push(combined_ticket(&digests, &key));
+-                }
+-            }
+-            for arm in &mut arms {
+-                let (hits, done) = arm.run(&mut slots, &h, start, count, &[255; 32])?;
+-                assert_eq!(done as usize, expected.len());
+-                assert_eq!(hits, expected);
+-                for target in tickets.iter().take(5) {
+-                    let want: Vec<_> = expected
+-                        .iter()
+-                        .zip(&tickets)
+-                        .filter_map(|(&n, t)| (t.iter().rev().cmp(target.iter().rev()).is_le()).then_some(n))
+-                        .collect();
+-                    assert_eq!(arm.run(&mut slots, &h, start, count, target)?.0, want);
+-                }
+-            }
+-            // Requiring equality and rejecting the predecessor proves all 256 bits
+-            // of the production arm's ticket, including the second ChaCha stream.
+-            for (&nonce, &ticket) in expected.iter().zip(&tickets) {
+-                assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &ticket)?, (vec![nonce], 1));
+-                let mut lower = ticket;
+-                for b in &mut lower {
+-                    *b = b.wrapping_sub(1);
+-                    if *b != 255 {
+-                        break;
+-                    }
+-                }
+-                if ticket != [0; 32] {
+-                    assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &lower)?, (vec![], 1));
+-                }
+-            }
+-            eprintln!("CPU parity {count} screened {} eligible", expected.len());
+-        }
+-        for block in 0..8 {
+-            let mut h = [0u8; 80];
+-            h[..32].copy_from_slice(blake3::hash(&[17, block]).as_bytes());
+-            let mut reference = None;
+-            for &arm in &[[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]][block as usize % 4] {
+-                let mut target = [255; 32];
+-                target[30..].fill(0);
+-                let now = Instant::now();
+-                let mut results = vec![];
+-                for i in 0..8 {
+-                    results.push(arms[arm].run(&mut slots, &h, i * CAP, CAP, &target)?);
+-                }
+-                let dt = now.elapsed().as_secs_f64();
+-                let done: u32 = results.iter().map(|r| r.1).sum();
+-                println!("{block},{arm},{},{done},{dt:.6},{:.2}", 8 * CAP, done as f64 / dt);
+-                if let Some(previous) = reference.as_ref() {
+-                    assert_eq!(&results, previous);
+-                }
+-                reference = Some(results);
+-            }
+-        }
+-        Ok(())
++        let tables: Vec<_> = (0..2).map(|i| Table::build(&models[i], &*ds[i], 4, vec![]).unwrap()).collect();
++        let mut scratch = Vec::new();
++        trial(&mut slots,|h| {
++           let key=*blake3::hash(&h).as_bytes();
++           let digests:[_;2]=std::array::from_fn(|slot|tables[slot].eval_slot(&key,slot,&mut scratch).digest);
++           combined_ticket(&digests,&key)
++        },args[3].split(',').map(|x|x.parse().unwrap()).collect(),args[4].parse().unwrap(),args[5].parse().unwrap())
+     }
+ }
+--- a/pow/gpu/combined_pairs.metal
++++ b/pow/gpu/combined_pairs.metal
+@@ -84,7 +84,11 @@
+ #endif
+
+ #if DEDICATED
+-kernel void screen_kepler(constant const uint *args [[buffer(0)]],
++kernel void screen_kepler(
++#if PARTIAL
++                           device Pending *assist [[buffer(13)]],
++#endif
++                           constant const uint *args [[buffer(0)]],
+                            device const Rank *ranks0 [[buffer(1)]],
+                            device const uint *ids0 [[buffer(2)]],
+                            device atomic_uint *counts [[buffer(9)]],
+@@ -97,6 +101,10 @@
+     // host can replay the entire range without publishing a partial result.
+     if (first!=missing && i<args[41]) {
+         uint at=atomic_fetch_add_explicit(counts+2,1u,memory_order_relaxed);
++        #if PARTIAL
++        if (at<args[44]) assist[at]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,first};
++        else
++        #endif
+         if (at<args[43]) pending[at]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,first};
+     }
+ }
+@@ -123,6 +131,9 @@
+     #if DEDICATED
+     uint survivors=atomic_load_explicit(counts+2,memory_order_relaxed);
+     if (survivors>args[43] || i>=survivors) return;
++    #if PARTIAL
++    if(i<args[44]) return;
++    #endif
+     Pending p=pending[i];
+     nonce=p.nonce; key={p.lo,p.hi}; first=p.index;
+ #else

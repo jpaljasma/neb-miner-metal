@@ -32,11 +32,20 @@ async def timed_trial(log, event):
         yield
         return
     log = log.resolve(strict=True)
+    inactive = ("No running baseline found in this log. Use --trial-30m without a log if mining "
+                "has stopped, or supply the active supervisor's events.jsonl.")
     if log.name != "events.jsonl" or not log.parent.name.startswith("pool-") or time.time()-log.stat().st_mtime > 30:
-        raise RuntimeError("Expected a current pool event log")
+        raise RuntimeError(inactive)
     previous = events(log, 0)
-    pid = next(r["pid"] for r in reversed(previous) if r["event"] == "miner_started")
-    os.kill(pid, 0)
+    last = next((r for r in reversed(previous)
+                 if r.get("event") in {"start", "miner_started", "miner_reaped", "summary"}), {})
+    pid = last.get("pid")
+    if last.get("event") != "miner_started" or type(pid) is not int or pid <= 0:
+        raise RuntimeError(inactive)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        raise RuntimeError(inactive) from None
     pause = log.parent / "PAUSE"
     token = secrets.token_hex(16)
     loop = asyncio.get_running_loop()

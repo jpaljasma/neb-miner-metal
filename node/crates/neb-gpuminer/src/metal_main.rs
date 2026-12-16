@@ -156,7 +156,9 @@ mod apple {
             sky.config(concat!("neb-miner-metal ", env!("CARGO_PKG_VERSION")), &card, 1).map_err(|e| e.to_string())?;
         let handle = neb_cpuminer::start_with(addr, "neb-miner-metal", |_| vec![]).map_err(|e| e.to_string())?;
         let sky_stop = Arc::new(AtomicBool::new(false));
-        let sky_stats = sky.map(|config| neb_sky::client::spawn(config, sky_stop.clone()).1);
+        let sky_stats = sky.map(|config| {
+            neb_sky::client::spawn_with_search_setup(config, sky_stop.clone(), neb_gpuminer::scheduling::sky).1
+        });
         let mismatches = Arc::new(AtomicU64::default());
         let fallbacks = Arc::new(AtomicU64::default());
         let worker = spawn_worker_combined(

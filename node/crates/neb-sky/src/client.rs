@@ -178,7 +178,7 @@ enum Round {
 /// # Errors
 /// When a request fails. A result the server refuses is counted, not an error.
 pub fn round(config: &Config, stats: &Stats) -> Result<bool, Error> {
-    round_with_agent(&agent(), config, stats).map(|result| result != Round::Idle)
+    round_with_agent(&agent(), config, stats, || {}).map(|result| result != Round::Idle)
 }
 
 fn agent() -> ureq::Agent {
@@ -192,7 +192,7 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 
-fn round_with_agent(agent: &ureq::Agent, config: &Config, stats: &Stats) -> Result<Round, Error> {
+fn round_with_agent(agent: &ureq::Agent, config: &Config, stats: &Stats, prepare: fn()) -> Result<Round, Error> {
     stats.phase.store(Phase::Fetch as u8, Ordering::Relaxed);
     let (status, raw) = request(agent, config, "/sky/v1/batch", None)?;
     match status {
@@ -205,7 +205,7 @@ fn round_with_agent(agent: &ureq::Agent, config: &Config, stats: &Stats) -> Resu
     eprintln!("sky batch received {count} curves");
     stats.phase.store(Phase::Search as u8, Ordering::Relaxed);
     let start = Instant::now();
-    let (result, workers) = crate::search_curves(&raw, &curves, config.threads);
+    let (result, workers) = crate::search_curves(&raw, &curves, config.threads, prepare);
     stats.last_threads.store(workers as u64, Ordering::Relaxed);
     stats.last_search_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
     stats.phase.store(Phase::Post as u8, Ordering::Relaxed);
@@ -243,6 +243,12 @@ fn retry_delay(failures: u32, minimum: Duration, entropy: u64) -> Duration {
 /// Runs the HTTP and compute work off the mining thread. Only an accepted or
 /// already-settled result immediately requests a new job.
 pub fn spawn(config: Config, stop: Arc<AtomicBool>) -> (JoinHandle<()>, Arc<Stats>) {
+    spawn_with_search_setup(config, stop, || {})
+}
+
+/// Run setup on each search thread, including the client thread that
+/// processes the final chunk. The client thread is dedicated to Sky.
+pub fn spawn_with_search_setup(config: Config, stop: Arc<AtomicBool>, prepare: fn()) -> (JoinHandle<()>, Arc<Stats>) {
     let stats = Arc::new(Stats::default());
     let shared = stats.clone();
     let handle = thread::spawn(move || {
@@ -252,7 +258,7 @@ pub fn spawn(config: Config, stop: Arc<AtomicBool>) -> (JoinHandle<()>, Arc<Stat
         let mut failures = 0u32;
         while !stop.load(Ordering::Relaxed) {
             let mut minimum = Duration::ZERO;
-            match round_with_agent(&agent, &config, &shared) {
+            match round_with_agent(&agent, &config, &shared, prepare) {
                 Ok(Round::Worked) => {
                     failures = 0;
                     continue;

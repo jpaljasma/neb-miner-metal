@@ -69,6 +69,8 @@ impl GpuKernel {
 pub mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal_scanner;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod scheduling;
 pub mod stats;
 pub mod telemetry;
 
@@ -674,6 +676,10 @@ pub fn spawn_worker_combined(
     fallbacks: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if combiner.is_some() {
+            scheduling::mining();
+        }
         let mut buffers = ShareBuffers::new();
         let mut lanes: Vec<_> = lanes
             .into_iter()

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from test_metal_stratum import miner_log
 
 from mac_thermals import Thermals, _gpu_joules, _number, _sample, gpu_energy_reader
-from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, gpu_efficiency, miner_cpu_usage, read_events, watch, work_time
+from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, gpu_efficiency, MinerCPU, read_events, watch, work_time
 from metal_pool_endpoints import mode_request_path
 from suprnova_stats import PoolStatus
 
@@ -229,14 +229,33 @@ class Dashboard(unittest.TestCase):
         event("tcp_connected", 2)
         self.assertEqual((s.pid, s.sky_threads, s.sky_sample), (None, 2, None))
 
+    @patch("metal_tui.time.monotonic", side_effect=[1, 6, 11, 16, 27])
     @patch("metal_tui.subprocess.run")
-    def test_cpu_usage_is_per_miner_and_can_exceed_one_core(self, run):
-        self.assertEqual(miner_cpu_usage(None), "—")
+    def test_cpu_time_includes_short_lived_helpers(self, run, clock):
+        cpu = MinerCPU()
+        self.assertEqual(cpu.read(None), "—")
         run.assert_not_called()
-        run.return_value.stdout = "124.3 /a path/neb-miner-metal\n"
-        self.assertEqual(miner_cpu_usage(17), "124.3%")
-        run.return_value.stdout = "12.3 /another-process"
-        self.assertEqual(miner_cpu_usage(17), "—")
+        run.return_value.stdout = "99:58.50 /a path/neb-miner-metal\n"
+        self.assertEqual(cpu.read(17), "—")
+        run.return_value.stdout = "100:22.00 /a path/neb-miner-metal\n"
+        self.assertEqual(cpu.read(17), "470.0%")
+        self.assertIn("time=,comm=", run.call_args.args[0])
+        self.assertEqual(cpu.read(18), "—")
+        run.return_value.stdout = "0:01.00 neb-miner-metal"
+        self.assertEqual(cpu.read(18), "—")
+        run.return_value.stdout = "0:10.00 neb-miner-metal"
+        self.assertEqual(cpu.read(18), "—")
+
+    @patch("metal_tui.subprocess.run")
+    def test_cpu_time_drops_unusable_samples(self, run):
+        cpu = MinerCPU()
+        for output in ("0:02.00 /another-process", "invalid neb-miner-metal", "0:nan neb-miner-metal"):
+            run.return_value.stdout = output
+            self.assertEqual(cpu.read(17), "—")
+            run.return_value.stdout = "0:10.00 neb-miner-metal"
+            self.assertEqual(cpu.read(17), "—")
+        self.assertEqual(cpu.read(None), "—")
+        self.assertEqual(cpu.read(17), "—")
 
     def test_sensor_decoding_and_fan_percentage(self):
         self.assertEqual(_number(b"flt ", struct.pack("<f", 76.25)), 76.25)
@@ -368,7 +387,7 @@ class Dashboard(unittest.TestCase):
             return measured
         sampler = HardwareSampler()
         with patch("metal_tui.device_usage", return_value="75%"), \
-             patch("metal_tui.miner_cpu_usage", return_value="12%"), \
+             patch("metal_tui.MinerCPU.read", return_value="12%"), \
              patch("metal_tui.read_thermals", side_effect=slow_read) as read:
             try:
                 self.assertEqual(sampler.read(True, 17), ("—", "—", Thermals()))

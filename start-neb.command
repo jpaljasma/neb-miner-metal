@@ -22,10 +22,13 @@ while (( $# )); do
       fi
       shift 2 ;;
     --trial-30m)
-      (( $# >= 2 )) && [[ -s "$2" ]] || { print -u2 "Pass the current miner's events.jsonl to --trial-30m"; exit 1; }
       duration=1800
-      trial_args=(--trial-baseline-log "${2:A}")
-      shift 2 ;;
+      shift
+      if (( $# )) && [[ "$1" != --* ]]; then
+        [[ -s "$1" ]] || { print -u2 "Pass a running miner's events.jsonl or omit the log for a standalone trial."; exit 1; }
+        trial_args=(--trial-baseline-log "${1:A}")
+        shift
+      fi ;;
     --combined-triples)
       pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1 NEB_CACHE_EXPERIMENT=triples)
       shift ;;
@@ -41,15 +44,15 @@ while (( $# )); do
       shift 2 ;;
     -h|--help)
       print 'start-neb.command [--pool URL ...] [--pool-strategy LowestTCPLatency|LowestStratumLatency|LeastBusy]'
-      print '                  [--trace-tess-shares] [--combined-pairs|--combined-triples] [--trial-30m BASELINE_EVENTS]'
+      print '                  [--trace-tess-shares] [--combined-pairs|--combined-triples] [--trial-30m [BASELINE_EVENTS]]'
       print 'Default: neb.suprnova.cc:7804. Use --pool-strategy for regional selection or --pool to override.'
-      print 'The 30-minute trial pauses the baseline, enables experimental triples, then resumes it.'
+      print 'A 30-minute trial enables triples. Supply a running miner’s log to pause and resume it.'
       print '                  [--sky http://HOST:PORT [--sky-threads N] [--sky-address ADDRESS] [--sky-device TEXT]]'
       exit 0 ;;
     *) print -u2 "Unknown option: $1"; exit 1 ;;
   esac
 done
-if (( ${#trial_args} )); then
+if (( duration == 1800 )); then
   pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1 NEB_CACHE_EXPERIMENT=triples)
 fi
 root=${0:A:h}
@@ -72,6 +75,17 @@ mkdir -p build
 zmodload zsh/system
 : >> build/metal-launch.lock
 zsystem flock -t 15 build/metal-launch.lock || { print -u2 'Another launch is in progress.'; exit 1; }
+
+# A supervisor in another checkout may be reconnecting, with no GPU child yet.
+if (( duration == 1800 && ! ${#trial_args} )); then
+  if /usr/bin/pgrep -U "$EUID" -f '[/ ]test_metal_stratum[.]py[[:space:]]|(^|[/ ])neb-miner-metal([[:space:]]|$)' >/dev/null; then
+    print -u2 'A miner or supervisor is active. Pass its events.jsonl to --trial-30m to pause and resume it.'
+    exit 1
+  elif (( $? != 1 )); then
+    print -u2 'Could not check for another worker. Trial canceled.'
+    exit 1
+  fi
+fi
 
 terminal() {
   /usr/bin/osascript - "$@" <<'APPLESCRIPT' >/dev/null

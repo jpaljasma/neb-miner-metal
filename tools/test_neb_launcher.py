@@ -151,6 +151,22 @@ class Launcher(unittest.TestCase):
         self.assertIn("already running", result.stderr)
         self.assertEqual(self.terminals(), [])
 
+    def test_standalone_trial_without_sky(self):
+        run = self.launch("--trial-30m")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        worker, _ = self.terminals()
+        self.assertIn("NEB_CACHE_EXPERIMENT=triples", worker)
+        self.assertEqual(worker[worker.index("--duration") + 1], "1800")
+        self.assertNotIn("--trial-baseline-log", worker)
+        self.assertNotIn("--sky", worker)
+
+    def test_standalone_trial_refuses_another_supervisor(self):
+        self.running()
+        run = self.launch("--trial-30m")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("supervisor is active", run.stderr)
+        self.assertEqual(self.terminals(), [])
+
     def test_trial_owns_duration_and_passes_explicit_baseline(self):
         log = self.root / "events.jsonl"
         log.write_text("{}\n")

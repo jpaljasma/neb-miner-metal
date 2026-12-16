@@ -416,18 +416,38 @@ def device_usage():
         return "unavailable"
 
 
-def miner_cpu_usage(pid):
-    if not isinstance(pid, int) or pid <= 0:
-        return "—"
-    try:
-        result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "pcpu=,comm="],
-                                capture_output=True, text=True, timeout=1, check=True)
-        pct, command = result.stdout.strip().split(None, 1)
-        if Path(command).name == "neb-miner-metal":
-            return f"{float(pct):.1f}%"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return "—"
+class MinerCPU:
+    """One core is 100%. Include helpers that exited between sensor polls."""
+
+    def __init__(self):
+        self.previous = None
+
+    def read(self, pid):
+        previous, self.previous = self.previous, None
+        if type(pid) is not int or pid <= 0:
+            return "—"
+        try:
+            result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "time=,comm="],
+                                    capture_output=True, text=True, timeout=1, check=True)
+            stamp = time.monotonic()
+            value, command = result.stdout.strip().split(None, 1)
+            if Path(command).name != "neb-miner-metal":
+                return "—"
+            # macOS ps reports accumulated process CPU time as minutes:seconds.hundredths.
+            minutes, seconds = value.split(":")
+            total = int(minutes) * 60 + float(seconds)
+            if not math.isfinite(total) or total < 0:
+                return "—"
+        except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+            return "—"
+        self.previous = pid, stamp, total
+        if previous is None:
+            return "—"
+        old_pid, before, used = previous
+        elapsed = stamp - before
+        if pid != old_pid or total < used or not 0 < elapsed <= 10:
+            return "—"
+        return f"{100 * (total - used) / elapsed:.1f}%"
 
 
 def gpu_efficiency(tickets, energy, now):
@@ -470,6 +490,7 @@ class HardwareSampler:
 
     def _run(self):
         next_sensors = 0
+        miner_cpu = MinerCPU()
         with gpu_energy_reader() as read_energy:
             while not self._stop.is_set():
                 started = time.monotonic()
@@ -486,7 +507,7 @@ class HardwareSampler:
                 self.energy = () if joules is None else (*history[-15:], (stamp, joules))
                 if started >= next_sensors:
                     gpu = device_usage() if active else "—"
-                    cpu = miner_cpu_usage(pid) if active else "—"
+                    cpu = miner_cpu.read(pid if active else None)
                     self._sample = (started, pid, gpu, cpu, read_thermals())
                     next_sensors = started + 5
                 interval = 1 if active and read_energy else 5

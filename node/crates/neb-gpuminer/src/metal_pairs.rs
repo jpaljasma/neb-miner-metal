@@ -4,6 +4,9 @@ use super::*;
 use metal_combined::{checked_command, checked_encoder};
 use metal_screen::RankLayout;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "assist.rs"]
+mod assist;
 #[path = "metal_recovery.rs"]
 mod recovery;
 pub(super) use recovery::Decision;
@@ -1145,49 +1148,72 @@ impl PairMiner {
             complete(count, scan.run_path::<RECOVER>(slots, header, start, count, target)?)?;
             return Ok(());
         }
-        // Keep one dispatch ahead of the CPU. The same Metal queue orders
-        // writes to shared scratch. Only counters and hits need two copies.
-        let mut offset = 0;
-        let mut second = false;
-        let mut task = scan.submit::<RECOVER>(slots, header, start, self.chunk, second, target)?;
-        loop {
-            let len = (count - offset).min(self.chunk);
-            let end = offset + len;
-            let next = if end < count {
-                Some(scan.submit::<RECOVER>(
-                    slots,
-                    header,
-                    start + end,
-                    (count - end).min(self.chunk),
-                    !second,
-                    target,
-                )?)
-            } else {
-                None
-            };
-            let batch = scan.collect::<RECOVER>(task)?;
-            let Some(batch) = batch else {
-                // Discard the speculative dispatch before reusing either
-                // output. Only replay the suffix that has not been published.
-                drop(next);
-                while offset < count {
-                    let n = self.chunk.min(count - offset);
-                    if !complete(n, scan.run_path::<RECOVER>(slots, header, start + offset, n, target)?)? {
-                        break;
+        let mut drive =
+            |slots: &mut [&mut MetalScanner; 2], tail: &std::sync::atomic::AtomicU32| -> Result<bool, String> {
+                // Keep one dispatch ahead of the CPU. The same Metal queue orders
+                // writes to shared scratch. Only counters and hits need two copies.
+                let mut count = count;
+                let mut offset = 0;
+                let mut second = false;
+                let mut task = scan.submit::<RECOVER>(slots, header, start, self.chunk, second, target)?;
+                loop {
+                    let len = (count - offset).min(self.chunk);
+                    let end = offset + len;
+                    if count - end == self.chunk {
+                        let cutoff = tail.swap(0, std::sync::atomic::Ordering::Relaxed);
+                        if cutoff != 0 {
+                            count = cutoff;
+                        }
                     }
-                    offset += n;
+                    let next = if end < count {
+                        Some(scan.submit::<RECOVER>(
+                            slots,
+                            header,
+                            start + end,
+                            (count - end).min(self.chunk),
+                            !second,
+                            target,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let batch = scan.collect::<RECOVER>(task)?;
+                    let Some(batch) = batch else {
+                        // Discard the speculative dispatch before reusing either
+                        // output. Only replay the suffix that has not been published.
+                        drop(next);
+                        let cutoff = tail.swap(0, std::sync::atomic::Ordering::Relaxed);
+                        if cutoff != 0 {
+                            count = cutoff;
+                        }
+                        while offset < count {
+                            let n = self.chunk.min(count - offset);
+                            if !complete(n, scan.run_path::<RECOVER>(slots, header, start + offset, n, target)?)? {
+                                return Ok(false);
+                            }
+                            offset += n;
+                        }
+                        return Ok(true);
+                    };
+                    if !complete(len, batch)? {
+                        return Ok(false);
+                    }
+                    let Some(t) = next else {
+                        break;
+                    };
+                    task = t;
+                    second = !second;
+                    offset = end;
                 }
-                return Ok(());
+                Ok(true)
             };
-            if !complete(len, batch)? {
-                break;
-            }
-            let Some(t) = next else {
-                break;
-            };
-            task = t;
-            second = !second;
-            offset = end;
+        #[cfg(not(target_arch = "aarch64"))]
+        drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+        #[cfg(target_arch = "aarch64")]
+        if RECOVER || !self.options.triples {
+            drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+        } else if let Some((len, hits, done)) = assist::split(slots, header, start, count, self.chunk, target, drive)? {
+            complete(len, (hits, done))?;
         }
         Ok(())
     }
@@ -1607,6 +1633,8 @@ mod tests {
                 expected.push(nonce);
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        assist::check(&mut slots, &h, &bound, &expected, eligible_count);
         assert!(reused_hits > 0 && refreshed_hits > 0 && rebuilt_hits > 0);
         eprintln!(
             "CPU parity eligible={eligible_count}, reused triples={reused_hits}, refreshed={refreshed_hits}, rebuilt triples={rebuilt_hits}"
