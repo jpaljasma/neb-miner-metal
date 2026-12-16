@@ -3,8 +3,10 @@ import asyncio
 from argparse import Namespace
 from collections import Counter
 import json
+from pathlib import Path
 import struct
 import ssl
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -24,6 +26,40 @@ class SkyOptions(unittest.TestCase):
 
 
 class ReconnectBackoff(unittest.IsolatedAsyncioTestCase):
+    async def test_mode_switch_round_trip_preserves_live_region_and_ranking(self):
+        with TemporaryDirectory() as directory:
+            endpoints = ["stratum+tcp://neb.suprnova.cc:7804", "stratum+tcp://stratum-ca.suprnova.cc:7802"]
+            args = Namespace(duration=60, test_reconnect=False, pause_file=None, log=Path(directory)/"events.jsonl",
+                             pool=endpoints, pool_strategy=pools.STRATUM_STRATEGY)
+            monitor = bridge.Monitor(args)
+            self.addCleanup(monitor.log.close)
+            paths = []
+            async def run(args, monitor):
+                selector = monitor.pool_selector
+                self.assertEqual(selector.strategy, pools.STRATUM_STRATEGY)
+                if monitor.connection == 1:
+                    selector.selected = endpoints[1]
+                else:
+                    dial = AsyncMock(return_value=(None, Mock()))
+                    await selector.connect(monitor.event, dial=dial)
+                    port = 7805 if monitor.connection == 2 else 7802
+                    dial.assert_awaited_once_with(f"stratum+tcp://stratum-ca.suprnova.cc:{port}")
+                control = monitor.mode_control()
+                self.assertNotIn(control.path, paths)
+                if monitor.connection == 3:
+                    self.assertEqual(selector.endpoints, tuple(endpoints))
+                    return
+                self.assertEqual(control.target, "SOLO" if monitor.connection == 1 else "PPLNS")
+                control.path.touch()
+                paths.append(control.path)
+                return control
+
+            with patch.object(bridge, "run", run), patch.object(bridge.asyncio, "sleep") as sleep:
+                await bridge.supervise(args, monitor)
+            sleep.assert_not_awaited()
+            self.assertEqual(len(paths), 2)
+            self.assertFalse(any(p.exists() for p in paths))
+
     async def test_planned_switch_prefers_target_without_failure_backoff(self):
         endpoints = ["stratum+tcp://first.example:7804", "stratum+tcp://second.example:7804"]
         monitor = bridge.Monitor(Namespace(duration=60, test_reconnect=False, pause_file=None, log=None,
@@ -188,8 +224,12 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.health.due.return_value = False
         self.worker.feed_data(bridge.frame(1, struct.pack("<HB", 1, 15) + b"neb-miner-metal"))
         self.login = "OFFLINE.neb-miner-metal"
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.control = bridge.ModeSwitch("SOLO", Path(temp.name) / "switch")
         self.task = asyncio.create_task(bridge.session((self.pool, self.to_pool),
-            (self.worker, self.to_worker), self.login, self.events, self.hints, share_timing=True, health=self.health))
+            (self.worker, self.to_worker), self.login, self.events, self.hints, share_timing=True, health=self.health,
+            mode_control=self.control))
         self.subscribe_request = await self.recv_pool()
 
     async def asyncTearDown(self):
@@ -537,6 +577,24 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events.slots[bridge.COMBINED_SLOT], 1)
         self.assertEqual([d["code"] for e,d in self.events.events if e=="rejected"], [21])
         self.assertIn("stale_local_hit", [e for e,_ in self.events.events])
+
+    async def test_mode_change_waits_for_submitted_share_and_blocks_new_work(self):
+        await self.job()
+        self.hit(1, 10)
+        share = await self.recv_pool()
+        self.control.path.touch()
+        async with asyncio.timeout(3):
+            while not any(event == "pool_mode_switch" for event, _ in self.events.events):
+                await asyncio.sleep(0.02)
+        self.assertIn(("pool_mode_switch", {"target": "SOLO", "awaiting": 1}), self.events.events)
+        self.hit(1, 11)
+        self.notify("second", True)
+        self.send(id=share["id"], result=True)
+        self.assertEqual(await asyncio.wait_for(self.task, 1), self.control)
+        self.assertEqual(self.events.slots[2], 1)
+        self.assertTrue(self.to_pool.sent.empty())
+        self.assertTrue(self.to_worker.sent.empty())
+        self.assertNotIn("unconfirmed", [name for name, _ in self.events.events])
 
     @patch.object(bridge, "JOB_TIMEOUT_S", 0.2)
     async def test_health_probes_run_alongside_mining_and_switch_drains_pool_replies(self):

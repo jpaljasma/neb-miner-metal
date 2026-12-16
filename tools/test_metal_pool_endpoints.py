@@ -25,6 +25,19 @@ def socket(*replies):
 
 
 class Endpoints(unittest.TestCase):
+    def test_payout_switch_only_changes_official_ports(self):
+        for scheme, initial, other in (("tcp", 7804, 7805), ("tcp", 7805, 7804),
+                                       ("ssl", 7806, 7807), ("ssl", 7807, 7806),
+                                       ("tcp", 7801, 7805), ("tcp", 7802, 7805), ("tcp", 7803, 7805)):
+            endpoints = pools.pool_endpoints(template=f"stratum+{scheme}://neb.suprnova.cc:{initial}")
+            modes = pools.payout_pools(endpoints)
+            current = "SOLO" if initial in (7805, 7807) else "PPLNS"
+            self.assertEqual(modes[current], endpoints)
+            self.assertEqual(modes[pools.OTHER_MODE[current]],
+                             tuple(f"stratum+{scheme}://{host}:{other}" for host in pools.SUPRNOVA_HOSTS))
+        self.assertFalse(pools.payout_pools((FIRST,)))
+        self.assertFalse(pools.payout_pools((endpoints[0], FIRST)))
+
     def test_mainnet_object_subscription_checks_both_pins_and_extranonce_range(self):
         result = dict(session="abcd", extranonce1="12"*4, extranonce2_size=12,
                       chain_id=pools.MAINNET_CHAIN_ID, dataset_hash=pools.MAINNET_DATASET_HASH)

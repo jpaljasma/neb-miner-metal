@@ -19,7 +19,7 @@ import time
 import unicodedata
 
 from mac_thermals import Thermals, gpu_energy_reader, read_thermals
-from metal_pool_endpoints import endpoint_url
+from metal_pool_endpoints import OTHER_MODE, endpoint_url, mode_request_path, payout_mode
 from neb_price import PricePoller, STALE_SECONDS
 from solo_odds import chance_of_block, decode_target
 from suprnova_stats import PoolLogin, PoolPoller, STRATUM_REGIONS, official_pool
@@ -121,6 +121,7 @@ class Session:
         self.status = "Waiting"
         self.worker = self.transport = self.difficulty = "—"
         self.pool_server = None
+        self.mode = self.mode_token = self.switching = None
         self.slot = None
         self.last = 0
         self.models = [ModelStats() for _ in SLOTS]
@@ -147,6 +148,7 @@ class Session:
         if conn != self.conn:
             self.authorized_at = self.last_work = None
             self.pool_server = None
+            self.mode = self.mode_token = self.switching = None
             self.transport = "—"
             self.slot = None
             self.previous.clear()
@@ -169,6 +171,12 @@ class Session:
         elif name == "pool_selected":
             # The adapter emits this only after opening the mining socket.
             self.pool_server = pool_host(r.get("endpoint"))
+            self.mode = payout_mode(r.get("endpoint")) if self.pool_server else None
+        elif name == "pool_mode_control":
+            self.mode_token = r.get("token")
+        elif name == "pool_mode_switch":
+            self.switching = r["target"]
+            message = f"Switching to {self.switching} · {r['awaiting']} pending"
         elif name == "pool_health_check":
             message = f"Pool check · {r['healthy']}/{r['total']} healthy"
             current, best = pool_host(r.get("current")), pool_host(r.get("best"))
@@ -306,6 +314,7 @@ class Session:
                     message = f"{SLOTS[int(fields[3])]} · {fields[4]}"
         elif name in ("paused", "reconnect", "error", "mining_deadline", "summary"):
             self.pool_server = None
+            self.switching = self.mode_token = None
             self.authorized_at = self.last_work = None
             self.status = str(r.get("outcome", name)).capitalize()
             message = self.status
@@ -319,6 +328,22 @@ class Session:
                 if previous is not None:
                     self.recent.remove(previous)
             self.recent.append((dt.astimezone().strftime("%H:%M:%S"), name, message))
+
+    def can_switch(self, now):
+        return (self.mode_token is not None and self.mode in OTHER_MODE and self.pool_server is not None
+                and not self.switching and self.status == "Mining" and 0 <= now - self.last < 20)
+
+    def request_switch(self, log, now):
+        if not self.can_switch(now):
+            return
+        try:
+            mode_request_path(log, self.mode_token).touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass  # Another viewer already requested this switch.
+        except (OSError, ValueError):
+            self.recent.append((time.strftime("%H:%M:%S"), "error", "Could not request pool mode switch"))
+            return
+        self.switching = OTHER_MODE[self.mode]
 
     def solo_advisory(self, now, width=58):
         if self.status != "Mining" or self.slot is None or not 0 <= now - self.last < 20:
@@ -498,7 +523,7 @@ def pool_labels(pool_status):
             f"Last pool: {scheme}", f"Last: {scheme}", "Last pool report")
 
 
-def footer_labels(thermals, gpu, cpu, available, pool_status=None):
+def footer_labels(thermals, gpu, cpu, available, pool_status=None, mode=None, switching=None):
     def value(number, unit):
         return "—" if number is None else f"{number:.0f}{unit}"
 
@@ -515,6 +540,17 @@ def footer_labels(thermals, gpu, cpu, available, pool_status=None):
         if status:
             hints = tuple(f"{status}   ·   {h}" for h in hints) + (status,)
     reserved = len(status) + 2 if status else 0
+    if mode or switching:
+        target = OTHER_MODE.get(mode)
+        action = f"Switching to {switching}…" if switching else f"{mode} · s switch to {target}"
+        short = f"→ {switching}…" if switching else f"{mode} · s→{target}"
+        hints = (f"{action} · q close viewer", f"{action} · q", f"{short} · q", short)
+        if status and not switching:
+            if pool_status.scheme == mode and pool_status.historical_age is None:
+                hints = (f"{status} · s switch to {target} · q close viewer",) + hints
+            else:
+                hints = (f"{status} · Port {action} · q close viewer",) + hints
+        reserved = len(short) + 2
     # Keep complete groups on narrow terminals by reducing the gap first.
     while groups:
         for gap in ("    ", "  ", " "):
@@ -568,7 +604,8 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             screen.addnstr(y, x, text, max(0, min(width-x-1, length if length is not None else width)), style)
     green, dim, alert = colors
     def footer():
-        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2, pool_status)
+        mode = s.mode if s.can_switch(now) else None
+        hint, metrics = footer_labels(thermals, gpu, cpu, width - 2, pool_status, mode, s.switching)
         if hint:
             put(height - 1, 1, hint, dim, footer_row=True)
         if metrics:
@@ -728,6 +765,7 @@ def watch(screen, stream, pool_stats=None):
     sampler = HardwareSampler()
     prices = PricePoller()
     opened_at = time.time()
+    last_switch_key = float("-inf")
     try:
         while True:
             at_tail = read_events(stream, state)
@@ -738,8 +776,15 @@ def watch(screen, stream, pool_stats=None):
             pool_status = pool_stats.read(login, now) if pool_stats else None
             draw(screen, state, gpu, colors, now, cpu, thermals, pool_status, prices.read(),
                  energy=sampler.energy if at_tail and active else ())
-            if screen.getch() in (ord("q"), ord("Q"), 27):
+            key = screen.getch()
+            if key in (ord("q"), ord("Q"), 27):
                 return
+            if key in (ord("s"), ord("S")) and at_tail:
+                # Ignore keyboard repeat even if the next login is already mining.
+                pressed = time.monotonic()
+                if pressed - last_switch_key > 1:
+                    state.request_switch(Path(stream.name), time.time())
+                last_switch_key = pressed
     finally:
         prices.close()
         sampler.close()
