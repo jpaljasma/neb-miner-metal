@@ -1,6 +1,6 @@
 // One 32-lane SIMD group builds one exact unordered pair or triple. Repeated
 // ranks are valid. The host caps triple ranks at 1024, so these products fit in uint.
-static_assert(KEP1_ROW_BYTES % 8 == 0, "short4 row alignment");
+static_assert(KEP1_ROW_BYTES % 16 == 0, "uint4 row alignment");
 static_assert(KEP1_HIDDEN_MASK % 4 == 0 && KEP1_HIDDEN_MASK + 4 <= KEP1_ROW_BYTES, "hidden mask alignment");
 inline uint pair_base(uint b) { return b*(b+1)/2; }
 inline uint triple_base(uint c) { return c*(c+1)*(c+2)/6; }
@@ -60,12 +60,11 @@ kernel void tess_hidden_pairs(device const uchar *rows [[buffer(0)]],
 }
 
 inline uint3 decode_tess(uint index, uint limit) {
-    uint hi=0, end=limit;
-    while (hi+1<end) {
-        uint mid=(hi+end)/2;
-        if (triple_base(mid)<=index) hi=mid;
-        else end=mid;
-    }
+    // (hi+1)^3 - (hi+1) = 6*triple_base(hi). Only the integer
+    // comparisons decide the rank, including at a repeated-row boundary.
+    uint hi=min(limit-1,uint(powr(float(6*index+1),1.0f/3.0f)));
+    while (triple_base(hi)>index) --hi;
+    while (hi+1<limit && triple_base(hi+1)<=index) ++hi;
     uint pair=index-triple_base(hi);
     uint mid=uint((sqrt(float(8*pair+1))-1.0f)*0.5f);
     while (pair_base(mid)>pair) --mid;
@@ -87,6 +86,13 @@ kernel void tess_remap(constant const uint *params [[buffer(0)]],
     current[idx]=previous[src];
 }
 
+// Widen before addition. After clipping, the largest salt is
+// 4*7919+639 = 32315. XOR preserves the sign bit, so sign-extending
+// the 16-bit result reproduces the original 32-bit digest word.
+inline uint4 fold_conv(int4 g, uint4 salt) {
+    return uint4(int4(short4(clamp(g,int4(-256),int4(256)))^short4(salt)));
+}
+
 template<bool triple>
 inline uint convolution(device const uchar *a, device const uchar *b, device const uchar *c, uint lane) {
     uint sum=0;
@@ -94,15 +100,39 @@ inline uint convolution(device const uchar *a, device const uchar *b, device con
         int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
         sum+=triple_fold(grad,1,w);
     }
-    // Specialize once per pipeline. Both paths emit the same eight digest
-    // words, so a retained Kepler prefix can span builder changes.
-    // The aligned builder rows permit four signed shorts per load.
-    // Widen before addition. Fold each signed weight with its own salt.
+    if (triple) {
+        // Eight signed shorts per aligned load. Layer boundaries at 80
+        // and 85 groups preserve weight modulo eight in every layer.
+        uint4 lower=0,upper=0;
+        #pragma clang loop unroll(full)
+        for (uint q=lane;q<165;q+=32) {
+            uint4 aa=((device const uint4 *)(a+160))[q];
+            uint4 bb=((device const uint4 *)(b+160))[q];
+            int4 l=int4(as_type<short4>(aa.xy))+int4(as_type<short4>(bb.xy));
+            int4 h=int4(as_type<short4>(aa.zw))+int4(as_type<short4>(bb.zw));
+            uint4 cc=((device const uint4 *)(c+160))[q];
+            l+=int4(as_type<short4>(cc.xy));
+            h+=int4(as_type<short4>(cc.zw));
+            uint layer=q<80 ? 2 : (q<85 ? 3 : 4);
+            uint w=8*(q-(q<80 ? 0 : (q<85 ? 80 : 85)));
+            uint4 salt=uint4(0,1,2,3)+w+7919u*layer;
+            lower+=fold_conv(l,salt);
+            upper+=fold_conv(h,salt+4u);
+        }
+        lower+=simd_shuffle_xor(lower,4);
+        upper+=simd_shuffle_xor(upper,4);
+        uint4 v=(lane&4)?upper:lower;
+        v+=simd_shuffle_xor(v,2);
+        uint2 halves=(lane&2)?v.zw:v.xy;
+        halves+=simd_shuffle_xor(halves,1);
+        sum+=(lane&1)?halves.y:halves.x;
+        return sum;
+    }
+    // Pairs keep the four-weight path.
     uint4 conv4=0;
     #pragma clang loop unroll(full)
     for (uint q=lane;q<330;q+=32) {
         int4 g=int4(((device const short4 *)(a+160))[q])+int4(((device const short4 *)(b+160))[q]);
-        if (triple) g+=int4(((device const short4 *)(c+160))[q]);
         uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
         uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
         conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);

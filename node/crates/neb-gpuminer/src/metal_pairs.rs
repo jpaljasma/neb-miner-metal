@@ -628,7 +628,8 @@ impl Triples {
                 enc.set_buffer(5, Some(rows), 0);
             }
             enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
-            dispatch_builder(enc, &pipeline.triples, end - self.ready);
+            // One SIMD group per triple, including a partial final slice.
+            enc.dispatch_thread_groups(MTLSize::new(u64::from(end - self.ready), 1, 1), MTLSize::new(32, 1, 1));
             enc.end_encoding();
             cmd.commit();
             Ok(Build { cmd: cmd.to_owned(), end, triple: true })
@@ -1864,6 +1865,60 @@ mod tests {
         assert!(fault.contains("equality probe"));
         miner.disable(&fault);
         assert_eq!(miner.plan(&mut slots), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn tess_index_and_fold_match_integer_reference() -> Result<(), String> {
+        // Sorted triples have unique tetrahedral addresses. Check every address,
+        // including those beyond exact FP32 integers, without allocating the table.
+        let source = [
+            &format!("#define KEP1_ROW_BYTES {STRIDE}\n#define KEP1_HIDDEN_MASK {HIDDEN_MASK}\n")[..],
+            BLAKE3_SHADER,
+            include_str!("../../../../pow/gpu/tess_triples.metal"),
+            r#"
+kernel void check_tess(device atomic_uint *failed [[buffer(0)]],
+                       constant uint &limit [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    if (i>=triple_base(limit)) return;
+    uint3 r=decode_tess(i,limit);
+    if (r.x>r.y || r.y>r.z || r.z>=limit || triple_base(r.z)+pair_base(r.y)+r.x!=i)
+        atomic_fetch_or_explicit(failed,1u,memory_order_relaxed);
+    // Every clipped value and both points just outside the clip, at every salt.
+    if (i<515*330) {
+        int g=int(i%515)-257;
+        uint q=i/515, layer=q<160 ? 2 : (q<170 ? 3 : 4);
+        uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
+        uint4 salt=7919u*layer+w+uint4(0,1,2,3);
+        if (any(fold_conv(int4(g),salt)!=(uint4(clamp(g,-256,256))^salt)))
+            atomic_fetch_or_explicit(failed,2u,memory_order_relaxed);
+    }
+}"#,
+        ]
+        .join("\n");
+        let device = Device::system_default().ok_or("missing Metal device")?;
+        let lib = device.new_library_with_source(&source, &CompileOptions::new())?;
+        let function = lib.get_function("check_tess", None)?;
+        let pipeline = device.new_compute_pipeline_state_with_function(&function)?;
+        let queue = device.new_command_queue();
+        let flags = shared_buffer(&device, size_of::<u32>())?;
+        // SAFETY: one aligned shared word, initialized before submitting the only writer.
+        unsafe { flags.contents().cast::<u32>().write(0) };
+        let cmd = checked_command(&queue)?;
+        let enc = checked_encoder(cmd)?;
+        enc.set_compute_pipeline_state(&pipeline);
+        enc.set_buffer(0, Some(&flags), 0);
+        enc.set_bytes(1, 4, (&MAX_TESS as *const u32).cast());
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(tetra(MAX_TESS)).div_ceil(128), 1, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        // SAFETY: the command completed and the buffer is still owned here.
+        assert_eq!(unsafe { flags.contents().cast::<u32>().read() }, 0);
         Ok(())
     }
 }

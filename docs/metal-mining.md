@@ -83,6 +83,10 @@ For a 30-minute comparison from a separate checkout, replace `--combined-triples
 
 Check the hostname and port to see which server accepted the connection. The dashboard updates them after each reconnect and shows the Suprnova region when space permits.
 
+Press **s** in the dashboard to switch between PPLNS and SOLO for this session. The footer uses the connected Suprnova port, even while the pool report is pending. The supervisor waits for outstanding share replies, then tries the same host first. It keeps the transport (TCP 7804 ↔ 7805 or TLS 7806 ↔ 7807). Regional failover stays within the selected mode. If you started on TCP 7801–7803, switching back restores those ports.
+
+Mining pauses briefly during the reconnect. Totals include both modes. A fresh launch uses the configured port again. The shortcut is available only while mining with an updated supervisor and an all-Suprnova endpoint list.
+
 The dashboard shows the **SafeTrade NEB/USDT price** in the upper right, with its 24-hour change when space permits. The viewer checks Suprnova’s public quote once a minute and marks it stale when it reaches one hour old. [NEB/USDT market](https://safetrade.com/exchange/NEB-USDT) · [Public quote feed](https://neb.suprnova.cc/api/pools/neb/price)
 
 GPU load covers the whole device. CPU load covers the miner, with 100% equal to one core. The dashboard abbreviates difficulty with K, M, G and T. A difficulty of 1G means one billion.

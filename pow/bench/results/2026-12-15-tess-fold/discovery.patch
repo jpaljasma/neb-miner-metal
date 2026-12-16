@@ -1,0 +1,316 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -417,6 +417,7 @@
+ // the unpublished suffix, including the very last entry of an allocation.
+ fn dispatch_builder(enc: &metal::ComputeCommandEncoderRef, state: &ComputePipelineState, entries: u32) {
+     let groups = if entries.is_multiple_of(4) && state.max_total_threads_per_threadgroup() >= 128 { 4 } else { 1 };
++    let groups = if MASK.load(std::sync::atomic::Ordering::Relaxed)&8!=0 {1}else{groups};
+     enc.dispatch_thread_groups(MTLSize::new(u64::from(entries) / groups, 1, 1), MTLSize::new(32 * groups, 1, 1));
+ }
+
+@@ -1867,3 +1868,67 @@
+         Ok(())
+     }
+ }
++
++static MASK: std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
++
++pub fn trial(slots:&mut [&mut MetalScanner;2],arms:Vec<u32>, blocks:u8, flags:u32)->Result<(),String>{
++    let mut miner=PairMiner::experiment();
++    miner.prepare(slots)?;
++    let mut libs=vec![];
++    for &arm in &arms {
++        let triple=if miner.scan.as_ref().unwrap().can_triple {1}else{0};
++        MASK.store(arm,std::sync::atomic::Ordering::Relaxed);
++        let shader=[&format!("#define OPT {arm}\n#define KEP1_ROW_BYTES {STRIDE}\n#define KEP1_HIDDEN_MASK {HIDDEN_MASK}\n#define TRIPLES {triple}\n")[..],BLAKE3_SHADER,include_str!("../../../../pow/gpu/tess_triples.metal")].join("\n");
++        let device=&slots[0].device;
++        let lib=device.new_library_with_source(&shader,&CompileOptions::new())?;
++        let pipeline=|name| device.new_compute_pipeline_state_with_function(lib.get_function(name,None)?.as_ref());
++        let p=pipeline("build_cached_pairs")?;
++        eprintln!("arm {arm} width {} max {} static {}",p.thread_execution_width(),p.max_total_threads_per_threadgroup(),p.static_threadgroup_memory_length());
++        libs.push(TripleBuilder {pairs:p,triples:pipeline("build_tess_triples")?,refresh:pipeline("tess_refresh")?,hidden:pipeline("tess_hidden_pairs")?, remap:pipeline("tess_remap")?});
++    }
++    for variant in 0..4 {
++        if (flags & (1<<variant))==0 {continue;}
++        let slot=variant%2;
++        let s=&mut slots[slot];
++        let rows=s.rows.as_mut().unwrap();
++        let c=rows.combos.as_mut().unwrap();
++        let triple=variant>=2;
++        let limit=(c.ranks.live_ids().len() as u32).min(742);
++        let mut t=Triples::allocate(&s.device,limit,None)?;
++        let cap=if triple {tetra(limit)}else{c.args[2]};
++        let len=cap.min(TRIPLE_SLICE);
++        if triple {
++            let b=t.submit(&s.queue,&libs[0],&rows.buffer,c.ranks.ids_buffer())?;
++            b.cmd.wait_until_completed();
++            assert_eq!(b.cmd.status(),MTLCommandBufferStatus::Completed);
++        }
++        for block in 0..=blocks {
++            let start=if cap==len {0}else{(u64::from(block)*1234567 % u64::from(cap-len+1)) as u32};
++            let mut reference=None;
++            for i in 0..arms.len(){
++                let j=(i+block as usize*5)%arms.len();
++                let j=if block%2==0 {j}else{arms.len()-1-j};
++                MASK.store(arms[j],std::sync::atomic::Ordering::Relaxed);
++                let pipe=&libs[j];
++                let begin=std::time::Instant::now();
++                let dest=if triple{
++                    t.ready=start;
++                    let b=t.submit(&s.queue,pipe,&rows.buffer,c.ranks.ids_buffer())?;
++                    b.cmd.wait_until_completed();
++                    assert_eq!(b.cmd.status(), MTLCommandBufferStatus::Completed);
++                    &t.values
++                }else{
++                    c.cached_pair_slice(&s.queue,&rows.buffer,pipe,start,len)?;
++                    &c.values
++                };
++                let dt=begin.elapsed().as_secs_f64();
++                let data=unsafe { std::slice::from_raw_parts(dest.contents().cast::<u8>().add(start as usize*32),len as usize*32) };
++                let hash=blake3::hash(data);
++                if let Some(old)=reference{assert_eq!(old,hash,"variant {variant} arm {} block {block}",arms[j]);}
++                reference=Some(hash);
++                println!("{variant},{block},{},{start},{len},{dt:.9},{:.3},{}",arms[j],len as f64/dt/1e6,hash);
++            }
++        }
++    }
++    Ok(())
++}
+--- a/node/crates/neb-gpuminer/examples/combined_pairs.rs
++++ b/node/crates/neb-gpuminer/examples/combined_pairs.rs
+@@ -20,7 +20,7 @@
+     use std::{env, fs, path::Path, time::Instant};
+     pub fn run() -> Result<(), String> {
+         let args: Vec<_> = env::args().collect();
+-        if args.len() != 3 || !enabled() {
++        if args.len() != 6 || !enabled() {
+             return Err("use NEB_COMBINED_PAIRS=1 combined_pairs DATASET FIXTURE_DIR".into());
+         }
+         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
+@@ -40,90 +40,12 @@
+             s.enable_screen();
+             s.set_combined_mode(true)?;
+             s.set_weights(&models[i])?;
+-            s.build_combos(0)?;
++
+             scanners.push(s);
+         }
+         eprintln!("setup {:.3}s", t.elapsed().as_secs_f64());
+         let [a, b] = scanners.as_mut_slice() else { unreachable!() };
+         let mut slots = [a, b];
+-        let mut arms = Vec::new();
+-        for i in 0..4 {
+-            arms.push(PairScan::new(slots[0], i & 1 != 0, i & 2 != 0)?);
+-        }
+-        let tables: Vec<_> = (0..2).map(|i| Table::build(&models[i], &*ds[i], 6, vec![]).unwrap()).collect();
+-        let mut scratch = vec![];
+-        for (start, count) in [(0, 65536), (u32::MAX - 2050, 2051)] {
+-            let mut h = std::array::from_fn(|i| i as u8);
+-            let mut expected = vec![];
+-            let mut tickets = vec![];
+-            for i in 0..count {
+-                let n = start + i;
+-                h[76..].copy_from_slice(&n.to_le_bytes());
+-                let key = *blake3::hash(&h).as_bytes();
+-                if (0..2).all(|slot| {
+-                    slot_indices(&key, slot, ds[slot].n())
+-                        .iter()
+-                        .filter(|&&r| tables[slot].live_rows()[r as usize])
+-                        .count()
+-                        <= 2
+-                }) {
+-                    expected.push(n);
+-                    let digests: [_; 2] =
+-                        std::array::from_fn(|slot| tables[slot].eval_slot(&key, slot, &mut scratch).digest);
+-                    tickets.push(combined_ticket(&digests, &key));
+-                }
+-            }
+-            for arm in &mut arms {
+-                let (hits, done) = arm.run(&mut slots, &h, start, count, &[255; 32])?;
+-                assert_eq!(done as usize, expected.len());
+-                assert_eq!(hits, expected);
+-                for target in tickets.iter().take(5) {
+-                    let want: Vec<_> = expected
+-                        .iter()
+-                        .zip(&tickets)
+-                        .filter_map(|(&n, t)| (t.iter().rev().cmp(target.iter().rev()).is_le()).then_some(n))
+-                        .collect();
+-                    assert_eq!(arm.run(&mut slots, &h, start, count, target)?.0, want);
+-                }
+-            }
+-            // Requiring equality and rejecting the predecessor proves all 256 bits
+-            // of the production arm's ticket, including the second ChaCha stream.
+-            for (&nonce, &ticket) in expected.iter().zip(&tickets) {
+-                assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &ticket)?, (vec![nonce], 1));
+-                let mut lower = ticket;
+-                for b in &mut lower {
+-                    *b = b.wrapping_sub(1);
+-                    if *b != 255 {
+-                        break;
+-                    }
+-                }
+-                if ticket != [0; 32] {
+-                    assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &lower)?, (vec![], 1));
+-                }
+-            }
+-            eprintln!("CPU parity {count} screened {} eligible", expected.len());
+-        }
+-        for block in 0..8 {
+-            let mut h = [0u8; 80];
+-            h[..32].copy_from_slice(blake3::hash(&[17, block]).as_bytes());
+-            let mut reference = None;
+-            for &arm in &[[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]][block as usize % 4] {
+-                let mut target = [255; 32];
+-                target[30..].fill(0);
+-                let now = Instant::now();
+-                let mut results = vec![];
+-                for i in 0..8 {
+-                    results.push(arms[arm].run(&mut slots, &h, i * CAP, CAP, &target)?);
+-                }
+-                let dt = now.elapsed().as_secs_f64();
+-                let done: u32 = results.iter().map(|r| r.1).sum();
+-                println!("{block},{arm},{},{done},{dt:.6},{:.2}", 8 * CAP, done as f64 / dt);
+-                if let Some(previous) = reference.as_ref() {
+-                    assert_eq!(&results, previous);
+-                }
+-                reference = Some(results);
+-            }
+-        }
+-        Ok(())
++        trial(&mut slots,args[3].split(",").map(|v|v.parse().unwrap()).collect(),args[4].parse().unwrap(),args[5].parse().unwrap())
+     }
+ }
+--- a/pow/gpu/tess_triples.metal
++++ b/pow/gpu/tess_triples.metal
+@@ -60,12 +60,20 @@
+ }
+
+ inline uint3 decode_tess(uint index, uint limit) {
++#if (OPT & 4)
++    // Estimate from (c+1)^3-(c+1) = 6*base, then correct by integer comparison.
++    uint hi=min(limit-1,uint(powr(float(6*index+1),1.0f/3.0f)));
++    while (triple_base(hi)>index) --hi;
++    while (hi+1<limit && triple_base(hi+1)<=index) ++hi;
++#else
+     uint hi=0, end=limit;
+     while (hi+1<end) {
+         uint mid=(hi+end)/2;
+         if (triple_base(mid)<=index) hi=mid;
+         else end=mid;
+     }
++
++#endif
+     uint pair=index-triple_base(hi);
+     uint mid=uint((sqrt(float(8*pair+1))-1.0f)*0.5f);
+     while (pair_base(mid)>pair) --mid;
+@@ -94,6 +102,38 @@
+         int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
+         sum+=triple_fold(grad,1,w);
+     }
++#if (OPT & 2)
++#if (OPT & 1)
++    // Eight signed shorts per aligned load. Layer boundaries at 80
++    // and 85 groups preserve weight modulo eight in every layer.
++    uint4 lower=0,upper=0;
++    #pragma clang loop unroll(full)
++    for (uint q=lane;q<165;q+=32) {
++        uint4 aa=((device const uint4 *)(a+160))[q];
++        uint4 bb=((device const uint4 *)(b+160))[q];
++        int4 l=int4(as_type<short4>(aa.xy))+int4(as_type<short4>(bb.xy));
++        int4 h=int4(as_type<short4>(aa.zw))+int4(as_type<short4>(bb.zw));
++        if (triple) {
++            uint4 cc=((device const uint4 *)(c+160))[q];
++            l+=int4(as_type<short4>(cc.xy));
++            h+=int4(as_type<short4>(cc.zw));
++        }
++        uint layer=q<80 ? 2 : (q<85 ? 3 : 4);
++        uint w=8*(q-(q<80 ? 0 : (q<85 ? 80 : 85)));
++        uint4 salt=uint4(0,1,2,3)+w+7919u*layer;
++        lower+=uint4(int4(short4(clamp(l,int4(-256),int4(256)))^short4(salt)));
++        upper+=uint4(int4(short4(clamp(h,int4(-256),int4(256)))^short4((salt+4u))));
++    }
++    lower+=simd_shuffle_xor(lower,4);
++    upper+=simd_shuffle_xor(upper,4);
++    uint4 v=(lane&4)?upper:lower;
++    v+=simd_shuffle_xor(v,2);
++    uint2 halves=(lane&2)?v.zw:v.xy;
++    halves+=simd_shuffle_xor(halves,1);
++    sum+=(lane&1)?halves.y:halves.x;
++
++
++#else
+     // Specialize once per pipeline. Both paths emit the same eight digest
+     // words, so a retained Kepler prefix can span builder changes.
+     // The aligned builder rows permit four signed shorts per load.
+@@ -105,7 +145,7 @@
+         if (triple) g+=int4(((device const short4 *)(c+160))[q]);
+         uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
+         uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
+-        conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);
++        conv4+=uint4(int4(short4(clamp(g,int4(-256),int4(256)))^short4((uint4(0,1,2,3)+w+7919u*layer))));
+     }
+     // Fold groups with equal weight mod 8. Select a component using
+     // lane bits 1 and 2, then move parity into bit 2 of the digest index.
+@@ -114,5 +154,62 @@
+     halves+=simd_shuffle_xor(halves,4);
+     uint word=(lane&4)?halves.y:halves.x;
+     sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
++
++#endif
++#else
++#if (OPT & 1)
++    // Eight signed shorts per aligned load. Layer boundaries at 80
++    // and 85 groups preserve weight modulo eight in every layer.
++    uint4 lower=0,upper=0;
++    #pragma clang loop unroll(full)
++    for (uint q=lane;q<165;q+=32) {
++        uint4 aa=((device const uint4 *)(a+160))[q];
++        uint4 bb=((device const uint4 *)(b+160))[q];
++        int4 l=int4(as_type<short4>(aa.xy))+int4(as_type<short4>(bb.xy));
++        int4 h=int4(as_type<short4>(aa.zw))+int4(as_type<short4>(bb.zw));
++        if (triple) {
++            uint4 cc=((device const uint4 *)(c+160))[q];
++            l+=int4(as_type<short4>(cc.xy));
++            h+=int4(as_type<short4>(cc.zw));
++        }
++        uint layer=q<80 ? 2 : (q<85 ? 3 : 4);
++        uint w=8*(q-(q<80 ? 0 : (q<85 ? 80 : 85)));
++        uint4 salt=uint4(0,1,2,3)+w+7919u*layer;
++        lower+=uint4(clamp(l,int4(-256),int4(256)))^salt;
++        upper+=uint4(clamp(h,int4(-256),int4(256)))^(salt+4u);
++    }
++    lower+=simd_shuffle_xor(lower,4);
++    upper+=simd_shuffle_xor(upper,4);
++    uint4 v=(lane&4)?upper:lower;
++    v+=simd_shuffle_xor(v,2);
++    uint2 halves=(lane&2)?v.zw:v.xy;
++    halves+=simd_shuffle_xor(halves,1);
++    sum+=(lane&1)?halves.y:halves.x;
++
++
++#else
++    // Specialize once per pipeline. Both paths emit the same eight digest
++    // words, so a retained Kepler prefix can span builder changes.
++    // The aligned builder rows permit four signed shorts per load.
++    // Widen before addition. Fold each signed weight with its own salt.
++    uint4 conv4=0;
++    #pragma clang loop unroll(full)
++    for (uint q=lane;q<330;q+=32) {
++        int4 g=int4(((device const short4 *)(a+160))[q])+int4(((device const short4 *)(b+160))[q]);
++        if (triple) g+=int4(((device const short4 *)(c+160))[q]);
++        uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
++        uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
++        conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);
++    }
++    // Fold groups with equal weight mod 8. Select a component using
++    // lane bits 1 and 2, then move parity into bit 2 of the digest index.
++    conv4+=simd_shuffle_xor(conv4,2);
++    uint2 halves=(lane&2)?conv4.zw:conv4.xy;
++    halves+=simd_shuffle_xor(halves,4);
++    uint word=(lane&4)?halves.y:halves.x;
++    sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
++
++#endif
++#endif
+     return sum;
+ }

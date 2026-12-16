@@ -19,8 +19,9 @@ import struct
 import sys
 import time
 
-from metal_pool_endpoints import (DEFAULT_STRATEGY, STRATEGIES, SUBSCRIBE_PARAMS, PoolSelector, PoolHealth,
-                                  open_pool, pool_endpoints, subscription, write_request as request)
+from metal_pool_endpoints import (DEFAULT_STRATEGY, OTHER_MODE, STRATEGIES, SUBSCRIBE_PARAMS, PoolSelector, PoolHealth,
+                                  endpoint_url, mode_request_path, open_pool, payout_mode, payout_pools,
+                                  pool_endpoints, subscription, write_request as request)
 
 ROOT = Path(__file__).resolve().parents[1]
 U256_MAX = (1 << 256) - 1
@@ -55,6 +56,12 @@ class Pause(Exception):
     """Operator requested exclusive GPU access for a benchmark."""
 
 
+@dataclass(frozen=True)
+class ModeSwitch:
+    target: str
+    path: Path
+
+
 class Monitor:
     def __init__(self, args):
         self.duration = args.duration
@@ -70,6 +77,16 @@ class Monitor:
                                           getattr(args, "pool_strategy", DEFAULT_STRATEGY))
         self.trace_tess_shares = getattr(args, "trace_tess_shares", False) and args.log is not None
         self.log = args.log.open("x", buffering=1) if args.log else None
+        self.payout_pools = payout_pools(self.pool_selector.endpoints) if self.log and self.duration else {}
+
+    def mode_control(self):
+        if not self.payout_pools:
+            return None
+        current = payout_mode(self.pool_selector.selected)
+        target = OTHER_MODE[current]
+        token = secrets.token_hex(16)
+        self.event("pool_mode_control", token=token)
+        return ModeSwitch(target, mode_request_path(Path(self.log.name), token))
 
     def event(self, event, **fields):
         self.counts[event] += 1
@@ -336,7 +353,7 @@ async def read_miner(reader):
     return message[0], message[1:]
 
 
-async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=False, health=None):
+async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=False, health=None, mode_control=None):
     reader, writer = pool
     miner_in, miner_out = worker
     try:
@@ -370,6 +387,7 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
     hint_key = None
     health_task = None
     switch_target = None
+    next_mode_check = 0
 
     def model_cache(slot):
         # neb-pool/1 deduplicates announcements by hash. Both pinned mainnet slots use KEP1.
@@ -454,9 +472,19 @@ async def session(pool, worker, login, monitor, hint_sink=None, *, share_timing=
             if draining and (not pending or now >= job_deadline):
                 return
             if health_task is not None and health_task.done():
-                switch_target = health_task.result()
+                target = health_task.result()
+                if switch_target is None:
+                    switch_target = target
                 health_task = None
+            if mode_control and authorized and not draining and now >= next_mode_check:
+                next_mode_check = now + 0.25
+                if mode_control.path.is_file():
+                    switch_target = mode_control
+                    mode_control = None
+                    monitor.event("pool_mode_switch", target=switch_target.target, awaiting=len(pending))
             if not draining and switch_target is not None and not pending and pool_flush is None:
+                if isinstance(switch_target, ModeSwitch):
+                    return switch_target
                 endpoint, latency = switch_target
                 monitor.event("pool_health_switch", current=health.selector.selected, target=endpoint,
                               stratum_subscribe_ms=round(latency, 3))
@@ -743,7 +771,8 @@ async def run(args, monitor):
                 await asyncio.gather(exited, return_exceptions=True)
         try:
             active = asyncio.create_task(session(pool, worker, login, monitor, proc.stdin, share_timing=share_timing,
-                                                 health=PoolHealth(monitor.pool_selector)))
+                                                 health=PoolHealth(monitor.pool_selector),
+                                                 mode_control=monitor.mode_control()))
             try:
                 done, _ = await asyncio.wait([log_reader, active], return_when=asyncio.FIRST_COMPLETED)
                 if log_reader in done and not active.done():
@@ -793,7 +822,14 @@ async def supervise(args, monitor):
             switch_target = await run(args, monitor)
             if switch_target is None:
                 return
-            monitor.pool_selector.prefer_health_target(*switch_target)
+            if isinstance(switch_target, ModeSwitch):
+                previous = monitor.pool_selector
+                monitor.pool_selector = PoolSelector(monitor.payout_pools[switch_target.target], previous.strategy,
+                                                     preferred_host=endpoint_url(previous.selected).hostname)
+                with contextlib.suppress(OSError):
+                    switch_target.path.unlink()
+            else:
+                monitor.pool_selector.prefer_health_target(*switch_target)
             failures = 0
         except Pause:
             if monitor.counts["accepted"] > accepted:

@@ -5,17 +5,68 @@ import struct
 import threading
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from test_metal_stratum import miner_log
 
 from mac_thermals import Thermals, _gpu_joules, _number, _sample, gpu_energy_reader
-from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, gpu_efficiency, miner_cpu_usage, read_events, work_time
+from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, gpu_efficiency, miner_cpu_usage, read_events, watch, work_time
+from metal_pool_endpoints import mode_request_path
 from suprnova_stats import PoolStatus
 
 
 class Dashboard(unittest.TestCase):
+    def test_s_key_requests_one_switch_for_current_connection(self):
+        token = "ab" * 16
+        for scheme, port, mode, target in (("tcp", 7804, "PPLNS", "SOLO"), ("ssl", 7807, "SOLO", "PPLNS")):
+            with self.subTest(port=port), TemporaryDirectory() as directory:
+                log = Path(directory) / "events.jsonl"
+                events = [dict(event="pool_selected", endpoint=f"stratum+{scheme}://neb.suprnova.cc:{port}"),
+                          dict(event="pool_mode_control", token=token), dict(event="authorized"),
+                          dict(event="job", slot=2, height=30420)]
+                log.write_text("".join(json.dumps(dict(utc="1970-01-01T00:01:00+00:00", connection=1, **row))
+                                       + "\n" for row in events))
+                screen = Mock()
+                screen.getmaxyx.return_value = (30, 120)
+                screen.getch.side_effect = [ord("s"), ord("s"), ord("q")]
+                with log.open("rb") as stream, patch("metal_tui.time.time", return_value=61), \
+                     patch("metal_tui.curses.curs_set"), patch("metal_tui.curses.has_colors", return_value=False), \
+                     patch("metal_tui.HardwareSampler") as sampler, patch("metal_tui.PricePoller") as prices:
+                    sampler.return_value.read.return_value = ("80%", "2%", Thermals())
+                    prices.return_value.read.return_value = None
+                    watch(screen, stream)
+                footer = [call.args[2] for call in screen.addnstr.call_args_list if call.args[0:2] == (29, 1)]
+                self.assertIn(f"{mode} · s switch to {target}", footer[0])
+                self.assertIn(f"Switching to {target}", footer[1])
+                self.assertEqual(set(log.parent.iterdir()), {log, mode_request_path(log, token)})
+
+    def test_switch_requires_current_official_port_and_live_control(self):
+        state = Session()
+        def event(name, conn=1, **fields):
+            state.update(dict(utc="1970-01-01T00:01:00+00:00", connection=conn, event=name, **fields))
+        event("pool_selected", endpoint="stratum+tcp://custom.example:7804")
+        event("pool_mode_control", token="ab" * 16)
+        event("job", slot=2, height=30420)
+        self.assertFalse(state.can_switch(60))
+        event("pool_selected", 2, endpoint="stratum+tcp://neb.suprnova.cc:7804")
+        event("job", 2, slot=2, height=30421)
+        self.assertFalse(state.can_switch(60))
+        event("pool_mode_control", 2, token="cd" * 16)
+        self.assertTrue(state.can_switch(60))
+        self.assertFalse(state.can_switch(81))
+        event("paused", 2)
+        self.assertFalse(state.can_switch(60))
+
+    def test_switch_hint_fits_and_pool_report_cannot_choose_the_mode(self):
+        for width in (28, 40, 58, 80, 120, 160):
+            hint, metrics = footer_labels(Thermals(81, 90, 50), "98%", "2%", width, PoolStatus("SOLO"), "PPLNS")
+            self.assertIn("PPLNS", hint)
+            self.assertTrue("s→SOLO" in hint or "s switch to SOLO" in hint)
+            self.assertLessEqual(cell_width(hint) + 2 + cell_width(metrics), width)
+
     def test_energy_units_and_missing_counter(self):
         for unit, count in (("J", 1), ("mJ", 1000), ("uJ", 10**6), ("µJ", 10**6), ("nJ", 10**9)):
             self.assertEqual(_gpu_joules(count, unit), 1)

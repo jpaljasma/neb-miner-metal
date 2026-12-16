@@ -22,6 +22,7 @@ SUPRNOVA_PORTS = {
     "stratum+tcp": {7801: "PPLNS", 7802: "PPLNS", 7803: "PPLNS", 7804: "PPLNS", 7805: "SOLO"},
     "stratum+ssl": {7806: "PPLNS", 7807: "SOLO"},
 }
+OTHER_MODE = {"PPLNS": "SOLO", "SOLO": "PPLNS"}
 DEFAULT_STRATEGY = "LowestTCPLatency"
 STRATUM_STRATEGY = "LowestStratumLatency"
 STRATEGIES = (DEFAULT_STRATEGY, STRATUM_STRATEGY, "LeastBusy")
@@ -86,6 +87,35 @@ def pool_endpoints(explicit=None, template=None):
     if url.hostname.rstrip(".") not in STRATUM_HOSTS:
         raise ValueError("pool template must use an official Suprnova NEB host")
     return tuple(f"{url.scheme}://{host}:{url.port}" for host in SUPRNOVA_HOSTS)
+
+
+def payout_mode(endpoint):
+    """The connected port determines the mode, even before the first pool report."""
+    try:
+        url = endpoint_url(endpoint)
+    except ValueError:
+        return None
+    if url.hostname.rstrip(".") in STRATUM_HOSTS:
+        return SUPRNOVA_PORTS[url.scheme][url.port]
+
+
+def payout_pools(endpoints):
+    """Keep the original PPLNS difficulty ports for the return trip."""
+    mode = payout_mode(endpoints[0])
+    if not mode or any(payout_mode(endpoint) != mode for endpoint in endpoints):
+        return {}
+    other = OTHER_MODE[mode]
+    scheme = endpoint_url(endpoints[0]).scheme
+    port = {"stratum+tcp": {"PPLNS": 7804, "SOLO": 7805},
+            "stratum+ssl": {"PPLNS": 7806, "SOLO": 7807}}[scheme][other]
+    return {mode: endpoints, other: pool_endpoints([f"{ep.rsplit(':', 1)[0]}:{port}" for ep in endpoints])}
+
+
+def mode_request_path(log, token):
+    # A fresh token per connection keeps old viewers from switching a later login.
+    if not isinstance(token, str) or len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+        raise ValueError("invalid pool switch token")
+    return log.with_name(f".neb-switch-{token}")
 
 
 async def open_pool(endpoint):
@@ -207,9 +237,10 @@ async def measure_endpoints(endpoints, strategy):
 
 
 class PoolSelector:
-    def __init__(self, endpoints, strategy):
+    def __init__(self, endpoints, strategy, *, preferred_host=None):
         self.endpoints = endpoints
         self.strategy = strategy
+        self.preferred_host = preferred_host
         self.failures = Counter()
         self.selected = None
         self.authorization_refusals = set()
@@ -284,6 +315,15 @@ class PoolSelector:
             return self.record_selection(pool, event, endpoint=endpoint, strategy=self.strategy, metric="pinned")
 
         skip = None
+        if self.preferred_host is not None:
+            host, self.preferred_host = self.preferred_host, None
+            endpoint = next((ep for ep in self.eligible_endpoints() if endpoint_url(ep).hostname == host), None)
+            if endpoint is not None:
+                pool = await self.try_dial(endpoint, self.strategy, event, dial)
+                if pool is not None:
+                    return self.record_selection(pool, event, endpoint=endpoint, strategy=self.strategy,
+                                                 metric="pinned", reason="payout_switch")
+                skip = endpoint
         if preferred is not None:
             endpoint, ms = preferred
             if endpoint in self.eligible_endpoints():

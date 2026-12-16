@@ -47,7 +47,9 @@ The launcher defaults to `neb.suprnova.cc:7804` for a 24-hour PPLNS session. Add
 
 Allow up to 5.35 GiB per triple table plus scratch space. Two tables can coexist during updates. Use `--combined-pairs` to save memory.
 
-Press **Control-C** in the worker window to stop mining. **q** closes only the dashboard.
+When the [dashboard](docs/metal-mining.md#dashboard) offers the shortcut, press **s** to switch between PPLNS and SOLO. Mining pauses briefly while the worker reconnects. The next launch uses your configured port.
+
+Press **q** to close just the dashboard or **Control-C** in the worker window to stop mining.
 
 ## M1 Max performance
 
@@ -57,6 +59,8 @@ One live session averaged **119.19 MH/s** during active mining. Sky Search was i
 
 *AI-edited dashboard view at 10m 28s. The readings match the original capture.*
 
-A [five-minute offline replay](pow/bench/results/2026-12-13-kepler-batches/README.md) averaged **121.30 MH/s** including startup, with triples and four Sky threads processing synthetic data. Rates vary with model weights and how often they change.
+A [five-minute offline replay](pow/bench/results/2026-12-13-kepler-batches/README.md) averaged **121.30 MH/s** including startup, with triples and four Sky threads processing synthetic data.
+
+Faster TESS triple construction raised completed tickets per second by **3.04%** and **2.94%** in [two paired offline tests](pow/bench/results/2026-12-15-tess-fold/README.md#whole-worker-confirmation). Both included startup and a model change. The benefit depends on how often the worker rebuilds the table.
 
 [Mining guide](docs/metal-mining.md) · [CPU verification](docs/metal-mining.md#verify-the-build-offline) · [NEB 1.1.0 compatibility](docs/metal-combined-ticket.md) · [Upstream NEB](https://github.com/SilasEigen/neb) · [Apache 2.0](LICENSE)
