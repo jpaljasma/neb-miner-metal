@@ -26,6 +26,8 @@ import sys
 
 command = Path(sys.argv[0]).name
 if command == "pgrep":
+    if os.environ.get("FAKE_PGREP_ERROR"):
+        sys.exit(3)
     if not os.environ.get("FAKE_ACTIVE_LOG"):
         sys.exit(1)
     print("12345")
@@ -54,6 +56,7 @@ class Launcher(unittest.TestCase):
         self.launcher = self.root / "start-neb.command"
         self.env = dict(os.environ, FAKE_TERMINALS=str(self.transcript), PYTHONDONTWRITEBYTECODE="1")
         self.env.pop("FAKE_ACTIVE_LOG", None)
+        self.env.pop("FAKE_PGREP_ERROR", None)
         (self.root / "tools").mkdir()
         for name in TOOLS:
             shutil.copy(ROOT / "tools" / name, self.root / "tools" / name)
@@ -139,10 +142,23 @@ class Launcher(unittest.TestCase):
         worker, dashboard = self.terminals()
         self.assertIn("NEB_COMBINED_PAIRS=1", worker)
         self.assertIn("NEB_CACHE_EXPERIMENT=triples", worker)
+        self.assertNotIn("--thermal-helpers", worker)
         self.assertEqual(worker[worker.index("--duration") + 1], "86400")
         self.assertEqual(worker[worker.index("--sky-threads") + 1], "4")
         self.assertNotIn("--trial-baseline-log", worker)
         self.assertNotIn("NEB_CACHE_EXPERIMENT=triples", dashboard)
+
+    def test_thermal_helpers_require_triples_and_only_reach_supervisor(self):
+        for args in ([], ["--combined-pairs"]):
+            result = self.launch("--thermal-helpers", *args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires --combined-triples", result.stderr)
+        for option in ("--combined-triples", "--trial-30m"):
+            run = self.launch("--thermal-helpers", option)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            worker, dashboard = self.terminals()[-2:]
+            self.assertIn("--thermal-helpers", worker)
+            self.assertNotIn("--thermal-helpers", dashboard)
 
     def test_pair_request_does_not_silently_attach_to_existing_worker(self):
         self.running(pools=[EU])
@@ -167,9 +183,47 @@ class Launcher(unittest.TestCase):
         self.assertIn("supervisor is active", run.stderr)
         self.assertEqual(self.terminals(), [])
 
-    def test_trial_owns_duration_and_passes_explicit_baseline(self):
+    def test_stopped_baseline_runs_standalone_without_touching_old_log(self):
+        log = self.root / "pool-stopped/events.jsonl"
+        log.parent.mkdir()
+        log.write_text('{"event":"summary"}\n')
+        run = self.launch("--trial-30m", str(log))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("standalone trial", run.stdout)
+        worker, _ = self.terminals()
+        self.assertEqual(worker[worker.index("--duration") + 1], "1800")
+        self.assertIn("NEB_CACHE_EXPERIMENT=triples", worker)
+        self.assertNotIn("--trial-baseline-log", worker)
+        self.assertNotIn("--sky", worker)
+        self.assertEqual(log.read_text(), '{"event":"summary"}\n')
+        self.assertFalse((log.parent / "PAUSE").exists())
+
+    def test_missing_baseline_runs_standalone_only_when_idle(self):
+        log = self.root / "pool-gone/events.jsonl"
+        self.running()
+        run = self.launch("--trial-30m", str(log))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(self.terminals(), [])
+        self.env.pop("FAKE_ACTIVE_LOG")
+        run = self.launch("--trial-30m", str(log))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        worker, _ = self.terminals()
+        self.assertNotIn("--trial-baseline-log", worker)
+
+    def test_trial_does_not_assume_idle_when_process_check_fails(self):
         log = self.root / "events.jsonl"
         log.write_text("{}\n")
+        self.env["FAKE_PGREP_ERROR"] = "1"
+        run = self.launch("--trial-30m", str(log))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Could not check", run.stderr)
+        self.assertEqual(self.terminals(), [])
+
+    def test_trial_owns_duration_and_passes_explicit_baseline(self):
+        log = self.root / "other/build/pool-active/events.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text('{"event":"miner_started","pid":1234}\n')
+        self.env["FAKE_ACTIVE_LOG"] = str(log)
         run = self.launch("--trial-30m", str(log), "--sky", "http://localhost", "--sky-threads", "4")
         self.assertEqual(run.returncode, 0, run.stderr)
         worker, dashboard = self.terminals()

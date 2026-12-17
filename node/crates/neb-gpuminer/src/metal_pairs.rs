@@ -889,11 +889,18 @@ pub(crate) struct PairMiner {
     screened_since_audit: u64,
     chunk: u32,
     dense_kepler: bool,
+    #[cfg(target_arch = "aarch64")]
+    helper_limit: Option<assist::HelperLimit>,
 }
 
 impl PairMiner {
     pub(crate) fn experiment() -> Self {
-        Self { options: Options::experiment(), ..Self::default() }
+        Self {
+            options: Options::experiment(),
+            #[cfg(target_arch = "aarch64")]
+            helper_limit: assist::HelperLimit::from_env(),
+            ..Self::default()
+        }
     }
     pub(crate) fn disable(&mut self, reason: &str) {
         self.disabled = true;
@@ -1226,8 +1233,11 @@ impl PairMiner {
         #[cfg(target_arch = "aarch64")]
         if RECOVER || !self.options.triples {
             drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
-        } else if let Some((len, hits, done)) = assist::split(slots, header, start, count, self.chunk, target, drive)? {
-            complete(len, (hits, done))?;
+        } else {
+            let helpers = self.helper_limit.as_mut().map_or(assist::MAX_HELPERS, assist::HelperLimit::current);
+            if let Some((len, hits, done)) = assist::split(slots, header, range, self.chunk, helpers, target, drive)? {
+                complete(len, (hits, done))?;
+            }
         }
         Ok(())
     }

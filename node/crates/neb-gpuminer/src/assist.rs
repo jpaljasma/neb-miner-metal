@@ -213,6 +213,51 @@ fn cpu(t: &[View<'_>; 2], args: &[u32; 41], start: u32, count: u32, target: &[u8
     done
 }
 
+pub(super) const MAX_HELPERS: u8 = 6;
+
+// A private, single-byte supervisor heartbeat. Read only at reservation
+// boundaries, never while workers are claiming tiles from a shared cursor.
+pub(super) struct HelperLimit {
+    path: std::path::PathBuf,
+    next: std::time::Instant,
+    count: u8,
+}
+
+impl HelperLimit {
+    pub(super) fn from_env() -> Option<Self> {
+        let path = std::env::var_os("NEB_METAL_HELPER_LIMIT_FILE")?.into();
+        Some(Self { path, next: std::time::Instant::now(), count: MAX_HELPERS })
+    }
+
+    fn read(&self) -> Option<u8> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.len() != 1 || meta.modified().ok()?.elapsed().ok()?.as_secs() >= 15 {
+            return None;
+        }
+        let mut byte = [0];
+        file.read_exact(&mut byte).ok()?;
+        match byte[0] {
+            b'0' | b'2' | b'4' | b'6' => Some(byte[0] - b'0'),
+            _ => None,
+        }
+    }
+
+    pub(super) fn current(&mut self) -> u8 {
+        let now = std::time::Instant::now();
+        if now >= self.next {
+            self.next = now + std::time::Duration::from_secs(1);
+            let count = self.read().unwrap_or(MAX_HELPERS);
+            if count != self.count {
+                eprintln!("Metal CPU helper limit {count}");
+                self.count = count;
+            }
+        }
+        self.count
+    }
+}
+
 // The GPU owns the prefix and always keeps at least one partial dispatch.
 // Freeze the end atomically before the last submission or an overflow replay.
 // A canceled scan drops every speculative CPU hit.
@@ -220,14 +265,16 @@ type Suffix = (u32, Vec<u32>, u32);
 pub(super) fn split(
     slots: &mut [&mut MetalScanner; 2],
     header: &[u8; 80],
-    start: u32,
-    count: u32,
+    range: (u32, u32),
     chunk: u32,
+    helpers: u8,
     target: &[u8; 32],
     mut run: impl FnMut(&mut [&mut MetalScanner; 2], &AtomicU32) -> Result<bool, String>,
 ) -> Result<Option<Suffix>, String> {
     const TILE: u32 = 8192;
-    if count < 8 * chunk
+    let (start, count) = range;
+    if helpers == 0
+        || count < 8 * chunk
         || !count.is_multiple_of(chunk)
         || slots.iter().any(|s| {
             s.rows.as_ref().and_then(|r| r.combos.as_ref()).is_none_or(|c| {
@@ -249,7 +296,7 @@ pub(super) fn split(
     let cursor = &AtomicU32::new(count);
     std::thread::scope(|scope| {
         let mut workers = vec![];
-        for _ in 0..6 {
+        for _ in 0..helpers {
             let f = move || {
                 crate::scheduling::mining();
                 let mut hits = vec![];
@@ -281,6 +328,30 @@ pub(super) fn split(
         hits.sort_unstable();
         Ok((status? && len != 0).then_some((len, hits, done)))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn helper_limit_only_accepts_fresh_single_byte_caps() {
+    use std::time::{Duration, Instant, SystemTime};
+    let path = std::env::temp_dir().join(format!("neb-helper-test-{}", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let mut limit = HelperLimit { path, next: Instant::now(), count: MAX_HELPERS };
+    for cap in [0, 2, 4, 6] {
+        std::fs::write(&limit.path, [b'0' + cap]).unwrap();
+        assert_eq!(limit.read(), Some(cap));
+    }
+    for input in ["", "0\n", "3", "8", "x"] {
+        std::fs::write(&limit.path, input).unwrap();
+        assert_eq!(limit.read(), None);
+    }
+    std::fs::write(&limit.path, b"0").unwrap();
+    assert_eq!(limit.current(), 0);
+    file.set_modified(SystemTime::now() - Duration::from_secs(16)).unwrap();
+    limit.next = Instant::now();
+    assert_eq!(limit.current(), MAX_HELPERS);
+    std::fs::remove_file(&limit.path).unwrap();
+    assert_eq!(limit.read(), None);
 }
 
 #[cfg(test)]

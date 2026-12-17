@@ -10,12 +10,70 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
-from test_metal_stratum import miner_log
+from test_metal_stratum import miner_log, thermal_helpers
 
-from mac_thermals import Thermals, _gpu_joules, _number, _sample, gpu_energy_reader
+from mac_thermals import (ThermalHelpers, Thermals, _gpu_joules, _number, _sample, gpu_energy_reader,
+                          gpu_throttle_reader, gpu_throttle_status)
 from metal_tui import HardwareSampler, Session, cell_width, compact_difficulty, draw, footer_labels, gpu_efficiency, MinerCPU, read_events, watch, work_time
 from metal_pool_endpoints import mode_request_path
 from suprnova_stats import PoolStatus
+
+
+class HelperControl(unittest.TestCase):
+    def test_step_down_and_slower_recovery(self):
+        policy = ThermalHelpers()
+        sample = {("GPU_CLTM", "P5"): 0, ("GPU_CLTM", "NO_CLTM"): 0,
+                  ("PMU_RC", "NONE"): 0, ("Throttle", "Total"): 0}
+
+        def tick(hot=False, other=False):
+            old = sample.copy()
+            sample["GPU_CLTM", "NO_CLTM"] += 1
+            sample["PMU_RC", "NONE"] += 1
+            sample["GPU_CLTM", "P5"] += int(hot)
+            sample["Throttle", "Total"] += int(other)
+            return policy.update(old, sample)
+
+        self.assertEqual(tick(True), 6)
+        self.assertIsNone(policy.update(sample, sample))
+        self.assertEqual([tick(True, True) for _ in range(8)], [6, 4, 4, 2, 2, 0, 0, 0])
+        self.assertEqual([tick(other=True) for _ in range(6)], [0]*6)
+        self.assertEqual([tick() for _ in range(4)], [0]*4)
+        self.assertIsNone(policy.update(sample, None))
+        self.assertIsNone(policy.update(sample, dict.fromkeys(sample, 0)))
+        self.assertEqual([tick() for _ in range(16)], [0]*4 + [2]*5 + [4]*5 + [6]*2)
+
+    def test_heartbeat_cleanup_and_unsupported_telemetry(self):
+        async def run():
+            event = Mock()
+            with patch("mac_thermals.gpu_throttle_reader") as reader:
+                reader.return_value.__enter__.return_value = None
+                async with thermal_helpers(event) as path:
+                    self.assertIsNone(path)
+                event.assert_called_once_with("thermal_helpers_unavailable")
+                reader.return_value.__enter__.return_value = Mock(
+                    side_effect=[{("PWRCTRL", "CLTMLIMI"): n} for n in range(3)])
+                heartbeat = asyncio.Event()
+                async def step(seconds):
+                    if reader.return_value.__enter__.return_value.call_count == 3:
+                        heartbeat.set()
+                        await asyncio.Future()
+                with patch("test_metal_stratum.asyncio.sleep", step):
+                    async with thermal_helpers(event) as path:
+                        await asyncio.wait_for(heartbeat.wait(), 1)
+                        self.assertEqual(path.read_bytes(), b"4")
+                    self.assertFalse(path.parent.exists())
+        asyncio.run(run())
+
+    def test_dashboard_tracks_applied_cap_until_reap(self):
+        s = Session()
+        def emit(event, **fields):
+            s.update(dict(event=event, utc="2026-12-16T12:00:00+00:00", **fields))
+        emit("miner_started", thermal_helpers=True)
+        self.assertEqual(s.helper_limit, 6)
+        emit("miner_message", message="Metal CPU helper limit 0")
+        self.assertEqual(s.helper_limit, 0)
+        emit("miner_reaped")
+        self.assertIsNone(s.helper_limit)
 
 
 class Dashboard(unittest.TestCase):
@@ -74,6 +132,51 @@ class Dashboard(unittest.TestCase):
         self.assertIsNone(_gpu_joules(1, "mW"))
         with patch("mac_thermals.ct.CDLL", side_effect=OSError), gpu_energy_reader() as reader:
             self.assertIsNone(reader)
+        with patch("mac_thermals.ct.CDLL", side_effect=OSError), gpu_throttle_reader() as reader:
+            self.assertIsNone(reader)
+
+    def test_gpu_throttle_uses_only_new_events_and_residency(self):
+        old = {("Throttle", "Total"): 10, ("Throttle", "HWPI"): 10,
+               ("PMU_RC", "NONE"): 500, ("PMU_RC", "GPU0_TH"): 30, ("PMU_RC", "INVALID"): 0,
+               ("GPU_CLTM", "P6"): 200, ("PWRCTRL", "PPMLIMIT"): 50}
+        quiet = {**old, ("PMU_RC", "NONE"): 600}
+        self.assertEqual(gpu_throttle_status(old, quiet), "No throttle reported")
+        for key, label in [
+            (("Throttle", "Total"), "Throttled · reason unknown"),
+            (("Throttle", "HWPI"), "Throttled · HWPI"),
+            (("PMU_RC", "GPU0_TH"), "Throttled · GPU0_TH"),
+            (("GPU_CLTM", "P6"), "Thermal control (CLTM)"),
+            (("PWRCTRL", "PPMLIMIT"), "Power limit (PPM)"),
+            (("PMU_RC", "INVALID"), None),
+        ]:
+            with self.subTest(key=key):
+                event = {**quiet, key: old[key] + 1}
+                self.assertEqual(gpu_throttle_status(old, event), label)
+                self.assertEqual(gpu_throttle_status(event, {**event, ("PMU_RC", "NONE"): 700}),
+                                 "No throttle reported")
+        for before, after in [(None, quiet), (old, None), (old, old), (quiet, old),
+                              (old, {**quiet, ("Throttle", "Total"): 0}),
+                              (old, {("PMU_RC", "NONE"): 600})]:
+            self.assertIsNone(gpu_throttle_status(before, after))
+
+    def test_efficiency_reports_throttling_independently_of_heat_and_energy(self):
+        state = Session()
+        state.update(dict(event="job", utc="1970-01-01T00:00:01+00:00", slot=2, height=30420))
+        state.ticket_samples.extend([(2, 1), (4, 240_000_001)])
+
+        def render(width, status, energy=(), now=4):
+            screen = Mock()
+            screen.getmaxyx.return_value = (24, width)
+            draw(screen, state, "99%", (1, 2, 3), now, thermals=Thermals(gpu_c=101, throttle=status),
+                 energy=energy)
+            return " ".join(c.args[2][:c.args[3]] for c in screen.addnstr.call_args_list)
+
+        energy = [(2, 20), (3, 60), (4, 100)]
+        self.assertIn("3.00 MH/W · 40.0 W · No throttle reported", render(90, "No throttle reported", energy))
+        self.assertIn("Throttle —", render(90, None, energy))
+        self.assertIn("— · Throttled · HWPI", render(90, "Throttled · HWPI"))
+        self.assertIn("3.00 MH/W · 40.0 W · Limit HWPI", render(42, "Throttled · HWPI", energy))
+        self.assertNotIn("Throttled", render(90, "Throttled · HWPI", now=40))
 
     def test_efficiency_interpolates_energy_and_waits_for_complete_samples(self):
         tickets = [(1.5, 100), (3.5, 240_000_100)]
