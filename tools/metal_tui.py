@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import curses
@@ -18,7 +18,8 @@ import threading
 import time
 import unicodedata
 
-from mac_thermals import Thermals, gpu_energy_reader, read_thermals
+from mac_thermals import (Thermals, gpu_energy_reader, gpu_throttle_reader,
+                          gpu_throttle_status, read_thermals)
 from metal_pool_endpoints import OTHER_MODE, endpoint_url, mode_request_path, payout_mode
 from neb_price import PricePoller, STALE_SECONDS
 from solo_odds import chance_of_block, decode_target
@@ -131,6 +132,7 @@ class Session:
         self.conn = 0
         self.pool_worker = self.authorized_at = self.last_work = None
         self.pid = self.sky_threads = self.sky_sample = self.sky_activity = None
+        self.helper_limit = None
         self.sky_events = False
         self.recent = deque(maxlen=12)
         self.solo_started = self.solo_sample_at = self.block_target = None
@@ -145,6 +147,7 @@ class Session:
         if conn != self.conn or name in ("start", "miner_started", "miner_reaped", "paused", "reconnect",
                                          "error", "mining_deadline", "summary"):
             self.ticket_samples.clear()
+            self.helper_limit = None
         if conn != self.conn:
             self.authorized_at = self.last_work = None
             self.pool_server = None
@@ -205,6 +208,7 @@ class Session:
             self.pool_server = None
         elif name == "miner_started":
             self.pid = r.get("pid")
+            self.helper_limit = 6 if r.get("thermal_helpers") else None
             self.sky_sample = self.sky_activity = None
             self.sky_events = False
         elif name == "miner_reaped":
@@ -307,6 +311,8 @@ class Session:
             message = f"{label} block candidate"
         elif name == "miner_message":
             msg = r.get("message", "")
+            if self.helper_limit is not None and msg in {f"Metal CPU helper limit {n}" for n in (0, 2, 4, 6)}:
+                self.helper_limit = int(msg[-1])
             if msg.startswith("active scanner slot "):
                 fields = msg.split()
                 if len(fields) == 5 and fields[4] in SCANNER_MODES.get(fields[3], ()):
@@ -479,6 +485,17 @@ def gpu_efficiency(tickets, energy, now):
     return f"{(after - before) / 1e6 / joules:.2f} MH/W · {joules / (finish - start):.1f} W"
 
 
+def efficiency_label(efficiency, throttle, width):
+    status = throttle or "Throttle —"
+    short = "Throttle none" if status == "No throttle reported" else status.replace("Throttled · ", "Limit ")
+    for reading in (efficiency, efficiency.split(" · ")[0]):
+        for label in (status, short):
+            combined = f"{reading} · {label}"
+            if len(combined) <= width:
+                return combined
+    return short if throttle and throttle != "No throttle reported" else efficiency
+
+
 class HardwareSampler:
     """One background reader for the viewer. Curses only reads completed samples."""
     def __init__(self):
@@ -491,10 +508,13 @@ class HardwareSampler:
     def _run(self):
         next_sensors = 0
         miner_cpu = MinerCPU()
-        with gpu_energy_reader() as read_energy:
+        previous = None
+        with gpu_energy_reader() as read_energy, gpu_throttle_reader() as read_throttle:
             while not self._stop.is_set():
                 started = time.monotonic()
                 active, pid = self._target
+                if not active or not pid or (self._sample and self._sample[1] != pid):
+                    previous = None
                 try:
                     joules = read_energy() if active and read_energy else None
                 except (OSError, ValueError, AttributeError):
@@ -506,9 +526,17 @@ class HardwareSampler:
                     history = ()
                 self.energy = () if joules is None else (*history[-15:], (stamp, joules))
                 if started >= next_sensors:
+                    try:
+                        current = read_throttle() if active and pid and read_throttle else None
+                    except (OSError, ValueError, AttributeError):
+                        current = None
+                    if self._sample and started - self._sample[0] > 10:
+                        previous = None
+                    throttle = gpu_throttle_status(previous, current)
+                    previous = current
                     gpu = device_usage() if active else "—"
                     cpu = miner_cpu.read(pid if active else None)
-                    self._sample = (started, pid, gpu, cpu, read_thermals())
+                    self._sample = (started, pid, gpu, cpu, replace(read_thermals(), throttle=throttle))
                     next_sensors = started + 5
                 interval = 1 if active and read_energy else 5
                 self._stop.wait(max(0, interval - (time.monotonic() - started)))
@@ -522,6 +550,8 @@ class HardwareSampler:
         if sample is None or time.monotonic() - sample[0] > 10:
             return "—", "—", Thermals()
         _, sampled_pid, gpu, cpu, thermals = sample
+        if not active or pid != sampled_pid:
+            thermals = replace(thermals, throttle=None)
         return gpu if active else "—", cpu if active and pid == sampled_pid else "—", thermals
 
     def close(self):
@@ -624,6 +654,9 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             text = "".join(c if c.isprintable() else " " for c in str(value))
             screen.addnstr(y, x, text, max(0, min(width-x-1, length if length is not None else width)), style)
     green, dim, alert = colors
+    cpu_row = f"CPU   {cpu}"
+    if s.helper_limit is not None:
+        cpu_row += f" · helper cap {s.helper_limit}"
     def footer():
         mode = s.mode if s.can_switch(now) else None
         hint, metrics = footer_labels(thermals, gpu, cpu, width - 2, pool_status, mode, s.switching)
@@ -637,7 +670,12 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
     active_slot = s.slot if status == "Mining" else None
     combined = s.slot == COMBINED_SLOT or (s.slot is None and s.models[COMBINED_SLOT].height is not None)
     slots = (COMBINED_SLOT,) if combined else (0, 1)
-    efficiency = gpu_efficiency(s.ticket_samples, energy, now) if active_slot == COMBINED_SLOT else "—"
+    compact = width < 58 or height < 18
+    panel_width = min(width - 2, 140)
+    efficiency = "—"
+    if active_slot == COMBINED_SLOT:
+        efficiency = efficiency_label(gpu_efficiency(s.ticket_samples, energy, now), thermals.throttle,
+                                      width - 9 if compact else panel_width - 16)
     server = s.pool_server if not stale else None
     sky = None
     sky_style = dim
@@ -648,7 +686,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
         sky_style = alert if phase == "BACKOFF" else green
     elif s.sky_threads == 0:
         sky = "SKY SEARCH  OFF"
-    if width < 58 or height < 18:
+    if compact:
         status_text = f"NEB · {status}"
         put(0, 0, status_text, alert if stale else green)
         label = price_label(quote, width - len(status_text) - 3, now)
@@ -672,7 +710,7 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             put(hardware_y, 0, server_label(server, width-1), dim)
             hardware_y += 1
         put(hardware_y, 0, f"GPU   {gpu}", dim)
-        put(hardware_y+1, 0, f"CPU   {cpu}", dim)
+        put(hardware_y+1, 0, cpu_row, dim)
         if sky:
             put(hardware_y+2, 0, sky, sky_style)
         put(hardware_y+3, 0, s.solo_advisory(now, width - 1), dim)
@@ -719,14 +757,13 @@ def draw(screen, s, gpu, colors, now, cpu="—", thermals=Thermals(), pool_statu
             detail = countdown
         put(0, 23, detail, dim, title_space)
     put(1, telemetry_x, f"GPU   {gpu}", dim)
-    put(2, telemetry_x, f"CPU   {cpu}", dim)
+    put(2, telemetry_x, cpu_row, dim)
     if sky:
         put(3, telemetry_x, sky, sky_style)
     if s.sky_sample is not None:
         sample = s.sky_sample
         unit = "batch" if sample["batches"] == 1 else "batches"
         put(4, telemetry_x, f"{sample['curves']:,} curves · {sample['batches']:,} {unit}", dim)
-    panel_width = min(width - 2, 140)
     left = (panel_width - 1) // 2
     for i in slots:
         model = s.models[i]

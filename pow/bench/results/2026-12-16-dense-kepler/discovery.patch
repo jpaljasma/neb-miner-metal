@@ -1,0 +1,192 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -36,6 +36,7 @@
+     first: Option<ComputePipelineState>,
+     layout: RankLayout,
+     can_triple: bool,
++    diagonal: bool,
+     output: Output,
+     next: Option<Output>,
+     pending: Buffer,
+@@ -102,7 +103,9 @@
+         debug_assert!(!dedicated || split);
+         debug_assert!(!can_triple || dedicated);
+         let device = &s.device;
++        let diagonal = arm() & 4 != 0 && can_triple && s.dataset.n() == 13_404 && is_m1_max(&s.device);
+         let mut source = [
++            &format!("#define DIAGONAL {}\n", diagonal as u8)[..],
+             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
+             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
+             &format!("#define DEDICATED {}\n", dedicated as u8)[..],
+@@ -188,6 +191,7 @@
+                 header_cache: None,
+                 first,
+                 can_triple,
++                diagonal,
+                 layout: if dedicated { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
+                 groups,
+                 triple_builder,
+@@ -223,6 +227,9 @@
+         second: bool,
+         target: &[u8; 32],
+     ) -> Result<Submitted, String> {
++        if self.diagonal && slots[0].dataset.n() != 13_404 {
++            return Err("unexpected Kepler sample count".into());
++        }
+         let limit = if self.first.is_some() { MAX_SCREEN } else { CAP };
+         if count == 0 || count > limit || start as u64 + count as u64 > 1 << 32 {
+             return Err("invalid combined pair range".into());
+@@ -725,7 +732,7 @@
+             enc.set_buffer(3, Some(&self.values), 0);
+             if let Some(old) = &self.reuse {
+                 params[2] = old.ready;
+-                params[3] = 6000;
++                params[3] = 6656;
+                 enc.set_buffer(4, Some(&old.ranks), 0);
+                 enc.set_buffer(5, Some(&old.old_values), 0);
+             } else {
+@@ -881,6 +888,7 @@
+     audited: bool,
+     screened_since_audit: u64,
+     chunk: u32,
++    tune: Tune,
+ }
+
+ impl PairMiner {
+@@ -894,8 +902,9 @@
+     }
+
+     fn prepare(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Result<Option<Plan>, String> {
++        let dense = arm() & 1 != 0 && self.options.triples && slots[0].dataset.n() == 13_404 && is_m1_max(&slots[0].device);
+         let mut probability = 1.;
+-        for s in slots.iter() {
++        for (slot,s) in slots.iter().enumerate() {
+             let Some(rows) = s.rows.as_ref() else { return Ok(None) };
+             let n = rows.live.len();
+             if !s.combined
+@@ -911,13 +920,13 @@
+                 .combos
+                 .as_ref()
+                 .map_or_else(|| rows.live.iter().filter(|&&v| v).count(), |c| c.ranks.live_ids().len());
+-            if active > 6000 {
++            if active > if dense && slot==0 {6656} else {6000} {
+                 return Ok(None);
+             }
+             probability *= eligibility(active, n, active * (active + 1) / 2);
+         }
+         // At 500 million screens/s a 0.5% joint rate yields 2.5 million tickets/s.
+-        if probability < 0.005 {
++        if probability < if dense {0.002} else {0.005} {
+             return Ok(None);
+         }
+         for (i, s) in slots.iter_mut().enumerate() {
+@@ -1029,7 +1038,7 @@
+         }
+         // A synchronous slice has advanced the prefix. Recheck the job before
+         // building more, without reserving an expensive exhaustive batch.
+-        if available < 0.004 {
++        if available < if dense && probability < 0.005 {0.0018} else {0.004} {
+             return Ok(self.options.triples.then_some(Plan::Building));
+         }
+         let recover = settled
+@@ -1096,12 +1105,13 @@
+         let scan = if RECOVER { self.recovery.as_mut().map(|r| &mut r.scan) } else { self.scan.as_mut() }
+             .ok_or("combined screen not ready")?;
+         let period = crate::AUDIT_BATCHES * u64::from(CAP);
++        if !self.audited { self.tune=Tune::default(); }
+         if !self.audited || self.screened_since_audit + u64::from(count) > period {
+             self.screened_since_audit = 0;
+             // Select the audit nonce independently using the CPU's ChaCha8 and
+             // the ready prefix of each table. Exercise both target boundaries.
+             let mut h = *header;
+-            let nonce = (0..if RECOVER { 16384 } else { 4096 })
++            let nonce = (0..if RECOVER || arm() & 1 != 0 { 16384 } else { 4096 })
+                 .map(|i| start.wrapping_add(i))
+                 .find(|n| {
+                     h[76..].copy_from_slice(&n.to_le_bytes());
+@@ -1148,6 +1158,7 @@
+             complete(count, scan.run_path::<RECOVER>(slots, header, start, count, target)?)?;
+             return Ok(());
+         }
++        let triples=scan.can_triple;
+         let mut drive =
+             |slots: &mut [&mut MetalScanner; 2], tail: &std::sync::atomic::AtomicU32| -> Result<bool, String> {
+                 // Keep one dispatch ahead of the CPU. The same Metal queue orders
+@@ -1210,10 +1221,17 @@
+         #[cfg(not(target_arch = "aarch64"))]
+         drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+         #[cfg(target_arch = "aarch64")]
+-        if RECOVER || !self.options.triples {
+-            drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+-        } else if let Some((len, hits, done)) = assist::split(slots, header, start, count, self.chunk, target, drive)? {
+-            complete(len, (hits, done))?;
++        {
++            let probe = !RECOVER && self.options.triples && arm() & 2 != 0
++                && triples && count >= self.chunk * 8 && count.is_multiple_of(self.chunk);
++            let use_cpu = probe && self.tune.cpu();
++            let t=std::time::Instant::now();
++            let finished = if !use_cpu {
++                drive(slots, &std::sync::atomic::AtomicU32::new(0))?
++            } else if let Some((len,hits,done))=assist::split(slots,header,start,count,self.chunk,target,drive)? {
++                complete(len,(hits,done))?
++            } else {false};
++            if probe && finished {self.tune.observe(t.elapsed().as_secs_f64()/f64::from(count));}
+         }
+         Ok(())
+     }
+@@ -2012,3 +2030,23 @@
+         Ok(())
+     }
+ }
++
++fn arm()->u8{
++ static FLAGS:std::sync::OnceLock<u8>=std::sync::OnceLock::new();
++ *FLAGS.get_or_init(||std::env::var("FLOOR_ARM").unwrap().parse().unwrap())
++}
++#[derive(Default)]
++struct Tune{visits:usize,elapsed:[f64;2],enabled:bool}
++impl Tune{
++ fn cpu(&self)->bool{if self.visits<8{matches!(self.visits%4,1|2)}else{self.enabled}}
++ fn observe(&mut self,t:f64){
++  let i=usize::from(self.cpu());
++  if self.visits<8{self.elapsed[i]+=t;}
++  self.visits+=1;
++  if self.visits==8{
++    self.enabled=self.elapsed[0]>self.elapsed[1]*1.0025;
++    eprintln!("CPU trial selected {} {:?}",self.enabled,self.elapsed);
++  }
++  if self.visits==160{*self=Self::default();}
++ }
++}
+--- a/pow/gpu/combined_pairs.metal
++++ b/pow/gpu/combined_pairs.metal
+@@ -11,7 +11,7 @@
+ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
+                    device const Rank *ranks, device const uint *ids) {
+     uint4 samples[4];
+-    slot_samples(key, slot, n, samples);
++    slot_samples(key, slot, DIAGONAL && slot==0 ? 13404u : n, samples);
+     constexpr uint tag = 1u<<(DEDICATED ? 15 : 27);
+     uint sum=0, high=0, low=0xffffffffu;
+     #if DEDICATED
+@@ -21,11 +21,19 @@
+         ushort peak=0;
+         #pragma clang loop unroll(full)
+         for (uint k=0;k<8;k++) {
++            #if DIAGONAL
++            // Each final ChaCha diagonal has four distinct draws. Visit a,d
++            // before c,b and count all repeats. The digest is order independent.
++            uint j=k/2;
++            uint4 group=uint4(samples[0][j],samples[1][(j+1)&3],samples[2][(j+2)&3],samples[3][(j+3)&3]);
++            uint2 p=(k&1)?group.zy:group.xw;
++            #else
+             uint4 group=samples[k/2];
+             uint2 p=(k&1)?group.zw:group.xy;
++            #endif
+             ushort x=ranks[p.x], y=ranks[p.y];
+             sum+=uint(x)+uint(y);
+-            bool check=TRIPLES ? (k==1 || k>=3) : (k==2 || k==4 || k==6);
++            bool check=DIAGONAL ? k>=2 : (TRIPLES ? (k==1 || k>=3) : (k==2 || k==4 || k==6));
+             if (check && sum>=3u*tag) return missing;
+             peak=max(peak,max(x,y));
+         }

@@ -67,19 +67,27 @@ To trace TESS share delivery on a new session, pass `--trace-tess-shares`. The s
 
 With `--combined-triples`, the miner screens Kepler first and builds the TESS triple table while mining. Above 1,024 live TESS rows, the TESS slot uses pairs. Allow up to 5.35 GiB per triple table plus scratch space. Two generations can coexist during an update. Use `--combined-pairs` for the smaller cache. Both modes count only evaluated tickets and verify hits on the CPU. [Measurements and correctness tests](../pow/bench/results/2026-12-13-tess-reuse/README.md)
 
+On M1 Max, `--combined-triples` can keep screening when Kepler grows from 6,001 to 6,500 live rows. This requires 1–1,024 live TESS rows and at least 0.2% estimated joint pair eligibility. The log shows `Metal dense Kepler pair lookup enabled`. The largest Kepler pair table uses about 645 MiB. Models outside the lookup limits still use exhaustive evaluation, which can sharply lower the average even at full GPU utilization. [Dense model tests](../pow/bench/results/2026-12-16-dense-kepler/README.md)
+
 When TESS weights change, the miner can reuse the hidden layer of a completed triple table. It keeps up to 3.56 MiB of old row data and updates the other layers when this covers more than 10% additional triples. The cache log separates immediately ready entries from exact matches that need remapping. A separate message counts refreshed triples. [Model-change replay and limitations](../pow/bench/results/2026-12-15-tess-refresh/README.md)
 
 In triple mode, the builder reads four aligned convolution weights at a time and reuses hidden error masks even when only pairs fit. The Kepler scanner changes how often it checks for a third live draw based on whether the TESS triple cache is available. Switching preserves an unchanged Kepler table and triggers another CPU audit. [Measurements and verification](../pow/bench/results/2026-12-15-supr94/README.md)
 
 On M1 Max, `--combined-triples` can also recover Kepler triples when both pair tables are complete and TESS has no triple table. The miner checks each Kepler model before allocating the extra cache. It keeps the ordinary scanner when the projected increase in eligible tickets is below 15%. A qualifying model logs `Metal Kepler recovery ready`. [Selection rules, memory use and paired results](../pow/bench/results/2026-12-15-adaptive-recovery/README.md)
 
-For a 30-minute run with triples, use `./start-neb.command --trial-30m` when no miner is running. If another checkout is mining, use `./start-neb.command --trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl` with its active log. The trial pauses that worker, then releases its pause and checks for fresh work. Omit the log if you already stopped the worker.
+For a 30-minute run with triples, use `./start-neb.command --trial-30m`. If another checkout is mining, supply its active log with `./start-neb.command --trial-30m /path/to/other/build/pool-XXXXXXXX/events.jsonl`. The trial pauses that worker, then releases its pause and checks for fresh work. When no miner or supervisor is running, the launcher ignores any supplied log and starts a standalone trial.
+
+Use `./start-neb.command --combined-triples --thermal-helpers` to reduce CPU assistance during GPU thermal control. The same option works with `--trial-30m`. The CPU row shows the helper cap. The worker may use fewer helpers while building tables or scanning short ranges. A cap of zero keeps Metal mining and CPU share verification running. Sky Search has its own thread limit.
+
+The supervisor checks GPU counters every two seconds, even after you close the dashboard. Two consecutive intervals with CLTM activity lower the cap by two, from six down to zero. Five consecutive clear intervals restore two helpers at a time. Missing or reset counters interrupt both streaks. Without a fresh reading for 15 seconds, the worker returns to the usual six-helper cap. [Thermal replay results](../pow/bench/results/2026-12-16-thermal-helpers/README.md)
 
 ## Dashboard
 
 **Screening** shows billions of nonces checked per active second (GN/s) and the percentage that yielded complete combined tickets. Both use the same interval as **Last rate**. At 2.000 GN/s and 5.50% eligible, the worker completes 110 MH/s. A change in model density or the number of cached combinations can move that percentage even at steady GPU load. A dash means the log lacks a usable interval.
 
 **GPU EFF** shows millions of completed combined tickets per joule (MH/W) and average GPU watts. The viewer samples the macOS IOReport GPU energy counter once a second and matches energy to the latest complete ticket interval using wall time. Other apps using the GPU contribute to the reading. CPU, Sky Search, DRAM and power supply losses are excluded. A dash means the viewer is warming up, the counter is unavailable or the data is stale.
+
+The same row checks device-wide GPU limits every five seconds. **Throttled** means a hardware throttle counter increased or the GPU reported lost performance during that interval. The viewer shows the hardware reason code when available. **Thermal control (CLTM)** and **Power limit (PPM)** identify controller activity without quantifying lost throughput. **No throttle reported** means the counters showed no event in that interval. **Throttle —** means the viewer lacks two usable readings. Temperature, utilization and mining rate alone never trigger a warning.
 
 Check the hostname and port to see which server accepted the connection. The dashboard updates them after each reconnect and shows the Suprnova region when space permits.
 

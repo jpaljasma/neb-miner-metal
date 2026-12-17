@@ -4,7 +4,9 @@ set -eu
 umask 077
 sky_args=()
 trace_args=()
+thermal_args=()
 pair_env=()
+trial_log=''
 trial_args=()
 duration=86400
 explicit_pools=()
@@ -25,12 +27,14 @@ while (( $# )); do
       duration=1800
       shift
       if (( $# )) && [[ "$1" != --* ]]; then
-        [[ -s "$1" ]] || { print -u2 "Pass a running miner's events.jsonl or omit the log for a standalone trial."; exit 1; }
-        trial_args=(--trial-baseline-log "${1:A}")
+        trial_log=${1:A}
         shift
       fi ;;
     --combined-triples)
       pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1 NEB_CACHE_EXPERIMENT=triples)
+      shift ;;
+    --thermal-helpers)
+      thermal_args=(--thermal-helpers)
       shift ;;
     --combined-pairs)
       pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1)
@@ -46,7 +50,9 @@ while (( $# )); do
       print 'start-neb.command [--pool URL ...] [--pool-strategy LowestTCPLatency|LowestStratumLatency|LeastBusy]'
       print '                  [--trace-tess-shares] [--combined-pairs|--combined-triples] [--trial-30m [BASELINE_EVENTS]]'
       print 'Default: neb.suprnova.cc:7804. Use --pool-strategy for regional selection or --pool to override.'
-      print 'A 30-minute trial enables triples. Supply a running miner’s log to pause and resume it.'
+      print 'A 30-minute trial enables triples. Supply the active miner’s log to pause and resume it.'
+      print 'Add --thermal-helpers to triples or a trial to reduce CPU assistance under GPU thermal control.'
+      print 'If no miner or supervisor is running, the trial ignores the log and runs standalone.'
       print '                  [--sky http://HOST:PORT [--sky-threads N] [--sky-address ADDRESS] [--sky-device TEXT]]'
       exit 0 ;;
     *) print -u2 "Unknown option: $1"; exit 1 ;;
@@ -54,6 +60,10 @@ while (( $# )); do
 done
 if (( duration == 1800 )); then
   pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1 NEB_CACHE_EXPERIMENT=triples)
+fi
+if (( ${#thermal_args} )) && [[ "${pair_env[-1]:-}" != NEB_CACHE_EXPERIMENT=triples ]]; then
+  print -u2 -- '--thermal-helpers requires --combined-triples or --trial-30m'
+  exit 1
 fi
 root=${0:A:h}
 cd "$root"
@@ -77,13 +87,18 @@ zmodload zsh/system
 zsystem flock -t 15 build/metal-launch.lock || { print -u2 'Another launch is in progress.'; exit 1; }
 
 # A supervisor in another checkout may be reconnecting, with no GPU child yet.
-if (( duration == 1800 && ! ${#trial_args} )); then
+if (( duration == 1800 )); then
   if /usr/bin/pgrep -U "$EUID" -f '[/ ]test_metal_stratum[.]py[[:space:]]|(^|[/ ])neb-miner-metal([[:space:]]|$)' >/dev/null; then
-    print -u2 'A miner or supervisor is active. Pass its events.jsonl to --trial-30m to pause and resume it.'
-    exit 1
+    if [[ ! -f "$trial_log" || ! -s "$trial_log" ]]; then
+      print -u2 'A miner or supervisor is active. Pass its events.jsonl to --trial-30m to pause and resume it.'
+      exit 1
+    fi
+    trial_args=(--trial-baseline-log "$trial_log")
   elif (( $? != 1 )); then
     print -u2 'Could not check for another worker. Trial canceled.'
     exit 1
+  elif [[ -n "$trial_log" ]]; then
+    print 'No active miner or supervisor. Ignoring the baseline log and starting a standalone trial.'
   fi
 fi
 
@@ -144,7 +159,7 @@ if [[ -z "$log" ]]; then
   for endpoint in "${pool_urls[@]}"; do pool_args+=(--pool "$endpoint"); done
   terminal "NEB · Pool worker" /usr/bin/caffeinate -i "${pair_env[@]}" "$python" -u "$root/tools/test_metal_stratum.py" \
     "${pool_args[@]}" --pool-strategy "$pool_strategy" --worker "$worker" --selective --tess-ahead --duration "$duration" "${trial_args[@]}" \
-    --pause-file "$dir/PAUSE" --log "$log" "${trace_args[@]}" "${sky_args[@]}"
+    --pause-file "$dir/PAUSE" --log "$log" "${trace_args[@]}" "${thermal_args[@]}" "${sky_args[@]}"
   for attempt in {1..100}; do
     [[ -s "$log" ]] && break
     sleep 0.1

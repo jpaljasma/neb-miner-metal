@@ -17,6 +17,7 @@ import secrets
 import ssl
 import struct
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 from metal_pool_endpoints import (DEFAULT_STRATEGY, OTHER_MODE, STRATEGIES, SUBSCRIBE_PARAMS, PoolSelector, PoolHealth,
@@ -721,7 +722,51 @@ def sky_flags(args):
     return flags
 
 
+@contextlib.asynccontextmanager
+async def thermal_helpers(event):
+    """Keep the optional controller scoped to this worker, independent of the viewer."""
+    from mac_thermals import ThermalHelpers, gpu_throttle_reader
+
+    with gpu_throttle_reader() as read:
+        if not read:
+            event("thermal_helpers_unavailable")
+            yield None
+            return
+        with TemporaryDirectory(prefix="neb-helpers-") as directory:
+            path = Path(directory) / "limit"
+            pending = path.with_suffix(".tmp")
+
+            async def sample():
+                policy = ThermalHelpers()
+                try:
+                    previous = read()
+                    while True:
+                        await asyncio.sleep(2)
+                        current = read()
+                        limit = policy.update(previous, current)
+                        previous = current
+                        if limit is not None:
+                            pending.write_bytes(str(limit).encode("ascii"))
+                            pending.replace(path)
+                except OSError:
+                    # The worker expires a missing heartbeat and uses its normal cap.
+                    event("thermal_helpers_unavailable")
+
+            task = asyncio.create_task(sample())
+            try:
+                yield path
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
 async def run(args, monitor):
+    controller = thermal_helpers(monitor.event) if getattr(args, "thermal_helpers", False) else contextlib.nullcontext()
+    async with controller as helper_path:
+        return await _run(args, monitor, helper_path)
+
+
+async def _run(args, monitor, helper_path):
     login = args.address_file.read_text().strip()
     if not re.fullmatch(r"neb1[a-z0-9]{58}", login):
         raise RuntimeError("invalid NEB address in local file")
@@ -748,6 +793,9 @@ async def run(args, monitor):
             port = server.sockets[0].getsockname()[1]
             share_timing = monitor.trace_tess_shares
             env = os.environ.copy()
+            env.pop("NEB_METAL_HELPER_LIMIT_FILE", None)
+            if helper_path:
+                env["NEB_METAL_HELPER_LIMIT_FILE"] = str(helper_path)
             if share_timing:
                 env["NEB_TESS_SHARE_TIMING"] = "1"
             else:
@@ -756,7 +804,7 @@ async def run(args, monitor):
                 *(["--stratum-adapter"] if args.selective else []), *(["--tess-ahead"] if args.tess_ahead else []),
                 *sky_flags(args), "--node", f"127.0.0.1:{port}", stderr=asyncio.subprocess.PIPE,
                 stdin=asyncio.subprocess.PIPE if args.tess_ahead else None, env=env)
-            monitor.event("miner_started", pid=proc.pid)
+            monitor.event("miner_started", pid=proc.pid, thermal_helpers=helper_path is not None)
             log_reader = asyncio.create_task(miner_log(proc, monitor))
             exited = asyncio.create_task(proc.wait())
             try:
@@ -882,6 +930,7 @@ if __name__ == "__main__":
     parser.add_argument("--trial-baseline-log", type=Path, help="pause another local supervisor during a timed trial")
     parser.add_argument("--duration", type=float, help="mine for this many seconds from first dispatched job")
     parser.add_argument("--selective", action="store_true", help="validate and select GPU sparse screening per model")
+    parser.add_argument("--thermal-helpers", action="store_true", help="reduce triple-mode CPU helpers during GPU thermal control")
     parser.add_argument("--tess-ahead", action="store_true", help="prepare early TESS weights while Kepler is active")
     parser.add_argument("--worker", help="Suprnova worker suffix")
     parser.add_argument("--log", type=Path, help="new JSONL event log")
@@ -902,6 +951,9 @@ if __name__ == "__main__":
         parser.error("--sky requires an http:// URL")
     if args.tess_ahead and not args.selective:
         parser.error("--tess-ahead requires --selective")
+    if args.thermal_helpers and not (args.selective and os.getenv("NEB_COMBINED_PAIRS") == "1"
+                                     and os.getenv("NEB_CACHE_EXPERIMENT") == "triples"):
+        parser.error("--thermal-helpers requires selective triple mode")
     if args.trace_tess_shares and args.log is None:
         parser.error("--trace-tess-shares requires --log")
     if args.worker and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", args.worker):

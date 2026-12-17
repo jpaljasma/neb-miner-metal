@@ -1,0 +1,80 @@
+--- a/replay.py
++++ b/replay.py
+@@ -16,7 +16,7 @@
+
+
+ def packets(models, step, i, difficulty=1 << 26):
+-    w.PUBLIC_SEED = b"neb-cpu-shared-holdout-v1"
++    w.PUBLIC_SEED = b"neb-thermal56-fresh-v1"
+     w.REGIMES["sparse"] = (difficulty, 0xA7800000)
+     kepler = r["recent_models"]("recent")[0]
+     rolls = 3 if (step, i) == (10, 0) else ROLL  # Original pilot used three complete headers.
+@@ -123,6 +123,7 @@
+     if experiment and experiment != "control":
+         assert f"Metal cache variant {experiment} enabled" in log
+     return dict(
++        limits=[int(line.split()[-1]) for line in log.splitlines() if line.startswith("Metal CPU helper limit ")],
+         triple_ready=log.count("Metal TESS triple table ready"),
+         unsent_at_close=sent-written, tickets=done, screened=screened, work_ns=work,
+         elapsed=elapsed, sky_batches=sky, shares=len(shares), rolls=serial-1,
+--- a/turnover.py
++++ b/turnover.py
+@@ -6,6 +6,7 @@
+ import struct
+ import sys
+ from pathlib import Path
++from tempfile import TemporaryDirectory
+ from replay import packets, r, w
+ if not __debug__:
+     raise SystemExit('Assertions required')
+@@ -15,8 +16,14 @@
+ dataset = Path('build/neb-datasets.bin').resolve()
+ assert r['digest'](dataset) == w.DATASET_SHA256
+
+-async def compare(binary, jobs, completed, start):
++CAPS = [4, 2, 0, 2, 4, 6]
++
++
++async def compare(binary, jobs, completed, start, path=None):
+     r['exclusive']()
++    os.environ.pop('NEB_METAL_HELPER_LIMIT_FILE', None)
++    if path:
++        os.environ['NEB_METAL_HELPER_LIMIT_FILE'] = str(path)
+     connected = asyncio.get_running_loop().create_future()
+     async with await asyncio.start_server(lambda reader, writer: connected.set_result((reader, writer)), '127.0.0.1', 0) as srv:
+         proc = await asyncio.create_subprocess_exec(
+@@ -39,6 +46,10 @@
+             for job in range(1, start + len(completed)):
+                 if job >= start:
+                     assert ready.is_set()
++                    if path:
++                        pending = path.with_suffix('.tmp')
++                        pending.write_text(str(CAPS[job - start]))
++                        pending.replace(path)
+                 writer.write(jobs[job - 1])
+                 await writer.drain()
+                 hits = []
+@@ -66,16 +77,19 @@
+     assert sent == written and (not pressure) and (not errors)
+     assert tuple(map(int, w.FINAL_ATTEMPTS.search(out).groups()))[1:] == (0, 0)
+     assert 'disabled:' not in out and out.count('Metal combined table ready') == 3 and ready.is_set()
+-    return dict(refresh=out.count('Metal TESS hidden refresh complete'), sha256=r['digest'](binary),
++    limits = [int(l.split()[-1]) for l in out.splitlines() if l.startswith('Metal CPU helper limit ')]
++    assert limits == (CAPS if path else []), limits
++    return dict(limits=limits, refresh=out.count('Metal TESS hidden refresh complete'), sha256=r['digest'](binary),
+                 matched=[dict(job=start + i, count=len(h),
+                               digest=digest(b''.join((struct.pack('<I', n) for n in h)))) for i, h in enumerate(completed)])
+
+ async def main():
+     jobs = packets(Path(sys.argv[3]), 10, 191, 1 << 20)
+-    a, b = ([None, None], [None, None])
+-    async with asyncio.timeout(115):
++    a, b = [None] * len(CAPS), [None] * len(CAPS)
++    async with asyncio.timeout(140):
+         x = await compare(Path(sys.argv[1]).resolve(), jobs, a, 7)
+-        y = await compare(Path(sys.argv[2]).resolve(), jobs, b, 7)
++        with TemporaryDirectory() as td:
++            y = await compare(Path(sys.argv[2]).resolve(), jobs, b, 7, Path(td) / 'limit')
+     assert a == b and x['refresh'] == 1 and (y['refresh'] == 1)
+     print(json.dumps([x, y]))
+ if __name__ == '__main__':

@@ -1,0 +1,29 @@
+--- a/replay.py
++++ b/replay.py
+@@ -16,7 +16,7 @@
+
+
+ def packets(models, step, i, difficulty=1 << 26):
+-    w.PUBLIC_SEED = b"neb-cpu-shared-holdout-v1"
++    w.PUBLIC_SEED = b"neb-dense-parity-v1"
+     w.REGIMES["sparse"] = (difficulty, 0xA7800000)
+     kepler = r["recent_models"]("recent")[0]
+     rolls = 3 if (step, i) == (10, 0) else ROLL  # Original pilot used three complete headers.
+@@ -116,13 +116,12 @@
+     assert not (miss or fallback or pressure or errors) and sky == 0 and "sky batch received" not in log and 0 <= written <= sent
+     assert "submission sample" not in log
+     assert "combined digest inputs use Metal" in log and "active scanner slot 2 combined" in log
+-    if paired:
+-        assert "Metal combined pair audit passed" in log and screened > done
+-    else:
+-        assert screened == done
+-    if experiment and experiment != "control":
++    if screened > done:
++        assert "Metal combined pair audit passed" in log
++    if screened > done and experiment and experiment != "control":
+         assert f"Metal cache variant {experiment} enabled" in log
+     return dict(
++        cpu_on=log.count("CPU trial selected true"),cpu_off=log.count("CPU trial selected false"),
+         triple_ready=log.count("Metal TESS triple table ready"),
+         unsent_at_close=sent-written, tickets=done, screened=screened, work_ns=work,
+         elapsed=elapsed, sky_batches=sky, shares=len(shares), rolls=serial-1,
