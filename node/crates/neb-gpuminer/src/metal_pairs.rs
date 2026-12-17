@@ -14,6 +14,12 @@ pub(super) use recovery::Decision;
 pub const CAP: u32 = 1 << 22;
 const MAX_SCREEN: u32 = 4 * CAP;
 const SURVIVORS: u32 = CAP / 2;
+const PAIR_LIMIT: usize = 6000;
+const DENSE_KEPLER_LIMIT: usize = 6500;
+// A complete triangular table must fit the progressive builder's 1 GiB cap.
+// Three tagged ranks must not carry into the next live-draw count.
+const _: () = assert!(DENSE_KEPLER_LIMIT * (DENSE_KEPLER_LIMIT + 1) / 2 * 32 <= 1 << 30);
+const _: () = assert!(3 * (DENSE_KEPLER_LIMIT - 1) < 1 << 15);
 
 // Keep progress on construction slices. After publication, amortize the wait
 // across more screens while leaving headroom for fluctuations in survivor count.
@@ -725,7 +731,8 @@ impl Combos {
             enc.set_buffer(3, Some(&self.values), 0);
             if let Some(old) = &self.reuse {
                 params[2] = old.ready;
-                params[3] = 6000;
+                // Remaps refer to the previous model, which may have been denser.
+                params[3] = DENSE_KEPLER_LIMIT as u32;
                 enc.set_buffer(4, Some(&old.ranks), 0);
                 enc.set_buffer(5, Some(&old.old_values), 0);
             } else {
@@ -881,6 +888,7 @@ pub(crate) struct PairMiner {
     audited: bool,
     screened_since_audit: u64,
     chunk: u32,
+    dense_kepler: bool,
 }
 
 impl PairMiner {
@@ -895,7 +903,8 @@ impl PairMiner {
 
     fn prepare(&mut self, slots: &mut [&mut MetalScanner; 2]) -> Result<Option<Plan>, String> {
         let mut probability = 1.;
-        for s in slots.iter() {
+        let mut live = [0; 2];
+        for (slot, s) in slots.iter().enumerate() {
             let Some(rows) = s.rows.as_ref() else { return Ok(None) };
             let n = rows.live.len();
             if !s.combined
@@ -911,15 +920,20 @@ impl PairMiner {
                 .combos
                 .as_ref()
                 .map_or_else(|| rows.live.iter().filter(|&&v| v).count(), |c| c.ranks.live_ids().len());
-            if active > 6000 {
-                return Ok(None);
-            }
+            live[slot] = active;
             probability *= eligibility(active, n, active * (active + 1) / 2);
         }
-        // At 500 million screens/s a 0.5% joint rate yields 2.5 million tickets/s.
-        if probability < 0.005 {
+        // Dense Kepler jobs can still beat exhaustive mining on the M1 Max.
+        // Keep the original admission policy on every other configuration.
+        let dense = live[0] > PAIR_LIMIT;
+        if dense && !(self.options.triples && slots[0].dataset.n() == 13_404 && is_m1_max(&slots[0].device)) {
             return Ok(None);
         }
+        let Some(start_rate) = pair_start_rate(live, probability) else { return Ok(None) };
+        if dense && !self.dense_kepler {
+            eprintln!("Metal dense Kepler pair lookup enabled");
+        }
+        self.dense_kepler = dense;
         for (i, s) in slots.iter_mut().enumerate() {
             if s.rows.as_ref().unwrap().combos.is_none() {
                 s.prepare_combos(0, true)?;
@@ -1029,7 +1043,7 @@ impl PairMiner {
         }
         // A synchronous slice has advanced the prefix. Recheck the job before
         // building more, without reserving an expensive exhaustive batch.
-        if available < 0.004 {
+        if available < start_rate {
             return Ok(self.options.triples.then_some(Plan::Building));
         }
         let recover = settled
@@ -1101,7 +1115,7 @@ impl PairMiner {
             // Select the audit nonce independently using the CPU's ChaCha8 and
             // the ready prefix of each table. Exercise both target boundaries.
             let mut h = *header;
-            let nonce = (0..if RECOVER { 16384 } else { 4096 })
+            let nonce = (0..if RECOVER || self.dense_kepler { 16384 } else { 4096 })
                 .map(|i| start.wrapping_add(i))
                 .find(|n| {
                     h[76..].copy_from_slice(&n.to_le_bytes());
@@ -1219,6 +1233,17 @@ impl PairMiner {
     }
 }
 
+// Keep the prefix threshold below the full-table admission rate, or a fully
+// built model could return Building forever. Neither value decides a ticket.
+fn pair_start_rate([kepler, tess]: [usize; 2], probability: f64) -> Option<f64> {
+    if kepler <= PAIR_LIMIT {
+        (tess <= PAIR_LIMIT && probability >= 0.005).then_some(0.004)
+    } else {
+        (kepler <= DENSE_KEPLER_LIMIT && (1..=MAX_TESS as usize).contains(&tess) && probability >= 0.002)
+            .then_some(0.0018)
+    }
+}
+
 // The diagonal of the triangular prefix has one ordering, other entries two.
 fn eligibility(active: usize, rows: usize, ready: usize) -> f64 {
     let p = active as f64 / rows as f64;
@@ -1255,6 +1280,17 @@ mod tests {
     }
 
     #[test]
+    fn dense_pairs_require_a_productive_complete_prefix() {
+        assert_eq!(pair_start_rate([6000, 6000], 0.005), Some(0.004));
+        assert_eq!(pair_start_rate([6000, 742], 0.0049), None);
+        assert_eq!(pair_start_rate([6001, 742], 0.002), Some(0.0018));
+        assert_eq!(pair_start_rate([6500, 1024], 0.002), Some(0.0018));
+        assert_eq!(pair_start_rate([6501, 742], 0.01), None);
+        assert_eq!(pair_start_rate([6200, 1025], 0.01), None);
+        assert_eq!(pair_start_rate([6200, 742], 0.0019), None);
+    }
+
+    #[test]
     fn screen_capacity_follows_kepler_density_and_build_progress() {
         assert_eq!(screen_size(0.0, false), CAP);
         assert_eq!(screen_size(0.1, true), 4 * CAP);
@@ -1280,7 +1316,7 @@ mod tests {
 
     #[test]
     fn full_prefix_equals_the_binomial_probability() {
-        for n in [1, 2, 742, 4014, 6000] {
+        for n in [1, 2, 742, 4014, PAIR_LIMIT, DENSE_KEPLER_LIMIT] {
             let p = n as f64 / 13404.;
             let q = 1. - p;
             let expected = q.powi(16) + 16. * p * q.powi(15) + 120. * p * p * q.powi(14);
@@ -1314,6 +1350,93 @@ mod tests {
     }
 
     const TESS: &[u8] = include_bytes!("../../../../pow/bench/results/2026-12-13-combined-pairs/recent/slot-1.bin");
+
+    #[test]
+    #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
+    fn dense_kepler_turnover_matches_cpu_at_nonce_boundary() -> Result<(), String> {
+        use neb_pow::shares::combined_ticket;
+        let ds = public_data();
+        let base = include_bytes!("../../../../pow/bench/results/2026-12-13-combined-pairs/recent/slot-0.bin");
+        // Perturb the final layer of the public model to produce 6,224 live rows.
+        let mut packed = *base;
+        for (end, mask) in [
+            (32, 2),
+            (29, 96),
+            (27, 96),
+            (26, 50),
+            (22, 6),
+            (20, 7),
+            (19, 96),
+            (16, 5),
+            (13, 96),
+            (12, 16),
+            (9, 80),
+            (5, 1),
+            (2, 16),
+        ] {
+            packed[base.len() - end] ^= mask;
+        }
+        let tess = Model::from_packed(Arch::Kep1, TESS)?;
+        let mut a = MetalScanner::for_slot(ds[0].clone(), 0)?;
+        let mut b = MetalScanner::for_slot(ds[1].clone(), 1)?;
+        let mut slots = [&mut a, &mut b];
+        for slot in &mut slots {
+            slot.enable_screen();
+            slot.set_combined_mode(true)?;
+        }
+        slots[1].set_weights(&tess)?;
+        let t = Table::build(&tess, &*ds[1], 4, vec![])?;
+        let mut miner =
+            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
+        for (weights, live) in [(&packed, 6224), (base, 4014)] {
+            let model = Model::from_packed(Arch::Kep1, weights)?;
+            slots[0].set_weights(&model)?;
+            let k = Table::build(&model, &*ds[0], 4, vec![])?;
+            assert_eq!(k.live_rows().iter().filter(|&&x| x).count(), live);
+            let mut ready = false;
+            for _ in 0..256 {
+                let plan = miner.prepare(&mut slots)?.expect("lookup path");
+                let c = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap();
+                let other = slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap();
+                if c.args[0] == c.args[2] && other.triples.as_ref().unwrap().complete() {
+                    assert!(matches!(plan, Plan::Scan(_)));
+                    ready = true;
+                    break;
+                }
+                if let Some(build) = &other.builder {
+                    build.cmd.wait_until_completed();
+                }
+            }
+            assert!(ready);
+            assert_eq!(miner.dense_kepler, live > PAIR_LIMIT);
+            assert!(!miner.audited);
+            let mut scratch = vec![];
+            let mut h = [0xa5; 80];
+            let mut hits = Vec::new();
+            let mut count = 0;
+            let mut target = [255; 32];
+            target[31] = 127;
+            let start = u32::MAX - 65_538;
+            for n in start..=u32::MAX {
+                h[76..].copy_from_slice(&n.to_le_bytes());
+                let key = *blake3::hash(&h).as_bytes();
+                if [&k, &t].iter().enumerate().all(|(i, table)| {
+                    slot_indices(&key, i, ds[i].n()).iter().filter(|&&r| table.live_rows()[r as usize]).count() <= 2 + i
+                }) {
+                    count += 1;
+                    let digests =
+                        [k.eval_slot(&key, 0, &mut scratch).digest, t.eval_slot(&key, 1, &mut scratch).digest];
+                    if combined_ticket(&digests, &key)[31] <= target[31] {
+                        hits.push(n);
+                    }
+                }
+            }
+            assert!(!hits.is_empty());
+            assert_eq!(miner.scan.as_mut().unwrap().run(&mut slots, &h, start, 65_539, &target)?, (hits, count));
+        }
+        Ok(())
+    }
+
     pub(super) fn public_data() -> Vec<SharedDataset> {
         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
         neb_pow::shares::load_datasets(

@@ -1,0 +1,36 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -1210,7 +1210,7 @@
+         #[cfg(not(target_arch = "aarch64"))]
+         drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+         #[cfg(target_arch = "aarch64")]
+-        if RECOVER || !self.options.triples {
++        if RECOVER || !self.options.triples || !trial_mode() {
+             drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+         } else if let Some((len, hits, done)) = assist::split(slots, header, start, count, self.chunk, target, drive)? {
+             complete(len, (hits, done))?;
+@@ -2012,3 +2012,24 @@
+         Ok(())
+     }
+ }
++
++
++// Private experiment only. Default to GPU scanning. The timed harness
++// alternates only between reservations, after all previous helpers joined.
++#[cfg(target_arch = "aarch64")]
++fn trial_mode() -> bool {
++    use std::sync::OnceLock;
++    use std::sync::atomic::{AtomicU64,Ordering};
++    static START: OnceLock<Option<u64>> = OnceLock::new();
++    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
++    let Some(start) = *START.get_or_init(|| std::env::var("NEB_CROSSOVER_EPOCH").ok().and_then(|x| x.parse().ok())) else {return false;};
++    let sec = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().saturating_sub(start);
++    let step = sec/30;
++    let i = step.saturating_sub(2);
++    // Each four-window block balances the order of the two conditions.
++    let enabled = (2..26).contains(&step) && matches!(i%4,1|2);
++    if LAST.swap(step,Ordering::Relaxed)!=step {
++        eprintln!("local comparison window {step} helpers {}",if enabled {6}else{0});
++    }
++    enabled
++}

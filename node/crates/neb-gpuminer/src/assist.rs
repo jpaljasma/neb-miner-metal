@@ -168,7 +168,7 @@ fn cpu(t: &[View<'_>; 2], args: &[u32; 41], start: u32, count: u32, target: &[u8
         let (keys, ix) = four(args, start + i, t[0].ranks.len() as u32);
         for lane in 0..(count - i).min(4) as usize {
             // Each live draw adds a tag and its rank. Even three ranks
-            // below 6000 sum to less than a single tag. Count repeats.
+            // below DENSE_KEPLER_LIMIT sum to less than a single tag. Count repeats.
             let mut sum = 0;
             let mut hi = 0;
             for row in ix {
