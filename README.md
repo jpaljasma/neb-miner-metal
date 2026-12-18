@@ -2,16 +2,32 @@
 
 `neb-miner-metal` mines NEB on the Mac GPU using Metal. Each ticket combines Kepler and TESS results. The CPU verifies every share before submission.
 
-**M1 Max · 200+ MH/s peak · [2.81 MH/W GPU efficiency](docs/metal-mining.md#dashboard)**
+On a **32-core M1 Max GPU** with CPU helpers and four Sky Search threads, the miner averaged **193.27 MH/s** over 29 min 54 s and peaked at **207.22 MH/s**. The pool accepted all **88 shares**.
 
-The 32-core M1 Max GPU peaked at **208.39 MH/s** and averaged **140.49 MH/s** over 10 h 49 min of active mining. Efficiency was measured separately using GPU energy alone.
+[Quick start](#quick-start) · [Dashboard](#m1-max-performance) · [Mining guide](docs/metal-mining.md)
 
-**NVIDIA efficiency** from [WhatToMine’s NEB figures](https://www.whattomine.com/coins/484-neb-nebhash/gpus), calculated as hashrate divided by listed card power.
+## NEB hashrates
 
-- **RTX 50 series** — RTX 5090 **2.41 MH/W** · RTX 5080 **2.06 MH/W** · RTX 5070 Ti **1.63 MH/W** · RTX 5060 Ti **1.36 MH/W**
-- **RTX 40 series** — RTX 4090 **2.39 MH/W** · RTX 4070 Ti Super **2.07 MH/W**
+Rates vary with the block’s model. On the same [RTX 3070][nvidia], Suprminer reported **201 MH/s** on a heavy model, **486 MH/s** on a typical one and **606 MH/s** on a light one.
 
-The comparison is approximate. Workloads vary, and the Mac GPU counter excludes CPU and DRAM power.
+| GPU | NEB (MH/s) | Miner | Workload |
+|:---|---:|:---|:---|
+| **Apple M1 Max (32 GPU cores)** | **193.27** | [neb-miner-metal](#m1-max-performance) | Live, active average |
+| NVIDIA RTX 3070 | 486 | [Suprminer v1.9.94][nvidia] | Typical model |
+| NVIDIA RTX 4070 Ti SUPER | 900 | [Suprminer v1.9.94][nvidia] | Typical model |
+| NVIDIA RTX 5060 Ti | 508 | [Suprminer v1.9.94][nvidia] | Typical model |
+| NVIDIA RTX 5070 Ti | 1,097 | [Suprminer v1.9.94][nvidia] | Typical model |
+| NVIDIA RTX 5080 | 1,357 | [Suprminer v1.9.94][nvidia] | Typical model |
+| NVIDIA RTX 5090 | 2,664 | [Suprminer v1.9.94][nvidia] | Typical model |
+| AMD Radeon RX 7600 XT | 183 | [Suprminer v1.9.97][amd] | Live pool |
+| AMD Radeon RX 7900 XTX | 603 | [Suprminer v1.9.97][amd] | Live pool |
+| AMD Radeon RX 9070 XT | 458 | [Suprminer v1.9.97][amd] | Live pool |
+| AMD Instinct MI50 | 162 | [Suprminer v1.9.97][amd] | Live pool |
+
+[nvidia]: https://github.com/ocminer/suprminer/releases/tag/v1.9.94
+[amd]: https://github.com/ocminer/suprminer/releases/tag/v1.9.97
+
+Suprminer ran on Linux at full board power. It replayed recorded blocks on NVIDIA cards and mined live on AMD cards. The Mac mined live with CPU helpers. The three tests used different workloads.
 
 ## Quick start
 
@@ -20,7 +36,7 @@ The launcher requires Python 3.11 or newer.
 1. [Download the macOS arm64 ZIP and SHA256SUMS](https://github.com/jpaljasma/neb-miner-metal/releases/latest) into the same folder.
 2. Run `shasum -a 256 -c SHA256SUMS` there. Unzip the archive if the check passes.
 
-For either the release or a [source build](docs/metal-mining.md#build-from-source), open Terminal in the folder containing `start-neb.command` and download the dataset once.
+For the dashboard and thermal controls shown below, [build from source](docs/metal-mining.md#build-from-source). For either installation, open Terminal in the folder containing `start-neb.command` and download the dataset once.
 
 ```sh
 mkdir -p build
@@ -31,7 +47,7 @@ Save your NEB payout address in `.neb-payout-address` next to `start-neb.command
 
 ## Mine with Suprnova
 
-The launcher defaults to `neb.suprnova.cc:7804` for a 24-hour PPLNS session. Add `--pool-strategy LowestStratumLatency` to compare regions and switch automatically.
+Run one of these commands. On the current main branch, the launcher defaults to `neb.suprnova.cc:7804` for a 24-hour PPLNS session. Add `--pool-strategy LowestStratumLatency` to compare regions and switch automatically.
 
 **Default settings**
 
@@ -45,15 +61,15 @@ The launcher defaults to `neb.suprnova.cc:7804` for a 24-hour PPLNS session. Add
 ./start-neb.command --combined-triples
 ```
 
-On Apple silicon, six CPU helpers share the GPU tables once both pair tables and the TESS triple table are ready. With Sky off, this improved [two offline M1 Max replays](pow/bench/results/2026-12-16-cpu-assist/README.md) by **2.24% and 2.09%** including startup and a model change.
+Allow up to 5.35 GiB per triple table plus scratch space. Two tables can coexist during updates. Use `--combined-pairs` to save memory.
 
-**Optional Sky Search with four background threads**
+**Triple cache and four Sky Search threads**
 
 ```sh
 ./start-neb.command --combined-triples --sky http://sky.neuralenginebyte.org --sky-threads 4
 ```
 
-Allow up to 5.35 GiB per triple table plus scratch space. Two tables can coexist during updates. Use `--combined-pairs` to save memory.
+On the current main branch, up to six CPU helpers scan alongside the GPU once both pair tables and the TESS triple table are ready. Add [`--thermal-helpers`](docs/metal-mining.md#experimental-caches) to either triples command to lower the cap during sustained GPU thermal control. [Sky Search](docs/metal-mining.md#optional-tess-sky-search) keeps its own thread limit.
 
 When the [dashboard](docs/metal-mining.md#dashboard) offers the shortcut, press **s** to switch between PPLNS and SOLO. Mining pauses briefly while the worker reconnects. The next launch uses your configured port.
 
@@ -61,14 +77,35 @@ Press **q** to close just the dashboard or **Control-C** in the worker window to
 
 ## M1 Max performance
 
-One live session averaged **119.19 MH/s** during active mining. Sky Search was idle with four threads enabled when the dashboard was captured.
+![M1 Max dashboard showing 193.27 MH/s active average, 207.22 MH/s peak, 88 accepted shares, no rejections or stales and 3,202 Sky Search curves in 50 batches](docs/images/metal-dashboard-combined.png)
 
-![Edited dashboard view at 10m 28s showing 119.28 MH/s active, 123.67 MH/s peak and 36 accepted shares with no rejections or stales](docs/images/metal-dashboard-combined.png)
+The miner screened **1.707 billion nonces per second** in the latest interval. Of those, **11.69%** qualified for both models. The dashboard showed **199.48 MH/s** and **4.98 MH/W** at **40.0 W**. The [GPU power counter](docs/metal-mining.md#dashboard) excludes CPU, Sky Search and DRAM power.
 
-*AI-edited dashboard view at 10m 28s. The readings match the original capture.*
+<details>
+<summary>Earlier sessions and GPU efficiency</summary>
 
-A [five-minute offline replay](pow/bench/results/2026-12-13-kepler-batches/README.md) averaged **121.30 MH/s** including startup, with triples and four Sky threads processing synthetic data.
+An earlier M1 Max session averaged **140.49 MH/s** over 10 h 49 min and peaked at **208.39 MH/s**. A separate GPU efficiency reading was **2.81 MH/W**. Another session averaged **119.19 MH/s** with four Sky threads enabled.
 
-Faster TESS triple construction raised completed tickets per second by **3.04%** and **2.94%** in [two paired offline tests](pow/bench/results/2026-12-15-tess-fold/README.md#whole-worker-confirmation). Both included startup and a model change. The benefit depends on how often the worker rebuilds the table.
+[WhatToMine’s NEB figures](https://www.whattomine.com/coins/484-neb-nebhash/gpus) use different hashrates and list card power. Dividing each listed rate by its corresponding watts gives the estimates below. The power measurements differ from the Mac GPU counter.
+
+| NVIDIA GPU | WhatToMine estimate (MH/W) |
+|:---|---:|
+| RTX 5090 | 2.41 |
+| RTX 5080 | 2.06 |
+| RTX 5070 Ti | 1.63 |
+| RTX 5060 Ti | 1.36 |
+| RTX 4090 | 2.39 |
+| RTX 4070 Ti SUPER | 2.07 |
+
+</details>
+
+<details>
+<summary>Offline M1 Max benchmarks</summary>
+
+- A [five-minute replay](pow/bench/results/2026-12-13-kepler-batches/README.md) averaged **121.30 MH/s** including startup, with triples and four Sky threads processing synthetic data.
+- Faster [TESS triple construction](pow/bench/results/2026-12-15-tess-fold/README.md#whole-worker-confirmation) raised throughput by **3.04%** and **2.94%** in two tests that included startup and a model change. The gain depends on how often the worker rebuilds the table.
+- With Sky off, [six CPU helpers](pow/bench/results/2026-12-16-cpu-assist/README.md) improved throughput by **2.24%** and **2.09%** in two replays that included startup and a model change.
+
+</details>
 
 [Mining guide](docs/metal-mining.md) · [CPU verification](docs/metal-mining.md#verify-the-build-offline) · [NEB 1.1.0 compatibility](docs/metal-combined-ticket.md) · [Upstream NEB](https://github.com/SilasEigen/neb) · [Apache 2.0](LICENSE)
