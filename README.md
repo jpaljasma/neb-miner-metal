@@ -6,28 +6,33 @@ On a **32-core M1 Max GPU** with CPU helpers and four Sky Search threads, the mi
 
 [Quick start](#quick-start) · [Dashboard](#m1-max-performance) · [Mining guide](docs/metal-mining.md)
 
-## NEB hashrates
+## NEB hashrates and efficiency
 
-Rates vary with the block’s model. On the same [RTX 3070][nvidia], Suprminer reported **201 MH/s** on a heavy model, **486 MH/s** on a typical one and **606 MH/s** on a light one.
+The M1 Max dashboard reported **4.98 MH/W** in one [live interval](#m1-max-performance). Its GPU power reading excludes CPU helpers, Sky Search and DRAM.
 
-| GPU | NEB (MH/s) | Miner | Workload |
-|:---|---:|:---|:---|
-| **Apple M1 Max (32 GPU cores)** | **193.27** | [neb-miner-metal](#m1-max-performance) | Live, active average |
-| NVIDIA RTX 3070 | 486 | [Suprminer v1.9.94][nvidia] | Typical model |
-| NVIDIA RTX 4070 Ti SUPER | 900 | [Suprminer v1.9.94][nvidia] | Typical model |
-| NVIDIA RTX 5060 Ti | 508 | [Suprminer v1.9.94][nvidia] | Typical model |
-| NVIDIA RTX 5070 Ti | 1,097 | [Suprminer v1.9.94][nvidia] | Typical model |
-| NVIDIA RTX 5080 | 1,357 | [Suprminer v1.9.94][nvidia] | Typical model |
-| NVIDIA RTX 5090 | 2,664 | [Suprminer v1.9.94][nvidia] | Typical model |
-| AMD Radeon RX 7600 XT | 183 | [Suprminer v1.9.97][amd] | Live pool |
-| AMD Radeon RX 7900 XTX | 603 | [Suprminer v1.9.97][amd] | Live pool |
-| AMD Radeon RX 9070 XT | 458 | [Suprminer v1.9.97][amd] | Live pool |
-| AMD Instinct MI50 | 162 | [Suprminer v1.9.97][amd] | Live pool |
+Suprminer published hashrates at full board power without reporting watts drawn during each run. **Estimated MH/W** divides each rate by a board power limit from an earlier Suprminer test or, for the RTX 5060 Ti, NVIDIA’s rated graphics power. These estimates and the Mac reading use different power baselines.
+
+| GPU | MH/W | MH/s | Power (W) | Workload |
+|:---|---:|---:|---:|:---|
+| **Apple M1 Max (32 GPU cores)** | **4.98** | **199.48** | **40.0** | [Metal, live interval](#m1-max-performance) |
+| NVIDIA RTX 5090 | 4.44 est. | 2,664 | [600][limits] | [Suprminer, typical model][nvidia] |
+| NVIDIA RTX 5080 | 3.39 est. | 1,357 | [400][limits] | [Suprminer, typical model][nvidia] |
+| NVIDIA RTX 4070 Ti SUPER | 3.16 est. | 900 | [285][limits] | [Suprminer, typical model][nvidia] |
+| NVIDIA RTX 5070 Ti | 3.13 est. | 1,097 | [350][limits] | [Suprminer, typical model][nvidia] |
+| NVIDIA RTX 5060 Ti | 2.82 est. | 508 | [180][5060ti] | [Suprminer, typical model][nvidia] |
+| NVIDIA RTX 3070 | 1.94 est. | 486 | [250][limits] | [Suprminer, typical model][nvidia] |
+| AMD Radeon RX 7900 XTX | 1.72 est. | 603 | [350][limits] | [Suprminer, live pool][amd] |
+| AMD Radeon RX 9070 XT | 1.35 est. | 458 | [340][limits] | [Suprminer, live pool][amd] |
+| AMD Radeon RX 7600 XT | 1.11 est. | 183 | [165][amd-limits] | [Suprminer, live pool][amd] |
+| AMD Instinct MI50 | 0.72 est. | 162 | [225][amd-limits] | [Suprminer, live pool][amd] |
 
 [nvidia]: https://github.com/ocminer/suprminer/releases/tag/v1.9.94
 [amd]: https://github.com/ocminer/suprminer/releases/tag/v1.9.97
+[limits]: https://github.com/ocminer/suprminer/releases/tag/v1.9.60
+[amd-limits]: https://github.com/ocminer/suprminer/blob/main/docs/benchmarks/neb-1.9.59-amd.md
+[5060ti]: https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5060-family/
 
-Suprminer ran on Linux at full board power. It replayed recorded blocks on NVIDIA cards and mined live on AMD cards. The Mac mined live with CPU helpers. The three tests used different workloads.
+[Suprminer v1.9.94][nvidia] replayed recorded blocks on NVIDIA cards. The same RTX 3070 ran at **201 MH/s** on a heavy model and **606 MH/s** on a light one. [Suprminer v1.9.97][amd] mined live on AMD cards. Both tests ran on Linux.
 
 ## Quick start
 
@@ -91,11 +96,11 @@ An earlier M1 Max session averaged **140.49 MH/s** over 10 h 49 min and peaked a
 | NVIDIA GPU | WhatToMine estimate (MH/W) |
 |:---|---:|
 | RTX 5090 | 2.41 |
+| RTX 4090 | 2.39 |
+| RTX 4070 Ti SUPER | 2.07 |
 | RTX 5080 | 2.06 |
 | RTX 5070 Ti | 1.63 |
 | RTX 5060 Ti | 1.36 |
-| RTX 4090 | 2.39 |
-| RTX 4070 Ti SUPER | 2.07 |
 
 </details>
 
