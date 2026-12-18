@@ -1,10 +1,12 @@
 # NEB miner for Apple silicon
 
+Our goal is to build **the most efficient NEB miner in the world**.
+
 `neb-miner-metal` mines NEB on the Mac GPU using Metal. Each ticket combines Kepler and TESS results. The CPU verifies every share before submission.
 
 On a **32-core M1 Max GPU** with CPU helpers and four Sky Search threads, the miner averaged **193.27 MH/s** over 29 min 54 s and peaked at **207.22 MH/s**. The pool accepted all **88 shares**.
 
-[Quick start](#quick-start) · [Dashboard](#m1-max-performance) · [Mining guide](docs/metal-mining.md)
+[Quick start](#quick-start) · [Compare efficiency](#neb-hashrates-and-efficiency) · [Dashboard](#m1-max-performance) · [Mining guide](docs/metal-mining.md)
 
 ## NEB hashrates and efficiency
 
