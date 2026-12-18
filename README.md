@@ -1,6 +1,6 @@
 # NEB miner for Apple silicon
 
-Our goal is to build **the most efficient NEB miner in the world**.
+Our goal is to build **the most efficient NEB miner, and the best Metal NEB miner for Mac**.
 
 `neb-miner-metal` mines NEB on the Mac GPU using Metal. Each ticket combines Kepler and TESS results. The CPU verifies every share before submission.
 
