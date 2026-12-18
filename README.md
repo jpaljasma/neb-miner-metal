@@ -4,37 +4,50 @@
 
 `neb-miner-metal` mines NEB on the Mac GPU using Metal. Each ticket combines Kepler and TESS results. The CPU verifies every share before submission.
 
-On a **32-core M1 Max GPU** with CPU helpers and four Sky Search threads, the miner averaged **193.27 MH/s** over 29 min 54 s and peaked at **207.22 MH/s**. The pool accepted all **88 shares**.
+Across four sessions on a **32-core M1 Max GPU**, the miner averaged **145.86 MH/s** over 4 h 44 min of wall time. The pool accepted 870 shares and rejected 3 (0.34%). Summing the difficulty of accepted shares and dividing by elapsed time gave **145.88 MH/s**.
 
 [Quick start](#quick-start) · [Compare efficiency](#neb-hashrates-and-efficiency) · [Dashboard](#m1-max-performance) · [Mining guide](docs/metal-mining.md)
 
 ## NEB hashrates and efficiency
 
-The M1 Max dashboard reported **4.98 MH/W** in one [live interval](#m1-max-performance). Its GPU power reading excludes CPU helpers, Sky Search and DRAM.
+### Apple M1 Max
 
-Suprminer published hashrates at full board power without reporting watts drawn during each run. **Estimated MH/W** divides each rate by a board power limit from an earlier Suprminer test or, for the RTX 5060 Ti, NVIDIA’s rated graphics power. These estimates and the Mac reading use different power baselines.
+The four sessions used [build f6db854](https://github.com/jpaljasma/neb-miner-metal/commit/f6db8545a31e16cc0c6294c3779d8966a17f6543) on 17–18 December 2026 with four Sky Search threads configured. Wall time includes startup, reconnects and ten benchmark pauses. The three sessions without benchmark pauses averaged **159.51 MH/s** over 2 h 02 min.
 
-| GPU | MH/W | MH/s | Power (W) | Workload |
-|:---|---:|---:|---:|:---|
-| **Apple M1 Max (32 GPU cores)** | **4.98** | **199.48** | **40.0** | [Metal, live interval](#m1-max-performance) |
-| NVIDIA RTX 5090 | 4.44 est. | 2,664 | [600][limits] | [Suprminer, typical model][nvidia] |
-| NVIDIA RTX 5080 | 3.39 est. | 1,357 | [400][limits] | [Suprminer, typical model][nvidia] |
-| NVIDIA RTX 4070 Ti SUPER | 3.16 est. | 900 | [285][limits] | [Suprminer, typical model][nvidia] |
-| NVIDIA RTX 5070 Ti | 3.13 est. | 1,097 | [350][limits] | [Suprminer, typical model][nvidia] |
-| NVIDIA RTX 5060 Ti | 2.82 est. | 508 | [180][5060ti] | [Suprminer, typical model][nvidia] |
-| NVIDIA RTX 3070 | 1.94 est. | 486 | [250][limits] | [Suprminer, typical model][nvidia] |
-| AMD Radeon RX 7900 XTX | 1.72 est. | 603 | [350][limits] | [Suprminer, live pool][amd] |
-| AMD Radeon RX 9070 XT | 1.35 est. | 458 | [340][limits] | [Suprminer, live pool][amd] |
-| AMD Radeon RX 7600 XT | 1.11 est. | 183 | [165][amd-limits] | [Suprminer, live pool][amd] |
-| AMD Instinct MI50 | 0.72 est. | 162 | [225][amd-limits] | [Suprminer, live pool][amd] |
+The miner averaged **144.83 MH/s** over 304 seconds. The table uses completed tickets and macOS energy readings from that same interval.
 
-[nvidia]: https://github.com/ocminer/suprminer/releases/tag/v1.9.94
-[amd]: https://github.com/ocminer/suprminer/releases/tag/v1.9.97
-[limits]: https://github.com/ocminer/suprminer/releases/tag/v1.9.60
-[amd-limits]: https://github.com/ocminer/suprminer/blob/main/docs/benchmarks/neb-1.9.59-amd.md
-[5060ti]: https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5060-family/
+| Components measured | Mean power | MH/W |
+|:---|---:|---:|
+| GPU only | 30.53 W | 4.74 |
+| CPU and GPU | 40.36 W | 3.59 |
 
-[Suprminer v1.9.94][nvidia] replayed recorded blocks on NVIDIA cards. The same RTX 3070 ran at **201 MH/s** on a heavy model and **606 MH/s** on a light one. [Suprminer v1.9.97][amd] mined live on AMD cards. Both tests ran on Linux.
+The counters include other apps and exclude DRAM and power supply losses. Sky Search recorded no accepted batches during the sample. The four sessions lack continuous power readings.
+
+### Eight miners on NVIDIA RTX PRO 6000 Blackwell
+
+[SuprBench](https://www.suprnova.cc/suprbench/neb/261211001/) ran each miner on a separate 96 GB card for the same 24 hours on 10–11 December 2026. The test covered 1,412 blocks and sampled board power every second. Each row reflects the miner and its pool. The Mac ran on different blocks and used different power counters, so these results cannot establish a ranking across platforms.
+
+| Miner | MH/W | MH/s | Mean board power | Rate uncertainty (95%) |
+|:---|---:|---:|---:|---:|
+| Suprminer 1.9.86 + two prereleases | 3.86 | 2,309.1 | 598.6 W | ±4.22% |
+| WildRig 1.0.11 beta | 3.78 | 2,265.6 | 599.7 W | ±0.94% |
+| GB Miner 1.3.2 | 3.73 | 2,225.8 | 597.5 W | ±2.32% |
+| INVminer 2.2.0.58 | 3.52 | 2,108.0 | 598.6 W | ±1.88% |
+| BzMiner v100.94 | 3.09 | 1,800.2 | 583.1 W | ±2.24% |
+| Aria Energy NEB 4.3.0 | 2.98 | 1,788.6 | 599.6 W | ±3.05% |
+| SRBMiner-MULTI 3.9.4 | 2.68 | 1,513.7 | 564.2 W | ±4.13% |
+| FreeForGem 1.8.12 | 2.04 | 1,130.6 | 554.0 W | ±2.34% |
+
+[SuprBench’s results](https://suprplorer.cc/neb/benchmarks) use share difficulty per second. MH/W divides that rate by mean board power using the [unrounded data](https://www.suprnova.cc/suprbench/neb/261211001/data.json). The top three rate intervals overlap.
+
+Suprnova ran the benchmark and updated its own miner twice during the test. For INVminer, the organizers used miner logs and pool counters. For Aria, they counted submissions and used the miner’s reject counter.
+
+<details>
+<summary>Other NVIDIA and AMD cards</summary>
+
+[Suprminer 1.9.94](https://github.com/ocminer/suprminer/releases/tag/v1.9.94) replayed a typical model at 2,664 MH/s on an RTX 5090, 1,357 MH/s on an RTX 5080 and 508 MH/s on an RTX 5060 Ti. [Suprminer 1.9.97](https://github.com/ocminer/suprminer/releases/tag/v1.9.97) reported 603 MH/s on an RX 7900 XTX and 458 MH/s on an RX 9070 XT in pool tests. Neither release reports average power for those runs. [WhatToMine](https://www.whattomine.com/coins/484-neb-nebhash/gpus) lists separate estimates.
+
+</details>
 
 ## Quick start
 
@@ -86,25 +99,9 @@ Press **q** to close just the dashboard or **Control-C** in the worker window to
 
 ![M1 Max dashboard showing 193.27 MH/s active average, 207.22 MH/s peak, 88 accepted shares, no rejections or stales and 3,202 Sky Search curves in 50 batches](docs/images/metal-dashboard-combined.png)
 
-The miner screened **1.707 billion nonces per second** in the latest interval. Of those, **11.69%** qualified for both models. The dashboard showed **199.48 MH/s** and **4.98 MH/W** at **40.0 W**. The [GPU power counter](docs/metal-mining.md#dashboard) excludes CPU, Sky Search and DRAM power.
+With CPU helpers and four Sky Search threads configured, the miner averaged **193.27 MH/s** over the first 29 min 54 s and peaked at **207.22 MH/s**. The pool accepted all 88 shares in that window.
 
-<details>
-<summary>Earlier sessions and GPU efficiency</summary>
-
-An earlier M1 Max session averaged **140.49 MH/s** over 10 h 49 min and peaked at **208.39 MH/s**. A separate GPU efficiency reading was **2.81 MH/W**. Another session averaged **119.19 MH/s** with four Sky threads enabled.
-
-[WhatToMine’s NEB figures](https://www.whattomine.com/coins/484-neb-nebhash/gpus) use different hashrates and list card power. Dividing each listed rate by its corresponding watts gives the estimates below. The power measurements differ from the Mac GPU counter.
-
-| NVIDIA GPU | WhatToMine estimate (MH/W) |
-|:---|---:|
-| RTX 5090 | 2.41 |
-| RTX 4090 | 2.39 |
-| RTX 4070 Ti SUPER | 2.07 |
-| RTX 5080 | 2.06 |
-| RTX 5070 Ti | 1.63 |
-| RTX 5060 Ti | 1.36 |
-
-</details>
+The last interval in the screenshot shows **199.48 MH/s** and **4.98 MH/W** at **40.0 W**. The [GPU power counter](docs/metal-mining.md#dashboard) excludes CPU helpers, Sky Search and DRAM.
 
 <details>
 <summary>Offline M1 Max benchmarks</summary>
