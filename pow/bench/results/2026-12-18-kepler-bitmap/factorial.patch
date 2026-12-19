@@ -1,0 +1,738 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -37,6 +37,7 @@
+ }
+
+ pub struct PairScan {
++    bitmap_builder:Option<ComputePipelineState>, width:u64, lean:bool,
+     header_cache: Option<([u8; 76], [u32; 41])>,
+     pipeline: ComputePipelineState,
+     first: Option<ComputePipelineState>,
+@@ -101,14 +102,17 @@
+         can_triple: bool,
+         recover: bool,
+     ) -> Result<(Self, Option<ComputePipelineState>), String> {
+-        debug_assert!(!recover || (options.triples && options.indirect && !can_triple));
++        debug_assert!(!recover || (options.triples && options.indirect ));
+         // The dedicated scanner still uses narrow ranks and cached pair builds
+         // when this model exceeds the TESS triple limit.
+         let dedicated = options.triples;
+         debug_assert!(!dedicated || split);
+         debug_assert!(!can_triple || dedicated);
+         let device = &s.device;
++        let mask=MASK.load(std::sync::atomic::Ordering::Relaxed);
++        let lean_enabled=mask & 4!=0; let mask=mask & !6;
+         let mut source = [
++            &format!("#define OPT {mask}\n")[..],
+             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
+             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
+             &format!("#define DEDICATED {}\n", dedicated as u8)[..],
+@@ -124,6 +128,12 @@
+             source.push_str(include_str!("../../../../pow/gpu/kepler_recovery.metal"));
+         }
+         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
++        let bitmap_builder=if recover && can_triple {
++            let f=library.get_function("build_disjoint",None)?;
++            let p=device.new_compute_pipeline_state_with_function(&f)?;
++            if p.thread_execution_width()!=32 || p.max_total_threads_per_threadgroup()<128 {return Err("unsupported bitmap width".into());}
++            Some(p)
++        } else {None};
+         let residual = if recover {
+             let f = library.get_function("build_residual", None)?;
+             let builder = device.new_compute_pipeline_state_with_function(&f)?;
+@@ -191,7 +201,7 @@
+         let records = if dedicated { SURVIVORS } else { CAP } as usize;
+         Ok((
+             Self {
+-                header_cache: None,
++                bitmap_builder, width:128, lean:lean_enabled, header_cache: None,
+                 first,
+                 can_triple,
+                 layout: if dedicated { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
+@@ -279,12 +289,19 @@
+                 } else {
+                     &self.pipeline
+                 });
++                let lean = self.lean && pass==0 && self.first.is_some();
+                 for (i, s) in slots.iter_mut().enumerate() {
++                    if lean && i==1 { break; }
+                     let rows = s.rows.as_mut().ok_or("missing combined model")?;
+                     let combos = rows.combos.as_mut().ok_or("missing pairs")?;
+                     let (ids, ranks) = combos.ranks.bindings(|| &s.device, self.layout)?;
+                     args[12 + 2 * i] = s.dataset.n();
+                     args[13 + 2 * i] = combos.args[0];
++                    if lean {
++                        if !RECOVER { enc.set_buffer(1, Some(ranks), 0); }
++                        enc.set_buffer(2, Some(ids), 0);
++                        continue;
++                    }
+                     if i == 1 {
+                         // The first pass never consumes TESS digests.
+                         let table = combos.triples.as_ref().filter(|_| pass == 1 || !self.split);
+@@ -300,13 +317,16 @@
+                     let cache = &slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery;
+                     let Decision::Ready(table) = cache else { return Err("missing Kepler residuals".into()) };
+                     for (i, b) in table.buffers().into_iter().enumerate() {
+-                        enc.set_buffer(13 + i as u64, Some(b), 0);
++                        if !lean || i<2 { enc.set_buffer(13+i as u64, Some(b),0); }
++                    }
++                    if self.can_triple && pass==0 {
++                        enc.set_buffer(17,Some(table.bitmap.as_ref().ok_or("missing bitmap")?),0);
+                     }
+                 }
+                 args[40] = pass;
+                 enc.set_bytes(0, size_of_val(&args) as u64, args.as_ptr().cast());
+                 enc.set_buffer(9, Some(&out.counts), 0);
+-                enc.set_buffer(10, Some(&out.hits), 0);
++                if !lean { enc.set_buffer(10, Some(&out.hits), 0); }
+                 enc.set_buffer(11, Some(&self.pending), 0);
+                 if pass == 1
+                     && let Some((_, groups)) = &self.groups
+@@ -314,8 +334,8 @@
+                     enc.dispatch_thread_groups_indirect(groups, 0, MTLSize::new(128, 1, 1));
+                 } else {
+                     enc.dispatch_thread_groups(
+-                        MTLSize::new(u64::from(count).div_ceil(128), 1, 1),
+-                        MTLSize::new(128, 1, 1),
++                        MTLSize::new(u64::from(count).div_ceil(self.width), 1, 1),
++                        MTLSize::new(self.width, 1, 1),
+                     );
+                 }
+                 enc.end_encoding();
+@@ -1056,7 +1076,7 @@
+         let recover = settled
+             && self.options.triples
+             && self.options.indirect
+-            && !can_triple
++            && (can_triple == dense)
+             && recovery::select(slots[0], &mut self.recovery);
+         if recover != self.use_recovery {
+             self.audited = false;
+@@ -1122,7 +1142,7 @@
+             // Select the audit nonce independently using the CPU's ChaCha8 and
+             // the ready prefix of each table. Exercise both target boundaries.
+             let mut h = *header;
+-            let nonce = (0..if RECOVER || self.dense_kepler { 16384 } else { 4096 })
++            let nonce = (0..if RECOVER && self.dense_kepler { 131072 } else if RECOVER || self.dense_kepler { 16384 } else { 4096 })
+                 .map(|i| start.wrapping_add(i))
+                 .find(|n| {
+                     h[76..].copy_from_slice(&n.to_le_bytes());
+@@ -2145,3 +2165,112 @@
+         Ok(())
+     }
+ }
++
++static MASK: std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
++pub fn trial(slots:&mut [&mut MetalScanner;2],arms:Vec<u32>,blocks:u8,reps:u32)->Result<(),String>{
++ let mut miner=PairMiner::experiment();
++ for step in 0..1000 {
++    miner.prepare(slots)?;
++    if miner.use_recovery {break}
++    for s in slots.iter() {
++        let c=s.rows.as_ref().unwrap().combos.as_ref().unwrap();
++        if let Some(b)=&c.builder {b.cmd.wait_until_completed();}
++    }
++    assert!(step<999,"bitmap not ready");
++ }
++ let mut scans=Vec::new();
++ for &m in &arms {
++    MASK.store(m,std::sync::atomic::Ordering::Relaxed);
++    let (scan,_)=PairScan::compile(slots[0],true,true,miner.options,true,m&2!=0)?;
++    scans.push(scan);
++ }
++ let seed=std::env::var("BENCH_SEED").unwrap().parse::<u8>().unwrap();
++ if std::env::var_os("CHECK_BITMAP").is_some(){audit(slots,&mut scans,&arms)?;}
++ let count=MAX_SCREEN;
++ let mut order=Vec::new();
++ for n in 0..arms.len(){order.push(if n%2==0 {n/2} else {arms.len()-(n+1)/2});}
++ for block in 0..=blocks{
++  let mut h=[0;80];h[..32].copy_from_slice(blake3::hash(&[seed,block]).as_bytes());
++  let mut target=[255;32];target[30..].fill(0);target[29]=63;
++  let mut prev=[None,None];
++  for i in 0..arms.len(){
++   let offset=block.saturating_sub(1) as usize;
++   let j=(order[i]+offset*5)%arms.len();
++   let bitmap=arms[j]&2!=0;
++   let t=std::time::Instant::now();let mut results=vec![];
++   for n in 0..reps {
++     results.push(if bitmap {scans[j].run_path::<true>(slots,&h,n*count,count,&target)?}
++      else {scans[j].run(slots,&h,n*count,count,&target)?});
++   }
++   let dt=t.elapsed().as_secs_f64();let done:u32=results.iter().map(|r|r.1).sum();
++   println!("{block},{},{},{done},{dt:.8},{:.3}",arms[j],count*reps,done as f64/dt/1e6);
++   if let Some(old)=&prev[bitmap as usize]{assert_eq!(old,&results);} else {
++     let prefix=h[..76].iter().map(|v|format!("{v:02x}")).collect::<String>();
++     let bound=target.iter().map(|v|format!("{v:02x}")).collect::<String>();
++     let hits=results.iter().flat_map(|r|r.0.iter()).map(|n|n.to_string()).collect::<Vec<_>>().join(" ");
++     eprintln!("oracle {prefix} {bound} {hits}");
++     prev[bitmap as usize]=Some(results);
++   }
++  }
++  if let [Some(a),Some(b)]=&prev{
++   for ((base,n),(extra,m)) in a.iter().zip(b){assert!(*m>=*n && base.iter().all(|hit|extra.binary_search(hit).is_ok()));}
++  }
++ }
++ Ok(())
++}
++fn audit(slots:&mut [&mut MetalScanner;2],scans:&mut [PairScan],arms:&[u32])->Result<(),String>{
++    use neb_pow::shares::combined_ticket;
++    let dir=std::path::PathBuf::from(std::env::args().nth(2).unwrap());
++    let mut tables=vec![];
++    for (i,s) in slots.iter().enumerate(){
++        let weights=std::fs::read(dir.join(format!("slot-{i}.bin"))).unwrap();
++        let model=Model::from_packed(Arch::Kep1,&weights)?;
++        tables.push(Table::build(&model,&*s.dataset,2,vec![])?);
++    }
++    let mut h=[0x93;80]; let start=u32::MAX-131074;
++    let target=[127;32]; let mut all=[vec![],vec![]];let mut filtered=[vec![],vec![]];
++    let mut witness=None;let mut scratch=vec![];
++    let mut triple_tess=0;
++    for nonce in start..=u32::MAX {
++        h[76..].copy_from_slice(&nonce.to_le_bytes());
++        let key=*blake3::hash(&h).as_bytes();
++        let live=|i:usize|slot_indices(&key,i,slots[i].dataset.n()).into_iter()
++             .filter(|&id|tables[i].live_rows()[id as usize]).count();
++        let n=live(0);
++        if n>3 || (n==3 && !recovery::recoverable(slots[0],&key)){continue;}
++        let t=live(1);
++        if t>3{continue;}
++        let digests:[_;2]=std::array::from_fn(|i| tables[i].eval_slot(&key,i,&mut scratch).digest);
++        let ticket=combined_ticket(&digests,&key);
++        if n==3{
++            if t==3{triple_tess+=1;}
++            if witness.is_none() || t==3{witness=Some((nonce,ticket));}
++        }
++        for a in usize::from(n==3)..=1 {
++            all[a].push(nonce);
++            if ticket.iter().rev().cmp(target.iter().rev()).is_le(){filtered[a].push(nonce);}
++        }
++    }
++    let (nonce,bound)=witness.ok_or("no recovered witness")?;
++    let mut below=bound;
++    for b in &mut below{*b=b.wrapping_sub(1);if *b!=255{break}}
++    for (i,scan) in scans.iter_mut().enumerate(){
++        let a=usize::from(arms[i]&2!=0);
++        let small=shared_buffer(&slots[0].device,if a==1{80*128}else{40*128})?;
++        let full=std::mem::replace(&mut scan.pending,small);
++        for (target,expected) in [([255;32],&all[a]),(target,&filtered[a])] {
++            let (hits,done)=if a==1 {scan.run_path::<true>(slots,&h,start,131075,&target)?}
++              else{scan.run(slots,&h,start,131075,&target)?};
++            assert_eq!(done as usize,all[a].len());
++            assert_eq!(&hits,expected);
++        }
++        if a==1{
++            assert_eq!(scan.run_path::<true>(slots,&h,nonce,1,&bound)?,(vec![nonce],1));
++            assert_eq!(scan.run_path::<true>(slots,&h,nonce,1,&below)?,(vec![],1));
++        }
++        scan.pending=full;
++    }
++    eprintln!("audit base {} recovered {} both_triples {} arms {} overflow replay, max nonce, target boundary OK",
++        all[0].len(),all[1].len()-all[0].len(),triple_tess,arms.len());
++    Ok(())
++}
+--- a/node/crates/neb-gpuminer/src/metal_recovery.rs
++++ b/node/crates/neb-gpuminer/src/metal_recovery.rs
+@@ -13,6 +13,7 @@
+ }
+
+ pub(in crate::metal_scanner) struct Residuals {
++    pub(super) bitmap:Option<Buffer>,
+     tags: Buffer,
+     masks: Buffer,
+     tails: Buffer,
+@@ -63,6 +64,8 @@
+     if c.args[0] != c.args[2] {
+         return false;
+     }
++    let dense=c.ranks.live_ids().len()>PAIR_LIMIT;
++    if pipeline.as_ref().is_some_and(|p|p.scan.can_triple!=dense){ *pipeline=None; }
+     match c.recovery {
+         Decision::Ready(_) => return pipeline.is_some(),
+         Decision::Off => return false,
+@@ -96,7 +99,7 @@
+     let c = rows.combos.as_ref().ok_or("missing Kepler pairs")?;
+     let ids = c.ranks.checked_live_ids()?;
+     let n = ids.len();
+-    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=6000).contains(&n) {
++    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=DENSE_KEPLER_LIMIT).contains(&n) {
+         return Ok(None);
+     }
+     let len = rows.live.len() * STRIDE;
+@@ -105,6 +108,7 @@
+     }
+     // SAFETY: prepare retired the last pair slice. Packed rows remain read-only.
+     let data = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>(), len) };
++    let dense=n>PAIR_LIMIT;
+     let mut anchors = Vec::with_capacity(n);
+     for &sample in ids {
+         if sample as usize >= rows.live.len() {
+@@ -115,7 +119,7 @@
+     }
+     // Discovery found wins above 5% anchors and ~17% more eligible tickets.
+     // Avoid even the mask scan on low-coverage models.
+-    if anchors.iter().filter(|&&a| a).count() * 20 < n {
++    if !dense && anchors.iter().filter(|&&a| a).count() * 20 < n {
+         return Ok(None);
+     }
+     let row = |sample: u32| &data[sample as usize * STRIDE..][..ROW];
+@@ -129,7 +133,7 @@
+             r[2800..2832].iter().enumerate().fold(0, |m, (i, &v)| m | (u32::from(v != 0) << i))
+         })
+         .collect();
+-    if projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
++    if !dense && projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
+         return Ok(None);
+     }
+
+@@ -138,24 +142,67 @@
+     let mut tails = vec![[0i8; 64]; n + 1];
+     for (rank, &sample) in ids.iter().enumerate() {
+         let r = row(sample);
+-        tags[sample as usize] = rank as u16 | if anchors[rank] { ANCHOR } else { ORDINARY };
++        tags[sample as usize] = rank as u16 | if dense || anchors[rank] { ANCHOR } else { ORDINARY };
+         for (w, term) in tails[rank].iter_mut().enumerate() {
+             *term = (r[3600 + w / 32] as i8) * (r[3602 + w % 32] as i8);
+         }
+     }
+     let args = [c.args[2], n as u32];
+     let count = args[0] + args[1] + 1;
++    if pipeline.is_none() {
++        let options = Options { overlap: false, indirect: true, triples: true };
++        let (scan, builder) = PairScan::compile(s, true, true, options, dense, true)?;
++        *pipeline = Some(Pipeline { scan, builder: builder.ok_or("missing residual builder")? });
++    }
++    let bitmap = if dense {
++        let start=std::time::Instant::now();
++        let mut support=vec![[0u32;43];n];
++        for (bits,&sample) in support.iter_mut().zip(ids) {
++            let r=row(sample);
++            for j in 0..1360 {
++                let term=if j<40 { &r[4*j..4*j+4] } else { &r[80+2*j..82+2*j] };
++                if term.iter().any(|&x|x!=0) {bits[j/32] |= 1u32<<(j%32);}
++            }
++        }
++        let input=upload(&s.device,&support)?;
++        let words=(args[0] as usize).div_ceil(32);
++        let bits=shared_buffer(&s.device,words*4)?;
++        let pipeline=pipeline.as_ref().unwrap().scan.bitmap_builder.as_ref().ok_or("missing bitmap pipeline")?;
++        let cmd=checked_command(&s.queue)?;
++        let enc=checked_encoder(cmd)?;
++        enc.set_compute_pipeline_state(pipeline);
++        enc.set_buffer(0,Some(&input),0);
++        enc.set_buffer(1,Some(&bits),0);
++        enc.set_bytes(2,4,args.as_ptr().cast());
++        enc.dispatch_thread_groups(MTLSize::new(u64::from(args[0].div_ceil(128)),1,1),MTLSize::new(128,1,1));
++        enc.end_encoding();
++        cmd.commit();
++        cmd.wait_until_completed();
++        if cmd.status()!=MTLCommandBufferStatus::Completed {return Err("bitmap dispatch failed".into());}
++        eprintln!("disjoint {} pairs, {} bytes, {:.3} ms",args[0],words*4,start.elapsed().as_secs_f64()*1e3);
++        if std::env::var_os("CHECK_BITMAP").is_some(){
++            // SAFETY: command finished and this buffer is immutable.
++            let gpu=unsafe{std::slice::from_raw_parts(bits.contents().cast::<u32>(),words)};
++            let mut expected=vec![0u32;words];
++            for (b,high) in support.iter().enumerate() {
++                for (a,low) in support[..=b].iter().enumerate() {
++                    let pos=b*(b+1)/2+a;
++                    if high.iter().zip(low).all(|(x,y)|x&y==0){
++                        expected[pos/32]|=1u32<<(pos%32);
++                    }
++                }
++            }
++            assert!(gpu==expected,"GPU disjoint mask mismatch");
++            eprintln!("verified all {} words, {} set bits",words,gpu.iter().map(|v|v.count_ones()).sum::<u32>());
++        }
++        Some(bits)
++    } else { None };
+     let result = Residuals {
+-        tags: upload(&s.device, &tags)?,
++        bitmap, tags: upload(&s.device, &tags)?,
+         masks: upload(&s.device, &masks)?,
+         tails: upload(&s.device, &tails)?,
+         table: shared_buffer(&s.device, count as usize * 32)?,
+     };
+-    if pipeline.is_none() {
+-        let options = Options { overlap: false, indirect: true, triples: true };
+-        let (scan, builder) = PairScan::compile(s, true, true, options, false, true)?;
+-        *pipeline = Some(Pipeline { scan, builder: builder.ok_or("missing residual builder")? });
+-    }
+     let singles = rows.singles.as_ref().ok_or("missing singles")?;
+     let cmd = checked_command(&s.queue)?;
+     let enc = checked_encoder(cmd)?;
+@@ -179,6 +226,8 @@
+ pub(super) fn recoverable(s: &MetalScanner, key: &[u8; 32]) -> bool {
+     let rows = s.rows.as_ref().unwrap();
+     let mut count = 0;
++    let dense=rows.combos.as_ref().unwrap().ranks.live_ids().len()>PAIR_LIMIT;
++    let mut selected=[&[][..];3];
+     let mut anchor = false;
+     let mut common = u32::MAX;
+     for sample in slot_indices(key, 0, s.dataset.n()) {
+@@ -192,6 +241,7 @@
+         let offset = sample as usize * STRIDE;
+         // SAFETY: checked by build before the immutable cache became ready.
+         let r = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>().add(offset), ROW) };
++        selected[count-1]=r;
+         anchor |= r[..2800].iter().all(|&v| v == 0);
+         if r[2832..3600].iter().all(|&v| v == 0) {
+             common = 0;
+@@ -203,7 +253,14 @@
+             }
+         }
+     }
+-    count == 3 && anchor && common == 0
++    if count!=3 || common!=0 {return false}
++    if anchor || !dense {return anchor}
++    [(0,1),(1,2),(0,2)].into_iter().any(|(i,j)| {
++      (0..1360).all(|w| {
++        let range=if w<40 {4*w..4*w+4} else {80+2*w..82+2*w};
++        [i,j].into_iter().any(|q|selected[q][range.clone()].iter().all(|&x|x==0))
++      })
++    })
+ }
+
+ #[cfg(test)]
+--- a/pow/gpu/kepler_recovery.metal
++++ b/pow/gpu/kepler_recovery.metal
+@@ -78,17 +78,102 @@
+     return recovered_bit|((c&3840u)<<18)|((c&4096u)<<19)|(b<<13)|a;
+ }
+
++// Lane i owns the i-th unordered pair. A full SIMD group writes one word.
++// Out-of-range lanes in the last word stay active for the reduction.
++kernel void build_disjoint(device const uint *support [[buffer(0)]],
++                           device uint *out [[buffer(1)]],
++                           constant uint &count [[buffer(2)]],
++                           uint i [[thread_position_in_grid]],
++                           uint lane [[thread_index_in_simdgroup]]) {
++    if ((i & ~31u) >= count) return;
++    uint flag = 0;
++    if (i < count) {
++        uint b = uint((sqrt(float(8*i+1))-1.0f)*0.5f);
++        while (b*(b+1)/2 > i) --b;
++        while ((b+1)*(b+2)/2 <= i) ++b;
++        uint a = i - b*(b+1)/2;
++        uint common = 0;
++        for (uint j=0; j<43 && !common; ++j)
++            common = support[a*43+j] & support[b*43+j];
++        if (!common) flag=1u<<lane;
++    }
++    uint bits=simd_sum(flag);
++    if (simd_is_first()) out[i>>5]=bits;
++}
++
++inline bool distinct_pair(uint a,uint b,device const uint *bitmap) {
++    uint p=recovery_pair(a,b);
++    return (bitmap[p>>5] & (1u<<(p&31))) != 0;
++}
++
++inline uint bitmap_lookup(Hash key, uint n, device const ushort *tags, device const uint *ids,
++                          device const uint *masks, device const uint *bitmap, thread uint &extra) {
++    uint4 samples[4];
++    slot_samples(key,0,n,samples);
++    constexpr uint tag=32768u;
++    // Even 4*6499 < tag. Four live draws always reject, including repeats.
++    uint sum=0;
++    #if OPT & 1
++    uint2 acc=0;
++    ushort2 peak=0;
++    short2 low=0;
++    #else
++    ushort peak=0;
++    short low=0;
++    #endif
++    #pragma clang loop unroll(full)
++    for (uint k=0;k<8;k++) {
++        uint4 group=samples[k/2];
++        uint2 p=(k&1)?group.zw:group.xy;
++        ushort x=tags[p.x],y=tags[p.y];
++        #if OPT & 1
++        ushort2 v=ushort2(x,y);
++        acc+=uint2(v);
++        sum=acc.x+acc.y;
++        peak=max(peak,v);
++        low=min(low,as_type<short2>(v));
++        #else
++        sum+=uint(x)+uint(y);
++        peak=max(peak,max(x,y));
++        low=min(low,min(as_type<short>(x),as_type<short>(y)));
++        #endif
++        if ((k==1 || k>=3) && sum>=4*tag) return missing;
++    }
++    if (!sum) return single_tag;
++    #if OPT & 1
++    uint b=uint(max(peak.x,peak.y))-tag;
++    uint c=uint(as_type<ushort>(min(low.x,low.y)))-tag;
++    #else
++    uint b=uint(peak)-tag;
++    uint c=uint(as_type<ushort>(low))-tag;
++    #endif
++    if (sum<2*tag) return single_tag | (1+ids[b]);
++    if (sum<3*tag) return recovery_pair(b,c);
++    uint a=sum-3*tag-b-c;
++    if (masks[a]&masks[b]&masks[c]) return missing;
++    if (!(distinct_pair(a,b,bitmap) || distinct_pair(a,c,bitmap) || distinct_pair(b,c,bitmap))) return missing;
++    extra=c&255u;
++    return recovered_bit|((c&3840u)<<18)|((c&4096u)<<19)|(b<<13)|a;
++}
++
+ kernel void screen_recovery(constant const uint *args [[buffer(0)]],
+                             device const uint *ids [[buffer(2)]],
+                             device atomic_uint *counts [[buffer(9)]],
+                             device Pending *pending [[buffer(11)]],
+                             device const ushort *tags [[buffer(13)]],
+                             device const uint *masks [[buffer(14)]],
++                            #if TRIPLES
++                            device const uint *bitmap [[buffer(17)]],
++                            #endif
+                             uint i [[thread_position_in_grid]]) {
+     uint nonce=args[11]+i;
+     Hash key=nonce_key<true>(args,nonce);
+     uint extra=0;
++    #if TRIPLES
++    uint first=bitmap_lookup(key,args[12],tags,ids,masks,bitmap,extra);
++    #else
+     uint first=recovery_lookup(key,args[12],tags,ids,masks,extra);
++    #endif
+     if (first==missing || i>=args[41]) return;
+     uint queue=(first>>30)&1u;
+     if (queue) nonce=i|(extra<<24);
+@@ -126,17 +211,18 @@
+                             device const Pending *pending [[buffer(11)]],
+                             device const char4 *tail [[buffer(15)]],
+                             device const Hash *residual [[buffer(16)]],
++                            device const Hash *triples [[buffer(12)]],
+                             uint i [[thread_position_in_grid]]) {
+     uint normal=atomic_load_explicit(counts+2,memory_order_relaxed);
+     uint total=normal+atomic_load_explicit(counts+3,memory_order_relaxed);
+     if (total>args[43] || i>=total) return;
+     Pending p=pending[i<normal?i:i-normal+args[43]];
+     Hash key={p.lo,p.hi};
+-    uint second=lookup(key,1,args[14],args[15],0,ranks1,ids1);
++    uint second=lookup(key,1,args[14],args[15],args[42],ranks1,ids1);
+     uint completed=simd_sum(uint(second!=missing));
+     if (simd_is_first() && completed) atomic_fetch_add_explicit(counts,completed,memory_order_relaxed);
+     if (second==missing) return;
+-    Hash tess=read_digest(second,singles1,pairs1);
++    Hash tess=(TRIPLES && (second & (1u<<30))) ? triples[second^(1u<<30)] : read_digest(second,singles1,pairs1);
+     uint nonce=p.nonce;
+     Hash kepler;
+     if (p.index&recovered_bit) {
+--- a/pow/gpu/combined_pairs.metal
++++ b/pow/gpu/combined_pairs.metal
+@@ -18,20 +18,60 @@
+     if (slot==0) {
+         // Rank tags fit in 16 bits. Widen before summing to preserve repeats.
+         // The sets of early checks differ, but the final bound applies to all draws.
++        #if OPT & 1
++        ushort2 peak=0;
++        uint2 accum=0;
++        #else
+         ushort peak=0;
++        #endif
+         #pragma clang loop unroll(full)
+         for (uint k=0;k<8;k++) {
+             uint4 group=samples[k/2];
+             uint2 p=(k&1)?group.zw:group.xy;
+             ushort x=ranks[p.x], y=ranks[p.y];
++            #if OPT & 1
++            ushort2 v=ushort2(x,y);
++            accum+=uint2(v);
++            sum=accum.x+accum.y;
++            peak=max(peak,v);
++            #else
+             sum+=uint(x)+uint(y);
++            peak=max(peak,max(x,y));
++            #endif
+             bool check=TRIPLES ? (k==1 || k>=3) : (k==2 || k==4 || k==6);
++            #if OPT & 2
++            check=TRIPLES ? (k==2 || k==4 || k==5 || k==6) : (k==2 || k==4 || k==6);
++            #endif
+             if (check && sum>=3u*tag) return missing;
+-            peak=max(peak,max(x,y));
+         }
++        #if OPT & 1
++        high=max(peak.x,peak.y);
++        #else
+         high=peak;
+-    } else
+-    #endif
++        #endif
++    }
++    #if OPT & 8
++    else {
++        short4 bottom=0;
++        ushort4 top=0;
++        uint4 acc=0;
++        #pragma clang loop unroll(full)
++        for (uint j=0;j<4;j++) {
++            uint4 p=samples[j];
++            ushort4 t=ushort4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
++            acc+=uint4(t);
++            top=max(top,t);
++            bottom=min(bottom,as_type<short4>(t));
++        }
++        sum=acc.x+acc.y+acc.z+acc.w;
++        high=max(max(top.x,top.y),max(top.z,top.w));
++        low=uint(as_type<ushort>(min(min(bottom.x,bottom.y),min(bottom.z,bottom.w))))-1u;
++    }
++    #else
++    else
++    #endif
++    #endif
++    #if !DEDICATED || !(OPT & 8)
+     {
+         #pragma clang loop unroll(full)
+         for (uint j=0;j<4;j++) {
+@@ -49,6 +89,7 @@
+             high=max(high,max(max(t.x,t.y),max(t.z,t.w)));
+         }
+     }
++    #endif
+     if (sum>=(slot==1 && TRIPLES ? 4u : 3u)*tag) return missing;
+     if (!sum) return single_tag;
+     uint b_rank=high-tag;
+--- a/node/crates/neb-gpuminer/examples/combined_pairs.rs
++++ b/node/crates/neb-gpuminer/examples/combined_pairs.rs
+@@ -20,7 +20,7 @@
+     use std::{env, fs, path::Path, time::Instant};
+     pub fn run() -> Result<(), String> {
+         let args: Vec<_> = env::args().collect();
+-        if args.len() != 3 || !enabled() {
++        if args.len() != 6 || !enabled() {
+             return Err("use NEB_COMBINED_PAIRS=1 combined_pairs DATASET FIXTURE_DIR".into());
+         }
+         let pin = blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
+@@ -40,90 +40,12 @@
+             s.enable_screen();
+             s.set_combined_mode(true)?;
+             s.set_weights(&models[i])?;
+-            s.build_combos(0)?;
++
+             scanners.push(s);
+         }
+         eprintln!("setup {:.3}s", t.elapsed().as_secs_f64());
+         let [a, b] = scanners.as_mut_slice() else { unreachable!() };
+         let mut slots = [a, b];
+-        let mut arms = Vec::new();
+-        for i in 0..4 {
+-            arms.push(PairScan::new(slots[0], i & 1 != 0, i & 2 != 0)?);
+-        }
+-        let tables: Vec<_> = (0..2).map(|i| Table::build(&models[i], &*ds[i], 6, vec![]).unwrap()).collect();
+-        let mut scratch = vec![];
+-        for (start, count) in [(0, 65536), (u32::MAX - 2050, 2051)] {
+-            let mut h = std::array::from_fn(|i| i as u8);
+-            let mut expected = vec![];
+-            let mut tickets = vec![];
+-            for i in 0..count {
+-                let n = start + i;
+-                h[76..].copy_from_slice(&n.to_le_bytes());
+-                let key = *blake3::hash(&h).as_bytes();
+-                if (0..2).all(|slot| {
+-                    slot_indices(&key, slot, ds[slot].n())
+-                        .iter()
+-                        .filter(|&&r| tables[slot].live_rows()[r as usize])
+-                        .count()
+-                        <= 2
+-                }) {
+-                    expected.push(n);
+-                    let digests: [_; 2] =
+-                        std::array::from_fn(|slot| tables[slot].eval_slot(&key, slot, &mut scratch).digest);
+-                    tickets.push(combined_ticket(&digests, &key));
+-                }
+-            }
+-            for arm in &mut arms {
+-                let (hits, done) = arm.run(&mut slots, &h, start, count, &[255; 32])?;
+-                assert_eq!(done as usize, expected.len());
+-                assert_eq!(hits, expected);
+-                for target in tickets.iter().take(5) {
+-                    let want: Vec<_> = expected
+-                        .iter()
+-                        .zip(&tickets)
+-                        .filter_map(|(&n, t)| (t.iter().rev().cmp(target.iter().rev()).is_le()).then_some(n))
+-                        .collect();
+-                    assert_eq!(arm.run(&mut slots, &h, start, count, target)?.0, want);
+-                }
+-            }
+-            // Requiring equality and rejecting the predecessor proves all 256 bits
+-            // of the production arm's ticket, including the second ChaCha stream.
+-            for (&nonce, &ticket) in expected.iter().zip(&tickets) {
+-                assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &ticket)?, (vec![nonce], 1));
+-                let mut lower = ticket;
+-                for b in &mut lower {
+-                    *b = b.wrapping_sub(1);
+-                    if *b != 255 {
+-                        break;
+-                    }
+-                }
+-                if ticket != [0; 32] {
+-                    assert_eq!(arms[3].run(&mut slots, &h, nonce, 1, &lower)?, (vec![], 1));
+-                }
+-            }
+-            eprintln!("CPU parity {count} screened {} eligible", expected.len());
+-        }
+-        for block in 0..8 {
+-            let mut h = [0u8; 80];
+-            h[..32].copy_from_slice(blake3::hash(&[17, block]).as_bytes());
+-            let mut reference = None;
+-            for &arm in &[[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]][block as usize % 4] {
+-                let mut target = [255; 32];
+-                target[30..].fill(0);
+-                let now = Instant::now();
+-                let mut results = vec![];
+-                for i in 0..8 {
+-                    results.push(arms[arm].run(&mut slots, &h, i * CAP, CAP, &target)?);
+-                }
+-                let dt = now.elapsed().as_secs_f64();
+-                let done: u32 = results.iter().map(|r| r.1).sum();
+-                println!("{block},{arm},{},{done},{dt:.6},{:.2}", 8 * CAP, done as f64 / dt);
+-                if let Some(previous) = reference.as_ref() {
+-                    assert_eq!(&results, previous);
+-                }
+-                reference = Some(results);
+-            }
+-        }
+-        Ok(())
++        trial(&mut slots,args[3].split(',').map(|x|x.parse().unwrap()).collect(),args[4].parse().unwrap(),args[5].parse().unwrap())
+     }
+ }
+--- /dev/null
++++ b/node/crates/neb-gpuminer/examples/watch_oracle.rs
+@@ -0,0 +1,37 @@
++use neb_block::Target;
++use std::sync::Arc;
++use neb_pow::shares::{Arch, Model, ShareBuffers, combined_ticket, load_datasets};
++use std::{env, fs, io::{self, BufRead}, path::Path};
++fn decode<const N: usize>(v: &str)->[u8;N] {
++    assert_eq!(v.len(),N*2);
++    std::array::from_fn(|i|u8::from_str_radix(&v[i*2..i*2+2],16).unwrap())
++}
++fn main(){
++    let args:Vec<_>=env::args().collect();
++    let dataset_pin=blake3::Hash::from_hex("790b57fbd830f3dcbe7de9d1146aa89a0a20799118e30dd48a343a5c98f19e72").unwrap();
++    let ds=load_datasets(Path::new(&args[1]),Some(dataset_pin.as_bytes())).unwrap();
++    let mut scratch=ShareBuffers::new();
++
++    let mut stream=blake3::Hasher::new();
++    let mut shares=0usize;
++    for line in io::stdin().lock().lines() {
++        let line=line.unwrap();
++        let fields:Vec<_>=line.split_whitespace().collect();
++        let [m0,m1,prefix,target,rest @ ..]=fields.as_slice() else {panic!()};
++        let models=[m0,m1].map(|p|Arc::new(Model::from_packed(Arch::Kep1,&fs::read(p).unwrap()).unwrap()));
++        let mut header=[0;80];
++        header[..76].copy_from_slice(&decode::<76>(prefix));
++        let target=Target(decode(target));
++        for hit in rest {
++            let n=hit.parse::<u32>().unwrap();
++            header[76..].copy_from_slice(&n.to_le_bytes());
++            let key=blake3::hash(&header);
++            let digests=std::array::from_fn::<_,2,_>(|s|scratch.slot_digest(&models[s],&*ds[s],key.as_bytes(),s));
++            let ticket=combined_ticket(&digests,key.as_bytes());
++            assert!(target.admits(&ticket),"bad share {n}");
++            stream.update(&digests[0]).update(&digests[1]).update(&ticket);
++            shares+=1;
++        }
++    }
++    println!("{} {}",shares,stream.finalize());
++}

@@ -5,6 +5,7 @@ umask 077
 sky_args=()
 trace_args=()
 thermal_args=()
+kepler_bitmap=0
 pair_env=()
 trial_log=''
 trial_args=()
@@ -33,6 +34,9 @@ while (( $# )); do
     --combined-triples)
       pair_env=(/usr/bin/env NEB_COMBINED_PAIRS=1 NEB_CACHE_EXPERIMENT=triples)
       shift ;;
+    --kepler-bitmap)
+      kepler_bitmap=1
+      shift ;;
     --thermal-helpers)
       thermal_args=(--thermal-helpers)
       shift ;;
@@ -52,6 +56,7 @@ while (( $# )); do
       print 'Default: neb.suprnova.cc:7804. Use --pool-strategy for regional selection or --pool to override.'
       print 'A 30-minute trial enables triples. Supply the active miner’s log to pause and resume it.'
       print 'Add --thermal-helpers to triples or a trial to reduce CPU assistance under GPU thermal control.'
+      print 'Add --kepler-bitmap to triples or a trial to recover extra tickets on dense Kepler models.'
       print 'If no miner or supervisor is running, the trial ignores the log and runs standalone.'
       print '                  [--sky http://HOST:PORT [--sky-threads N] [--sky-address ADDRESS] [--sky-device TEXT]]'
       exit 0 ;;
@@ -64,6 +69,14 @@ fi
 if (( ${#thermal_args} )) && [[ "${pair_env[-1]:-}" != NEB_CACHE_EXPERIMENT=triples ]]; then
   print -u2 -- '--thermal-helpers requires --combined-triples or --trial-30m'
   exit 1
+fi
+if (( kepler_bitmap )); then
+  if [[ "${pair_env[-1]:-}" != NEB_CACHE_EXPERIMENT=triples ]]; then
+    print -u2 -- '--kepler-bitmap requires --combined-triples or --trial-30m'
+    exit 1
+  fi
+  # Terminal starts a separate shell. Pass the opt-in directly to the supervisor.
+  pair_env+=(NEB_METAL_KEPLER_BITMAP=1)
 fi
 root=${0:A:h}
 cd "$root"

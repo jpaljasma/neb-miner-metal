@@ -143,10 +143,29 @@ class Launcher(unittest.TestCase):
         self.assertIn("NEB_COMBINED_PAIRS=1", worker)
         self.assertIn("NEB_CACHE_EXPERIMENT=triples", worker)
         self.assertNotIn("--thermal-helpers", worker)
+        self.assertNotIn("NEB_METAL_KEPLER_BITMAP=1", worker)
         self.assertEqual(worker[worker.index("--duration") + 1], "86400")
         self.assertEqual(worker[worker.index("--sky-threads") + 1], "4")
         self.assertNotIn("--trial-baseline-log", worker)
         self.assertNotIn("NEB_CACHE_EXPERIMENT=triples", dashboard)
+
+    def test_kepler_bitmap_requires_triples_and_reaches_the_worker_with_sky(self):
+        for args in ([], ["--combined-pairs"], ["--combined-triples", "--combined-pairs"]):
+            result = self.launch("--kepler-bitmap", *args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--kepler-bitmap requires --combined-triples", result.stderr)
+        self.assertEqual(self.terminals(), [])
+        for args in (["--combined-triples", "--kepler-bitmap"], ["--kepler-bitmap", "--trial-30m"]):
+            result = self.launch(*args, "--thermal-helpers", "--sky", "http://localhost", "--sky-threads", "4")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            worker, dashboard = self.terminals()[-2:]
+            flag = "NEB_METAL_KEPLER_BITMAP=1"
+            self.assertLess(worker.index("/usr/bin/env"), worker.index(flag))
+            self.assertLess(worker.index(flag), worker.index("-u"))
+            self.assertIn("NEB_CACHE_EXPERIMENT=triples", worker)
+            self.assertIn("--thermal-helpers", worker)
+            self.assertEqual(worker[worker.index("--sky-threads") + 1], "4")
+            self.assertNotIn(flag, dashboard)
 
     def test_thermal_helpers_require_triples_and_only_reach_supervisor(self):
         for args in ([], ["--combined-pairs"]):
