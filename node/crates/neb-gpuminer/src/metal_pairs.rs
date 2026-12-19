@@ -37,6 +37,7 @@ pub fn enabled() -> bool {
 }
 
 pub struct PairScan {
+    bitmap_builder: Option<ComputePipelineState>,
     header_cache: Option<([u8; 76], [u32; 41])>,
     pipeline: ComputePipelineState,
     first: Option<ComputePipelineState>,
@@ -101,7 +102,7 @@ impl PairScan {
         can_triple: bool,
         recover: bool,
     ) -> Result<(Self, Option<ComputePipelineState>), String> {
-        debug_assert!(!recover || (options.triples && options.indirect && !can_triple));
+        debug_assert!(!recover || (options.triples && options.indirect));
         // The dedicated scanner still uses narrow ranks and cached pair builds
         // when this model exceeds the TESS triple limit.
         let dedicated = options.triples;
@@ -124,6 +125,16 @@ impl PairScan {
             source.push_str(include_str!("../../../../pow/gpu/kepler_recovery.metal"));
         }
         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
+        let bitmap_builder = if recover && can_triple {
+            let f = library.get_function("build_disjoint", None)?;
+            let p = device.new_compute_pipeline_state_with_function(&f)?;
+            if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 128 {
+                return Err("unsupported bitmap width".into());
+            }
+            Some(p)
+        } else {
+            None
+        };
         let residual = if recover {
             let f = library.get_function("build_residual", None)?;
             let builder = device.new_compute_pipeline_state_with_function(&f)?;
@@ -191,6 +202,7 @@ impl PairScan {
         let records = if dedicated { SURVIVORS } else { CAP } as usize;
         Ok((
             Self {
+                bitmap_builder,
                 header_cache: None,
                 first,
                 can_triple,
@@ -301,6 +313,9 @@ impl PairScan {
                     let Decision::Ready(table) = cache else { return Err("missing Kepler residuals".into()) };
                     for (i, b) in table.buffers().into_iter().enumerate() {
                         enc.set_buffer(13 + i as u64, Some(b), 0);
+                    }
+                    if self.can_triple && pass == 0 {
+                        enc.set_buffer(17, Some(table.bitmap.as_ref().ok_or("missing bitmap")?), 0);
                     }
                 }
                 args[40] = pass;
@@ -889,6 +904,7 @@ pub(crate) struct PairMiner {
     screened_since_audit: u64,
     chunk: u32,
     dense_kepler: bool,
+    bitmap_enabled: bool,
     #[cfg(target_arch = "aarch64")]
     helper_limit: Option<assist::HelperLimit>,
 }
@@ -897,6 +913,7 @@ impl PairMiner {
     pub(crate) fn experiment() -> Self {
         Self {
             options: Options::experiment(),
+            bitmap_enabled: std::env::var_os("NEB_METAL_KEPLER_BITMAP").as_deref() == Some(std::ffi::OsStr::new("1")),
             #[cfg(target_arch = "aarch64")]
             helper_limit: assist::HelperLimit::from_env(),
             ..Self::default()
@@ -1056,7 +1073,9 @@ impl PairMiner {
         let recover = settled
             && self.options.triples
             && self.options.indirect
-            && !can_triple
+            // Legacy anchors require pair-only TESS. The bitmap requires a
+            // complete TESS triple table and is opt-in on dense models.
+            && if dense { can_triple && self.bitmap_enabled } else { !can_triple }
             && recovery::select(slots[0], &mut self.recovery);
         if recover != self.use_recovery {
             self.audited = false;
@@ -1122,7 +1141,13 @@ impl PairMiner {
             // Select the audit nonce independently using the CPU's ChaCha8 and
             // the ready prefix of each table. Exercise both target boundaries.
             let mut h = *header;
-            let nonce = (0..if RECOVER || self.dense_kepler { 16384 } else { 4096 })
+            let nonce = (0..if RECOVER && self.dense_kepler {
+                131072
+            } else if RECOVER || self.dense_kepler {
+                16384
+            } else {
+                4096
+            })
                 .map(|i| start.wrapping_add(i))
                 .find(|n| {
                     h[76..].copy_from_slice(&n.to_le_bytes());
@@ -1231,7 +1256,9 @@ impl PairMiner {
         #[cfg(not(target_arch = "aarch64"))]
         drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
         #[cfg(target_arch = "aarch64")]
-        if RECOVER || !self.options.triples {
+        // Dense recovery adds tickets on the GPU prefix. CPU helpers retain
+        // the existing pair-only Kepler admission on their disjoint suffix.
+        if (RECOVER && !self.dense_kepler) || !self.options.triples {
             drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
         } else {
             let helpers = self.helper_limit.as_mut().map_or(assist::MAX_HELPERS, assist::HelperLimit::current);
@@ -1422,7 +1449,15 @@ mod tests {
             assert!(!miner.audited);
             let mut scratch = vec![];
             let mut h = [0xa5; 80];
+            assert!(!miner.use_recovery);
+            if live > PAIR_LIMIT {
+                miner.bitmap_enabled = true;
+                miner.prepare(&mut slots)?.expect("dense bitmap path");
+            }
+            assert_eq!(miner.use_recovery, live > PAIR_LIMIT);
             let mut hits = Vec::new();
+            let mut recovered = Vec::new();
+            let mut witness = None;
             let mut count = 0;
             let mut target = [255; 32];
             target[31] = 127;
@@ -1430,6 +1465,16 @@ mod tests {
             for n in start..=u32::MAX {
                 h[76..].copy_from_slice(&n.to_le_bytes());
                 let key = *blake3::hash(&h).as_bytes();
+                if miner.use_recovery
+                    && recovery::recoverable(slots[0], &key)
+                    && slot_indices(&key, 1, ds[1].n()).iter().filter(|&&r| t.live_rows()[r as usize]).count() <= 3
+                {
+                    let digests =
+                        [k.eval_slot(&key, 0, &mut scratch).digest, t.eval_slot(&key, 1, &mut scratch).digest];
+                    let ticket = combined_ticket(&digests, &key);
+                    witness = Some((n, ticket));
+                    recovered.push((n, ticket[31] <= target[31]));
+                }
                 if [&k, &t].iter().enumerate().all(|(i, table)| {
                     slot_indices(&key, i, ds[i].n()).iter().filter(|&&r| table.live_rows()[r as usize]).count() <= 2 + i
                 }) {
@@ -1442,7 +1487,30 @@ mod tests {
                 }
             }
             assert!(!hits.is_empty());
-            assert_eq!(miner.scan.as_mut().unwrap().run(&mut slots, &h, start, 65_539, &target)?, (hits, count));
+            assert_eq!(
+                miner.scan.as_mut().unwrap().run(&mut slots, &h, start, 65_539, &target)?,
+                (hits.clone(), count)
+            );
+            if miner.use_recovery {
+                let (nonce, mut bound) = witness.ok_or("missing dense recovery witness")?;
+                let scan = &mut miner.recovery.as_mut().unwrap().scan;
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &bound)?, (vec![nonce], 1));
+                for byte in &mut bound {
+                    *byte = byte.wrapping_sub(1);
+                    if *byte != 255 {
+                        break;
+                    }
+                }
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &bound)?, (vec![], 1));
+                count += recovered.len() as u32;
+                hits.extend(recovered.into_iter().filter_map(|(n, hit)| hit.then_some(n)));
+                hits.sort_unstable();
+                // A tiny allocation forces ordered overflow replay across both queues.
+                let small = shared_buffer(&slots[0].device, 80 * 64)?;
+                let full = std::mem::replace(&mut scan.pending, small);
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, start, 65_539, &target)?, (hits, count));
+                scan.pending = full;
+            }
         }
         Ok(())
     }
