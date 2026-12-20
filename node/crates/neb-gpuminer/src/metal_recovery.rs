@@ -1,4 +1,4 @@
-//! Kepler recovery for pair-only jobs and dense jobs with a complete TESS triple table.
+//! Kepler recovery for pair-only jobs and opt-in recovery with a complete TESS triple table.
 //! The decision and residuals belong to one immutable model and rank order.
 use super::*;
 
@@ -7,9 +7,26 @@ const LIVE: u16 = 1 << 15;
 const ANCHOR: u16 = LIVE;
 const ORDINARY: u16 = ANCHOR | 1 << 14;
 
+// For up to 5,035 ranks, three offsets sum to at most 15,102.
+// The gap between tags is 15,104, and 4 * anchor == 3 * ordinary.
+// The Metal scan uses these bounds to reject four draws or three ordinary ones.
+const TRIPLE_ANCHOR_LIMIT: usize = 5035;
+const TRIPLE_ANCHOR: u16 = 45_312;
+const TRIPLE_ORDINARY: u16 = 60_416;
+const _: () = assert!(TRIPLE_ORDINARY as usize + TRIPLE_ANCHOR_LIMIT <= 1 << 16);
+const _: () = assert!(3 * (TRIPLE_ANCHOR_LIMIT - 1) < (TRIPLE_ORDINARY - TRIPLE_ANCHOR) as usize);
+const _: () = assert!(4 * TRIPLE_ANCHOR as u32 == 3 * TRIPLE_ORDINARY as u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::metal_scanner) enum Mode {
+    PairAnchors,
+    TripleAnchors,
+    Bitmap,
+}
+
 pub(in crate::metal_scanner) enum Decision {
     Unknown,
-    Off,
+    Off(Mode),
     Ready(Box<Residuals>),
 }
 
@@ -28,6 +45,7 @@ impl Residuals {
 }
 
 pub(super) struct Pipeline {
+    mode: Mode,
     pub(super) scan: PairScan,
     builder: ComputePipelineState,
 }
@@ -67,29 +85,37 @@ fn estimate(rows: usize, masks: &[u32], covered: impl Fn(usize, usize, usize) ->
     relative * accepted as f64 / TRIALS as f64
 }
 
-pub(super) fn select(s: &mut MetalScanner, pipeline: &mut Option<Pipeline>) -> bool {
+pub(super) fn select(s: &mut MetalScanner, pipeline: &mut Option<Pipeline>, can_triple: bool) -> bool {
     let Some(c) = s.rows.as_ref().and_then(|r| r.combos.as_ref()) else { return false };
     if c.args[0] != c.args[2] {
         return false;
     }
-    let dense = c.ranks.live_ids().len() > PAIR_LIMIT;
-    if pipeline.as_ref().is_some_and(|p| p.scan.can_triple != dense) {
-        *pipeline = None;
+    let mode = if !can_triple {
+        Mode::PairAnchors
+    } else if c.ranks.live_ids().len() > PAIR_LIMIT {
+        Mode::Bitmap
+    } else {
+        Mode::TripleAnchors
+    };
+    // A TESS change can switch the anchor tag layout without changing Kepler.
+    // Never reuse a decision or rank tags with a different shader.
+    match &c.recovery {
+        Decision::Ready(_) if pipeline.as_ref().is_some_and(|p| p.mode == mode) => {
+            return true;
+        }
+        Decision::Off(last) if *last == mode => return false,
+        _ => {}
     }
-    match c.recovery {
-        Decision::Ready(_) => return pipeline.is_some(),
-        Decision::Off => return false,
-        Decision::Unknown => {}
-    }
-    let decision = match build(s, pipeline) {
+    s.rows.as_mut().unwrap().combos.as_mut().unwrap().recovery = Decision::Unknown;
+    let decision = match build(s, pipeline, mode) {
         Ok(Some(data)) => {
             eprintln!("Metal Kepler recovery ready");
             Decision::Ready(Box::new(data))
         }
-        Ok(None) => Decision::Off,
+        Ok(None) => Decision::Off(mode),
         Err(e) => {
             eprintln!("Metal Kepler recovery unavailable: {e}");
-            Decision::Off
+            Decision::Off(mode)
         }
     };
     let ready = matches!(decision, Decision::Ready(_));
@@ -104,7 +130,7 @@ fn upload<T: Copy>(device: &Device, source: &[T]) -> Result<Buffer, String> {
     Ok(buffer)
 }
 
-fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Residuals>, String> {
+fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Result<Option<Residuals>, String> {
     let rows = s.rows.as_ref().ok_or("missing Kepler model")?;
     let c = rows.combos.as_ref().ok_or("missing Kepler pairs")?;
     let ids = c.ranks.checked_live_ids()?;
@@ -118,7 +144,10 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
     }
     // SAFETY: prepare retired the last pair slice. Packed rows remain read-only.
     let data = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>(), len) };
-    let dense = n > PAIR_LIMIT;
+    if mode == Mode::TripleAnchors && n > TRIPLE_ANCHOR_LIMIT {
+        return Ok(None);
+    }
+    let dense = mode == Mode::Bitmap;
     let mut anchors = Vec::with_capacity(if dense { 0 } else { n });
     for &sample in ids {
         if sample as usize >= rows.live.len() {
@@ -155,24 +184,34 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
     let mut tails = vec![[0i8; 64]; n + 1];
     for (rank, &sample) in ids.iter().enumerate() {
         let r = row(sample);
-        tags[sample as usize] = rank as u16
-            | if dense {
-                LIVE
-            } else if anchors[rank] {
-                ANCHOR
-            } else {
-                ORDINARY
-            };
+        let base = match mode {
+            Mode::Bitmap => LIVE,
+            Mode::PairAnchors => {
+                if anchors[rank] {
+                    ANCHOR
+                } else {
+                    ORDINARY
+                }
+            }
+            Mode::TripleAnchors => {
+                if anchors[rank] {
+                    TRIPLE_ANCHOR
+                } else {
+                    TRIPLE_ORDINARY
+                }
+            }
+        };
+        tags[sample as usize] = base + rank as u16;
         for (w, term) in tails[rank].iter_mut().enumerate() {
             *term = (r[3600 + w / 32] as i8) * (r[3602 + w % 32] as i8);
         }
     }
     let args = [c.args[2], n as u32];
     let count = args[0] + args[1] + 1;
-    if pipeline.is_none() {
+    if pipeline.as_ref().is_none_or(|p| p.mode != mode) {
         let options = Options { overlap: false, indirect: true, triples: true };
-        let (scan, builder) = PairScan::compile(s, true, true, options, dense, true)?;
-        *pipeline = Some(Pipeline { scan, builder: builder.ok_or("missing residual builder")? });
+        let (scan, builder) = PairScan::compile(s, true, true, options, mode != Mode::PairAnchors, Some(mode))?;
+        *pipeline = Some(Pipeline { mode, scan, builder: builder.ok_or("missing residual builder")? });
     }
     let bitmap = if dense {
         let mut support = vec![[0u32; 43]; n];
@@ -241,6 +280,9 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
     cmd.wait_until_completed();
     if cmd.status() != MTLCommandBufferStatus::Completed {
         return Err("residual dispatch failed".into());
+    }
+    if mode == Mode::TripleAnchors {
+        eprintln!("Metal intermediate Kepler anchors ready");
     }
     Ok(Some(result))
 }
@@ -406,7 +448,7 @@ mod tests {
                 assert_eq!(scan.run_path::<true>(&mut slots, &h, start, 65539, &target)?, (below, total));
                 scan.pending = full;
             } else {
-                assert!(matches!(slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery, Decision::Off));
+                assert!(matches!(slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery, Decision::Off(_)));
                 assert_eq!(base.run(&mut slots, &h, start, 65539, &[255; 32])?, (expected, total));
                 assert_eq!(base.run(&mut slots, &h, start, 65539, &target)?, (below, total));
             }

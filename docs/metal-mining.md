@@ -69,7 +69,14 @@ With `--combined-triples`, the miner screens Kepler first and builds the TESS tr
 
 On M1 Max, `--combined-triples` can keep screening when Kepler grows from 6,001 to 6,500 live rows. This requires 1–1,024 live TESS rows and at least 0.2% estimated joint pair eligibility. The log shows `Metal dense Kepler pair lookup enabled`. The largest Kepler pair table uses about 645 MiB. Models outside the lookup limits still use exhaustive evaluation, which can sharply lower the average even at full GPU utilization. [Dense model tests](../pow/bench/results/2026-12-16-dense-kepler/README.md)
 
-Add `--kepler-bitmap` to `--combined-triples` or `--trial-30m` to test extra Kepler tickets on those dense models. The worker waits for the TESS triple table and requires at least 5% estimated extra eligibility before allocating the residual table. Look for `Metal Kepler recovery ready` after `Metal dense Kepler bitmap ready`. Budget about 650 MiB of extra memory. [Two dense replays](../pow/bench/results/2026-12-18-kepler-bitmap/README.md) improved throughput, but one delivered fewer shares in the first second after a header change.
+Add `--kepler-bitmap` to `--combined-triples` or `--trial-30m` to enable Kepler recovery after the TESS triple table is complete. The M1 Max worker chooses a method based on the current model.
+
+| Live Kepler rows | When recovery runs | Log message |
+|---|---|---|
+| 4,096–5,035 | At least 5% of rows have zero convolution contributions and the estimated eligibility gain is at least 15% | `Metal intermediate Kepler anchors ready` |
+| 6,001–6,500 | The bitmap predicts at least 5% more eligible tickets | `Metal dense Kepler bitmap ready` |
+
+Other models with complete TESS triples keep the ordinary Kepler scan. Look for `Metal Kepler recovery ready` to confirm activation. Allow up to about 390 MiB for the intermediate residual table or 650 MiB for the dense one. [Intermediate replays](../pow/bench/results/2026-12-20-kepler-anchors/README.md) measured the effect of finishing recovered tickets separately. [Two dense replays](../pow/bench/results/2026-12-18-kepler-bitmap/README.md) improved throughput, but one delivered fewer shares in the first second after a header change.
 
 When TESS weights change, the miner can reuse the hidden layer of a completed triple table. It keeps up to 3.56 MiB of old row data and updates the other layers when this covers more than 10% additional triples. The cache log separates immediately ready entries from exact matches that need remapping. A separate message counts refreshed triples. [Model-change replay and limitations](../pow/bench/results/2026-12-15-tess-refresh/README.md)
 

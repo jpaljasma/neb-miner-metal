@@ -37,6 +37,7 @@ pub fn enabled() -> bool {
 }
 
 pub struct PairScan {
+    ordinary_finish: Option<ComputePipelineState>,
     bitmap_builder: Option<ComputePipelineState>,
     header_cache: Option<([u8; 76], [u32; 41])>,
     pipeline: ComputePipelineState,
@@ -91,7 +92,7 @@ impl PairScan {
         options: Options,
         can_triple: bool,
     ) -> Result<Self, String> {
-        Self::compile(s, split, early, options, can_triple, false).map(|(scan, _)| scan)
+        Self::compile(s, split, early, options, can_triple, None).map(|(scan, _)| scan)
     }
 
     fn compile(
@@ -100,8 +101,9 @@ impl PairScan {
         early: bool,
         options: Options,
         can_triple: bool,
-        recover: bool,
+        recovery: Option<recovery::Mode>,
     ) -> Result<(Self, Option<ComputePipelineState>), String> {
+        let recover = recovery.is_some();
         debug_assert!(!recover || (options.triples && options.indirect));
         // The dedicated scanner still uses narrow ranks and cached pair builds
         // when this model exceeds the TESS triple limit.
@@ -120,12 +122,14 @@ impl PairScan {
             if options.triples { include_str!("../../../../pow/gpu/tess_triples.metal") } else { "" },
         ]
         .join("\n");
+        let separate = recovery == Some(recovery::Mode::TripleAnchors);
         if recover {
-            source.push('\n');
+            // Dense bitmaps and pair-only jobs retain the original dispatch.
+            source.push_str(if separate { "\n#define SEPARATE 1\n" } else { "\n#define SEPARATE 0\n" });
             source.push_str(include_str!("../../../../pow/gpu/kepler_recovery.metal"));
         }
         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
-        let bitmap_builder = if recover && can_triple {
+        let bitmap_builder = if recovery == Some(recovery::Mode::Bitmap) {
             let f = library.get_function("build_disjoint", None)?;
             let p = device.new_compute_pipeline_state_with_function(&f)?;
             if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 128 {
@@ -150,9 +154,22 @@ impl PairScan {
         if pipeline.thread_execution_width() != 32 || pipeline.max_total_threads_per_threadgroup() < 128 {
             return Err("incompatible pair kernel width".into());
         }
+        let ordinary_finish = if separate {
+            let f = library.get_function("combined_pairs", None)?;
+            let state = device.new_compute_pipeline_state_with_function(&f)?;
+            if state.thread_execution_width() != 32 || state.max_total_threads_per_threadgroup() < 128 {
+                return Err("unsupported ordinary width".into());
+            }
+            Some(state)
+        } else {
+            None
+        };
         let groups = if options.indirect && split {
             let f = library.get_function(if recover { "recovery_groups" } else { "survivor_groups" }, None)?;
-            Some((device.new_compute_pipeline_state_with_function(&f)?, shared_buffer(device, 12)?))
+            Some((
+                device.new_compute_pipeline_state_with_function(&f)?,
+                shared_buffer(device, if separate { 24 } else { 12 })?,
+            ))
         } else {
             None
         };
@@ -202,6 +219,7 @@ impl PairScan {
         let records = if dedicated { SURVIVORS } else { CAP } as usize;
         Ok((
             Self {
+                ordinary_finish,
                 bitmap_builder,
                 header_cache: None,
                 first,
@@ -314,7 +332,7 @@ impl PairScan {
                     for (i, b) in table.buffers().into_iter().enumerate() {
                         enc.set_buffer(13 + i as u64, Some(b), 0);
                     }
-                    if self.can_triple && pass == 0 {
+                    if self.bitmap_builder.is_some() && pass == 0 {
                         enc.set_buffer(17, Some(table.bitmap.as_ref().ok_or("missing bitmap")?), 0);
                     }
                 }
@@ -326,7 +344,17 @@ impl PairScan {
                 if pass == 1
                     && let Some((_, groups)) = &self.groups
                 {
-                    enc.dispatch_thread_groups_indirect(groups, 0, MTLSize::new(128, 1, 1));
+                    if let Some(ordinary) = &self.ordinary_finish {
+                        // The first indirect record covers the ordinary queue. Keep the
+                        // residual reads out of that pipeline. Both dispatches use the
+                        // same atomic result counters and share one overflow check.
+                        enc.set_compute_pipeline_state(ordinary);
+                        enc.dispatch_thread_groups_indirect(groups, 0, MTLSize::new(128, 1, 1));
+                        enc.set_compute_pipeline_state(&self.pipeline);
+                        enc.dispatch_thread_groups_indirect(groups, 12, MTLSize::new(128, 1, 1));
+                    } else {
+                        enc.dispatch_thread_groups_indirect(groups, 0, MTLSize::new(128, 1, 1));
+                    }
                 } else {
                     enc.dispatch_thread_groups(
                         MTLSize::new(u64::from(count).div_ceil(128), 1, 1),
@@ -1075,10 +1103,9 @@ impl PairMiner {
         let recover = settled
             && self.options.triples
             && self.options.indirect
-            // Legacy anchors require pair-only TESS. The bitmap requires a
-            // complete TESS triple table and is opt-in on dense models.
-            && if dense { can_triple && self.bitmap_enabled } else { !can_triple }
-            && recovery::select(slots[0], &mut self.recovery);
+            // With a full TESS table, both recovery modes require the opt-in.
+            && if can_triple { self.bitmap_enabled } else { !dense }
+            && recovery::select(slots[0], &mut self.recovery, can_triple);
         if recover != self.use_recovery {
             self.audited = false;
             self.use_recovery = recover;
@@ -1137,13 +1164,14 @@ impl PairMiner {
         }
         let scan = if RECOVER { self.recovery.as_mut().map(|r| &mut r.scan) } else { self.scan.as_mut() }
             .ok_or("combined screen not ready")?;
+        let triple_recovery = RECOVER && scan.can_triple;
         let period = crate::AUDIT_BATCHES * u64::from(CAP);
         if !self.audited || self.screened_since_audit + u64::from(count) > period {
             self.screened_since_audit = 0;
             // Select the audit nonce independently using the CPU's ChaCha8 and
             // the ready prefix of each table. Exercise both target boundaries.
             let mut h = *header;
-            let nonce = (0..if RECOVER && self.dense_kepler {
+            let nonce = (0..if triple_recovery {
                 131072
             } else if RECOVER || self.dense_kepler {
                 16384
@@ -1258,9 +1286,9 @@ impl PairMiner {
         #[cfg(not(target_arch = "aarch64"))]
         drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
         #[cfg(target_arch = "aarch64")]
-        // Dense recovery adds tickets on the GPU prefix. CPU helpers retain
+        // Triple recovery adds tickets on the GPU prefix. CPU helpers retain
         // the existing pair-only Kepler admission on their disjoint suffix.
-        if (RECOVER && !self.dense_kepler) || !self.options.triples {
+        if (RECOVER && !triple_recovery) || !self.options.triples {
             drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
         } else {
             let helpers = self.helper_limit.as_mut().map_or(assist::MAX_HELPERS, assist::HelperLimit::current);
@@ -1458,11 +1486,22 @@ mod tests {
             let mut scratch = vec![];
             let mut h = [0xa5; 80];
             assert!(!miner.use_recovery);
-            if live > PAIR_LIMIT {
-                miner.bitmap_enabled = true;
-                miner.prepare(&mut slots)?.expect("dense bitmap path");
+            miner.bitmap_enabled = true;
+            miner.prepare(&mut slots)?.expect("bitmap selection");
+            assert_eq!(miner.use_recovery, live != 4014);
+            if miner.use_recovery {
+                let scan = &miner.recovery.as_ref().unwrap().scan;
+                assert_eq!(scan.ordinary_finish.is_some(), live <= PAIR_LIMIT);
+                assert_eq!(scan.bitmap_builder.is_some(), live > PAIR_LIMIT);
             }
-            assert_eq!(miner.use_recovery, live > PAIR_LIMIT);
+            if live == 4762 {
+                // The Kepler table survives TESS mode changes. Switching away
+                // and back must restore the correct tags before the CPU probes.
+                assert!(recovery::select(slots[0], &mut miner.recovery, false));
+                assert!(!miner.recovery.as_ref().unwrap().scan.can_triple);
+                assert!(recovery::select(slots[0], &mut miner.recovery, true));
+                assert!(miner.recovery.as_ref().unwrap().scan.ordinary_finish.is_some());
+            }
             let mut hits = Vec::new();
             let mut recovered = Vec::new();
             let mut witness = None;

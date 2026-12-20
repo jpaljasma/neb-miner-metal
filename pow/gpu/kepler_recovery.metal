@@ -78,6 +78,46 @@ inline uint recovery_lookup(Hash key, uint n, device const ushort *tags, device 
     return recovered_bit|((c&3840u)<<18)|((c&4096u)<<19)|(b<<13)|a;
 }
 
+#if SEPARATE
+// Live tags are negative when interpreted as shorts. A triple that
+// survives the sum bound has at least one anchor, always the smallest tag.
+inline uint anchor_lookup(Hash key, uint n, device const ushort *tags, device const uint *ids,
+                          device const uint *masks, thread uint &extra) {
+    uint4 samples[4];
+    slot_samples(key,0,n,samples);
+    constexpr uint anchor=45312u, ordinary=60416u;
+    uint sum=0;
+    ushort peak=0;
+    short mins[8];
+    #pragma clang loop unroll(full)
+    for (uint k=0;k<8;k++) {
+        uint4 group=samples[k/2];
+        uint2 p=(k&1)?group.zw:group.xy;
+        ushort x=tags[p.x],y=tags[p.y];
+        sum+=uint(x)+uint(y);
+        if ((k==1 || k>=3) && sum>=3*ordinary) return missing;
+        peak=max(peak,max(x,y));
+        mins[k]=min(as_type<short>(x),as_type<short>(y));
+    }
+    if (!sum) return single_tag;
+    uint b=uint(peak)-(peak>=ordinary ? ordinary : anchor);
+    if (sum<2*anchor) return single_tag | (1+ids[b]);
+    if (sum<3*anchor) {
+        uint other=sum-peak;
+        return recovery_pair(b,other-(other>=ordinary ? ordinary : anchor));
+    }
+    short low=min(min(min(mins[0],mins[1]),min(mins[2],mins[3])),
+                  min(min(mins[4],mins[5]),min(mins[6],mins[7])));
+    uint bottom=uint(as_type<ushort>(low));
+    uint c=bottom-anchor;
+    uint middle=sum-peak-bottom;
+    uint a=middle-(middle>=ordinary ? ordinary : anchor);
+    if (masks[a]&masks[b]&masks[c]) return missing;
+    extra=c&255u;
+    return recovered_bit|((c&3840u)<<18)|((c&4096u)<<19)|(b<<13)|a;
+}
+#endif
+
 // Lane i owns the i-th unordered pair. A full SIMD group writes one word.
 // Out-of-range lanes in the last word stay active for the reduction.
 kernel void build_disjoint(device const uint *support [[buffer(0)]],
@@ -143,14 +183,16 @@ kernel void screen_recovery(constant const uint *args [[buffer(0)]],
                             device Pending *pending [[buffer(11)]],
                             device const ushort *tags [[buffer(13)]],
                             device const uint *masks [[buffer(14)]],
-                            #if TRIPLES
+                            #if TRIPLES && !SEPARATE
                             device const uint *bitmap [[buffer(17)]],
                             #endif
                             uint i [[thread_position_in_grid]]) {
     uint nonce=args[11]+i;
     Hash key=nonce_key<true>(args,nonce);
     uint extra=0;
-    #if TRIPLES
+    #if SEPARATE
+    uint first=anchor_lookup(key,args[12],tags,ids,masks,extra);
+    #elif TRIPLES
     uint first=bitmap_lookup(key,args[12],tags,ids,masks,bitmap,extra);
     #else
     uint first=recovery_lookup(key,args[12],tags,ids,masks,extra);
@@ -165,7 +207,14 @@ kernel void screen_recovery(constant const uint *args [[buffer(0)]],
 
 kernel void recovery_groups(device atomic_uint *counts [[buffer(0)]],
                             device uint *groups [[buffer(1)]]) {
-    uint n=atomic_load_explicit(counts+2,memory_order_relaxed)+atomic_load_explicit(counts+3,memory_order_relaxed);
+    uint n=atomic_load_explicit(counts+2,memory_order_relaxed);
+    uint extra=atomic_load_explicit(counts+3,memory_order_relaxed);
+    #if SEPARATE
+    groups[3]=max(1u,(extra+127u)/128u);
+    groups[4]=1; groups[5]=1;
+    #else
+    n+=extra;
+    #endif
     groups[0]=max(1u,(n+127u)/128u);
     groups[1]=1; groups[2]=1;
 }
@@ -196,8 +245,13 @@ kernel void finish_recovery(constant const uint *args [[buffer(0)]],
                             uint i [[thread_position_in_grid]]) {
     uint normal=atomic_load_explicit(counts+2,memory_order_relaxed);
     uint total=normal+atomic_load_explicit(counts+3,memory_order_relaxed);
+    #if SEPARATE
+    if (total>args[43] || i>=total-normal) return;
+    Pending p=pending[args[43]+i];
+    #else
     if (total>args[43] || i>=total) return;
     Pending p=pending[i<normal?i:i-normal+args[43]];
+    #endif
     Hash key={p.lo,p.hi};
     uint second=lookup(key,1,args[14],args[15],args[42],ranks1,ids1);
     uint completed=simd_sum(uint(second!=missing));
@@ -206,12 +260,15 @@ kernel void finish_recovery(constant const uint *args [[buffer(0)]],
     Hash tess=(TRIPLES && (second & (1u<<30))) ? triples[second^(1u<<30)] : read_digest(second,singles1,pairs1);
     uint nonce=p.nonce;
     Hash kepler;
-    if (p.index&recovered_bit) {
+    #if !SEPARATE
+    if (!(p.index&recovered_bit)) {
+        kepler=read_digest(p.index,singles0,pairs0);
+    } else
+    #endif
+    {
         uint c=(nonce>>24)|(((p.index>>26)&15u)<<8)|((p.index>>31)<<12);
         nonce=args[11]+(nonce&0xffffffu);
         kepler=recover(p.index,c,tail,residual,args[13]);
-    } else {
-        kepler=read_digest(p.index,singles0,pairs0);
     }
     if (combined_admits(combined_hash(kepler,tess,key,args),args+16))
         hits[atomic_fetch_add_explicit(counts+1,1u,memory_order_relaxed)]=nonce;

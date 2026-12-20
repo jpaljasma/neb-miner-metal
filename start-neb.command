@@ -56,7 +56,7 @@ while (( $# )); do
       print 'Default: neb.suprnova.cc:7804. Use --pool-strategy for regional selection or --pool to override.'
       print 'A 30-minute trial enables triples. Supply the active miner’s log to pause and resume it.'
       print 'Add --thermal-helpers to triples or a trial to reduce CPU assistance under GPU thermal control.'
-      print 'Add --kepler-bitmap to triples or a trial to recover extra tickets on dense Kepler models.'
+      print 'Add --kepler-bitmap to triples or a trial to recover extra tickets on qualifying Kepler models.'
       print 'If no miner or supervisor is running, the trial ignores the log and runs standalone.'
       print '                  [--sky http://HOST:PORT [--sky-threads N] [--sky-address ADDRESS] [--sky-device TEXT]]'
       exit 0 ;;
