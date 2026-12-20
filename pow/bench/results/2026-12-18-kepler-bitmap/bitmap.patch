@@ -1,0 +1,420 @@
+--- a/node/crates/neb-gpuminer/src/metal_pairs.rs
++++ b/node/crates/neb-gpuminer/src/metal_pairs.rs
+@@ -37,6 +37,7 @@
+ }
+
+ pub struct PairScan {
++    bitmap_builder: Option<ComputePipelineState>,
+     header_cache: Option<([u8; 76], [u32; 41])>,
+     pipeline: ComputePipelineState,
+     first: Option<ComputePipelineState>,
+@@ -101,7 +102,7 @@
+         can_triple: bool,
+         recover: bool,
+     ) -> Result<(Self, Option<ComputePipelineState>), String> {
+-        debug_assert!(!recover || (options.triples && options.indirect && !can_triple));
++        debug_assert!(!recover || (options.triples && options.indirect));
+         // The dedicated scanner still uses narrow ranks and cached pair builds
+         // when this model exceeds the TESS triple limit.
+         let dedicated = options.triples;
+@@ -124,6 +125,16 @@
+             source.push_str(include_str!("../../../../pow/gpu/kepler_recovery.metal"));
+         }
+         let library = device.new_library_with_source(&source, &CompileOptions::new())?;
++        let bitmap_builder = if recover && can_triple {
++            let f = library.get_function("build_disjoint", None)?;
++            let p = device.new_compute_pipeline_state_with_function(&f)?;
++            if p.thread_execution_width() != 32 || p.max_total_threads_per_threadgroup() < 128 {
++                return Err("unsupported bitmap width".into());
++            }
++            Some(p)
++        } else {
++            None
++        };
+         let residual = if recover {
+             let f = library.get_function("build_residual", None)?;
+             let builder = device.new_compute_pipeline_state_with_function(&f)?;
+@@ -191,6 +202,7 @@
+         let records = if dedicated { SURVIVORS } else { CAP } as usize;
+         Ok((
+             Self {
++                bitmap_builder,
+                 header_cache: None,
+                 first,
+                 can_triple,
+@@ -301,6 +313,9 @@
+                     let Decision::Ready(table) = cache else { return Err("missing Kepler residuals".into()) };
+                     for (i, b) in table.buffers().into_iter().enumerate() {
+                         enc.set_buffer(13 + i as u64, Some(b), 0);
++                    }
++                    if self.can_triple && pass == 0 {
++                        enc.set_buffer(17, Some(table.bitmap.as_ref().ok_or("missing bitmap")?), 0);
+                     }
+                 }
+                 args[40] = pass;
+@@ -1056,7 +1071,7 @@
+         let recover = settled
+             && self.options.triples
+             && self.options.indirect
+-            && !can_triple
++            && (can_triple == dense)
+             && recovery::select(slots[0], &mut self.recovery);
+         if recover != self.use_recovery {
+             self.audited = false;
+@@ -1122,7 +1137,13 @@
+             // Select the audit nonce independently using the CPU's ChaCha8 and
+             // the ready prefix of each table. Exercise both target boundaries.
+             let mut h = *header;
+-            let nonce = (0..if RECOVER || self.dense_kepler { 16384 } else { 4096 })
++            let nonce = (0..if RECOVER && self.dense_kepler {
++                131072
++            } else if RECOVER || self.dense_kepler {
++                16384
++            } else {
++                4096
++            })
+                 .map(|i| start.wrapping_add(i))
+                 .find(|n| {
+                     h[76..].copy_from_slice(&n.to_le_bytes());
+@@ -1231,7 +1252,9 @@
+         #[cfg(not(target_arch = "aarch64"))]
+         drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+         #[cfg(target_arch = "aarch64")]
+-        if RECOVER || !self.options.triples {
++        // Dense recovery adds tickets on the GPU prefix. CPU helpers retain
++        // the existing pair-only Kepler admission on their disjoint suffix.
++        if (RECOVER && !self.dense_kepler) || !self.options.triples {
+             drive(slots, &std::sync::atomic::AtomicU32::new(0))?;
+         } else {
+             let helpers = self.helper_limit.as_mut().map_or(assist::MAX_HELPERS, assist::HelperLimit::current);
+@@ -1422,7 +1445,10 @@
+             assert!(!miner.audited);
+             let mut scratch = vec![];
+             let mut h = [0xa5; 80];
++            assert_eq!(miner.use_recovery, live > PAIR_LIMIT);
+             let mut hits = Vec::new();
++            let mut recovered = Vec::new();
++            let mut witness = None;
+             let mut count = 0;
+             let mut target = [255; 32];
+             target[31] = 127;
+@@ -1430,6 +1456,16 @@
+             for n in start..=u32::MAX {
+                 h[76..].copy_from_slice(&n.to_le_bytes());
+                 let key = *blake3::hash(&h).as_bytes();
++                if miner.use_recovery
++                    && recovery::recoverable(slots[0], &key)
++                    && slot_indices(&key, 1, ds[1].n()).iter().filter(|&&r| t.live_rows()[r as usize]).count() <= 3
++                {
++                    let digests =
++                        [k.eval_slot(&key, 0, &mut scratch).digest, t.eval_slot(&key, 1, &mut scratch).digest];
++                    let ticket = combined_ticket(&digests, &key);
++                    witness = Some((n, ticket));
++                    recovered.push((n, ticket[31] <= target[31]));
++                }
+                 if [&k, &t].iter().enumerate().all(|(i, table)| {
+                     slot_indices(&key, i, ds[i].n()).iter().filter(|&&r| table.live_rows()[r as usize]).count() <= 2 + i
+                 }) {
+@@ -1442,7 +1478,30 @@
+                 }
+             }
+             assert!(!hits.is_empty());
+-            assert_eq!(miner.scan.as_mut().unwrap().run(&mut slots, &h, start, 65_539, &target)?, (hits, count));
++            assert_eq!(
++                miner.scan.as_mut().unwrap().run(&mut slots, &h, start, 65_539, &target)?,
++                (hits.clone(), count)
++            );
++            if miner.use_recovery {
++                let (nonce, mut bound) = witness.ok_or("missing dense recovery witness")?;
++                let scan = &mut miner.recovery.as_mut().unwrap().scan;
++                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &bound)?, (vec![nonce], 1));
++                for byte in &mut bound {
++                    *byte = byte.wrapping_sub(1);
++                    if *byte != 255 {
++                        break;
++                    }
++                }
++                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &bound)?, (vec![], 1));
++                count += recovered.len() as u32;
++                hits.extend(recovered.into_iter().filter_map(|(n, hit)| hit.then_some(n)));
++                hits.sort_unstable();
++                // A tiny allocation forces ordered overflow replay across both queues.
++                let small = shared_buffer(&slots[0].device, 80 * 64)?;
++                let full = std::mem::replace(&mut scan.pending, small);
++                assert_eq!(scan.run_path::<true>(&mut slots, &h, start, 65_539, &target)?, (hits, count));
++                scan.pending = full;
++            }
+         }
+         Ok(())
+     }
+--- a/node/crates/neb-gpuminer/src/metal_recovery.rs
++++ b/node/crates/neb-gpuminer/src/metal_recovery.rs
+@@ -1,4 +1,4 @@
+-//! Optional Kepler recovery for dense, pair-only combined jobs.
++//! Kepler recovery for pair-only jobs and dense jobs with a complete TESS triple table.
+ //! The decision and residuals belong to one immutable model and rank order.
+ use super::*;
+
+@@ -13,6 +13,7 @@
+ }
+
+ pub(in crate::metal_scanner) struct Residuals {
++    pub(super) bitmap: Option<Buffer>,
+     tags: Buffer,
+     masks: Buffer,
+     tails: Buffer,
+@@ -63,6 +64,10 @@
+     if c.args[0] != c.args[2] {
+         return false;
+     }
++    let dense = c.ranks.live_ids().len() > PAIR_LIMIT;
++    if pipeline.as_ref().is_some_and(|p| p.scan.can_triple != dense) {
++        *pipeline = None;
++    }
+     match c.recovery {
+         Decision::Ready(_) => return pipeline.is_some(),
+         Decision::Off => return false,
+@@ -96,7 +101,7 @@
+     let c = rows.combos.as_ref().ok_or("missing Kepler pairs")?;
+     let ids = c.ranks.checked_live_ids()?;
+     let n = ids.len();
+-    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=6000).contains(&n) {
++    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=DENSE_KEPLER_LIMIT).contains(&n) {
+         return Ok(None);
+     }
+     let len = rows.live.len() * STRIDE;
+@@ -105,6 +110,7 @@
+     }
+     // SAFETY: prepare retired the last pair slice. Packed rows remain read-only.
+     let data = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>(), len) };
++    let dense = n > PAIR_LIMIT;
+     let mut anchors = Vec::with_capacity(n);
+     for &sample in ids {
+         if sample as usize >= rows.live.len() {
+@@ -115,7 +121,7 @@
+     }
+     // Discovery found wins above 5% anchors and ~17% more eligible tickets.
+     // Avoid even the mask scan on low-coverage models.
+-    if anchors.iter().filter(|&&a| a).count() * 20 < n {
++    if !dense && anchors.iter().filter(|&&a| a).count() * 20 < n {
+         return Ok(None);
+     }
+     let row = |sample: u32| &data[sample as usize * STRIDE..][..ROW];
+@@ -129,7 +135,7 @@
+             r[2800..2832].iter().enumerate().fold(0, |m, (i, &v)| m | (u32::from(v != 0) << i))
+         })
+         .collect();
+-    if projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
++    if !dense && projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
+         return Ok(None);
+     }
+
+@@ -138,24 +144,58 @@
+     let mut tails = vec![[0i8; 64]; n + 1];
+     for (rank, &sample) in ids.iter().enumerate() {
+         let r = row(sample);
+-        tags[sample as usize] = rank as u16 | if anchors[rank] { ANCHOR } else { ORDINARY };
++        tags[sample as usize] = rank as u16 | if dense || anchors[rank] { ANCHOR } else { ORDINARY };
+         for (w, term) in tails[rank].iter_mut().enumerate() {
+             *term = (r[3600 + w / 32] as i8) * (r[3602 + w % 32] as i8);
+         }
+     }
+     let args = [c.args[2], n as u32];
+     let count = args[0] + args[1] + 1;
++    if pipeline.is_none() {
++        let options = Options { overlap: false, indirect: true, triples: true };
++        let (scan, builder) = PairScan::compile(s, true, true, options, dense, true)?;
++        *pipeline = Some(Pipeline { scan, builder: builder.ok_or("missing residual builder")? });
++    }
++    let bitmap = if dense {
++        let mut support = vec![[0u32; 43]; n];
++        for (bits, &sample) in support.iter_mut().zip(ids) {
++            let r = row(sample);
++            for j in 0..1360 {
++                let term = if j < 40 { &r[4 * j..4 * j + 4] } else { &r[80 + 2 * j..82 + 2 * j] };
++                if term.iter().any(|&x| x != 0) {
++                    bits[j / 32] |= 1u32 << (j % 32);
++                }
++            }
++        }
++        let input = upload(&s.device, &support)?;
++        let words = (args[0] as usize).div_ceil(32);
++        let bits = shared_buffer(&s.device, words * 4)?;
++        let pipeline = pipeline.as_ref().unwrap().scan.bitmap_builder.as_ref().ok_or("missing bitmap pipeline")?;
++        let cmd = checked_command(&s.queue)?;
++        let enc = checked_encoder(cmd)?;
++        enc.set_compute_pipeline_state(pipeline);
++        enc.set_buffer(0, Some(&input), 0);
++        enc.set_buffer(1, Some(&bits), 0);
++        enc.set_bytes(2, 4, args.as_ptr().cast());
++        enc.dispatch_thread_groups(MTLSize::new(u64::from(args[0].div_ceil(128)), 1, 1), MTLSize::new(128, 1, 1));
++        enc.end_encoding();
++        cmd.commit();
++        cmd.wait_until_completed();
++        if cmd.status() != MTLCommandBufferStatus::Completed {
++            return Err("bitmap dispatch failed".into());
++        }
++        eprintln!("Metal dense Kepler bitmap ready");
++        Some(bits)
++    } else {
++        None
++    };
+     let result = Residuals {
++        bitmap,
+         tags: upload(&s.device, &tags)?,
+         masks: upload(&s.device, &masks)?,
+         tails: upload(&s.device, &tails)?,
+         table: shared_buffer(&s.device, count as usize * 32)?,
+     };
+-    if pipeline.is_none() {
+-        let options = Options { overlap: false, indirect: true, triples: true };
+-        let (scan, builder) = PairScan::compile(s, true, true, options, false, true)?;
+-        *pipeline = Some(Pipeline { scan, builder: builder.ok_or("missing residual builder")? });
+-    }
+     let singles = rows.singles.as_ref().ok_or("missing singles")?;
+     let cmd = checked_command(&s.queue)?;
+     let enc = checked_encoder(cmd)?;
+@@ -179,6 +219,8 @@
+ pub(super) fn recoverable(s: &MetalScanner, key: &[u8; 32]) -> bool {
+     let rows = s.rows.as_ref().unwrap();
+     let mut count = 0;
++    let dense = rows.combos.as_ref().unwrap().ranks.live_ids().len() > PAIR_LIMIT;
++    let mut selected = [&[][..]; 3];
+     let mut anchor = false;
+     let mut common = u32::MAX;
+     for sample in slot_indices(key, 0, s.dataset.n()) {
+@@ -192,6 +234,7 @@
+         let offset = sample as usize * STRIDE;
+         // SAFETY: checked by build before the immutable cache became ready.
+         let r = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>().add(offset), ROW) };
++        selected[count - 1] = r;
+         anchor |= r[..2800].iter().all(|&v| v == 0);
+         if r[2832..3600].iter().all(|&v| v == 0) {
+             common = 0;
+@@ -203,7 +246,18 @@
+             }
+         }
+     }
+-    count == 3 && anchor && common == 0
++    if count != 3 || common != 0 {
++        return false;
++    }
++    if anchor || !dense {
++        return anchor;
++    }
++    [(0, 1), (1, 2), (0, 2)].into_iter().any(|(i, j)| {
++        (0..1360).all(|w| {
++            let range = if w < 40 { 4 * w..4 * w + 4 } else { 80 + 2 * w..82 + 2 * w };
++            [i, j].into_iter().any(|q| selected[q][range.clone()].iter().all(|&x| x == 0))
++        })
++    })
+ }
+
+ #[cfg(test)]
+--- a/pow/gpu/kepler_recovery.metal
++++ b/pow/gpu/kepler_recovery.metal
+@@ -78,17 +78,83 @@
+     return recovered_bit|((c&3840u)<<18)|((c&4096u)<<19)|(b<<13)|a;
+ }
+
++// Lane i owns the i-th unordered pair. A full SIMD group writes one word.
++// Out-of-range lanes in the last word stay active for the reduction.
++kernel void build_disjoint(device const uint *support [[buffer(0)]],
++                           device uint *out [[buffer(1)]],
++                           constant uint &count [[buffer(2)]],
++                           uint i [[thread_position_in_grid]],
++                           uint lane [[thread_index_in_simdgroup]]) {
++    if ((i & ~31u) >= count) return;
++    uint flag = 0;
++    if (i < count) {
++        uint b = uint((sqrt(float(8*i+1))-1.0f)*0.5f);
++        while (b*(b+1)/2 > i) --b;
++        while ((b+1)*(b+2)/2 <= i) ++b;
++        uint a = i - b*(b+1)/2;
++        uint common = 0;
++        for (uint j=0; j<43 && !common; ++j)
++            common = support[a*43+j] & support[b*43+j];
++        if (!common) flag=1u<<lane;
++    }
++    uint bits=simd_sum(flag);
++    if (simd_is_first()) out[i>>5]=bits;
++}
++
++inline bool distinct_pair(uint a,uint b,device const uint *bitmap) {
++    uint p=recovery_pair(a,b);
++    return (bitmap[p>>5] & (1u<<(p&31))) != 0;
++}
++
++inline uint bitmap_lookup(Hash key, uint n, device const ushort *tags, device const uint *ids,
++                          device const uint *masks, device const uint *bitmap, thread uint &extra) {
++    uint4 samples[4];
++    slot_samples(key,0,n,samples);
++    constexpr uint tag=32768u;
++    // Even 4*6499 < tag. Four live draws always reject, including repeats.
++    uint sum=0;
++    ushort peak=0;
++    short low=0;
++    #pragma clang loop unroll(full)
++    for (uint k=0;k<8;k++) {
++        uint4 group=samples[k/2];
++        uint2 p=(k&1)?group.zw:group.xy;
++        ushort x=tags[p.x],y=tags[p.y];
++            sum+=uint(x)+uint(y);
++        peak=max(peak,max(x,y));
++        low=min(low,min(as_type<short>(x),as_type<short>(y)));
++            if ((k==1 || k>=3) && sum>=4*tag) return missing;
++    }
++    if (!sum) return single_tag;
++    uint b=uint(peak)-tag;
++    uint c=uint(as_type<ushort>(low))-tag;
++    if (sum<2*tag) return single_tag | (1+ids[b]);
++    if (sum<3*tag) return recovery_pair(b,c);
++    uint a=sum-3*tag-b-c;
++    if (masks[a]&masks[b]&masks[c]) return missing;
++    if (!(distinct_pair(a,b,bitmap) || distinct_pair(a,c,bitmap) || distinct_pair(b,c,bitmap))) return missing;
++    extra=c&255u;
++    return recovered_bit|((c&3840u)<<18)|((c&4096u)<<19)|(b<<13)|a;
++}
++
+ kernel void screen_recovery(constant const uint *args [[buffer(0)]],
+                             device const uint *ids [[buffer(2)]],
+                             device atomic_uint *counts [[buffer(9)]],
+                             device Pending *pending [[buffer(11)]],
+                             device const ushort *tags [[buffer(13)]],
+                             device const uint *masks [[buffer(14)]],
++                            #if TRIPLES
++                            device const uint *bitmap [[buffer(17)]],
++                            #endif
+                             uint i [[thread_position_in_grid]]) {
+     uint nonce=args[11]+i;
+     Hash key=nonce_key<true>(args,nonce);
+     uint extra=0;
++    #if TRIPLES
++    uint first=bitmap_lookup(key,args[12],tags,ids,masks,bitmap,extra);
++    #else
+     uint first=recovery_lookup(key,args[12],tags,ids,masks,extra);
++    #endif
+     if (first==missing || i>=args[41]) return;
+     uint queue=(first>>30)&1u;
+     if (queue) nonce=i|(extra<<24);
+@@ -126,17 +192,18 @@
+                             device const Pending *pending [[buffer(11)]],
+                             device const char4 *tail [[buffer(15)]],
+                             device const Hash *residual [[buffer(16)]],
++                            device const Hash *triples [[buffer(12)]],
+                             uint i [[thread_position_in_grid]]) {
+     uint normal=atomic_load_explicit(counts+2,memory_order_relaxed);
+     uint total=normal+atomic_load_explicit(counts+3,memory_order_relaxed);
+     if (total>args[43] || i>=total) return;
+     Pending p=pending[i<normal?i:i-normal+args[43]];
+     Hash key={p.lo,p.hi};
+-    uint second=lookup(key,1,args[14],args[15],0,ranks1,ids1);
++    uint second=lookup(key,1,args[14],args[15],args[42],ranks1,ids1);
+     uint completed=simd_sum(uint(second!=missing));
+     if (simd_is_first() && completed) atomic_fetch_add_explicit(counts,completed,memory_order_relaxed);
+     if (second==missing) return;
+-    Hash tess=read_digest(second,singles1,pairs1);
++    Hash tess=(TRIPLES && (second & (1u<<30))) ? triples[second^(1u<<30)] : read_digest(second,singles1,pairs1);
+     uint nonce=p.nonce;
+     Hash kepler;
+     if (p.index&recovered_bit) {

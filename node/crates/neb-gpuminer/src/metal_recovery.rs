@@ -1,18 +1,37 @@
-//! Optional Kepler recovery for dense, pair-only combined jobs.
+//! Kepler recovery for pair-only jobs and opt-in recovery with a complete TESS triple table.
 //! The decision and residuals belong to one immutable model and rank order.
 use super::*;
 
 const _: () = assert!(MAX_SCREEN <= 1 << 24);
-const ANCHOR: u16 = 1 << 15;
+const LIVE: u16 = 1 << 15;
+const ANCHOR: u16 = LIVE;
 const ORDINARY: u16 = ANCHOR | 1 << 14;
+
+// For up to 5,035 ranks, three offsets sum to at most 15,102.
+// The gap between tags is 15,104, and 4 * anchor == 3 * ordinary.
+// The Metal scan uses these bounds to reject four draws or three ordinary ones.
+const TRIPLE_ANCHOR_LIMIT: usize = 5035;
+const TRIPLE_ANCHOR: u16 = 45_312;
+const TRIPLE_ORDINARY: u16 = 60_416;
+const _: () = assert!(TRIPLE_ORDINARY as usize + TRIPLE_ANCHOR_LIMIT <= 1 << 16);
+const _: () = assert!(3 * (TRIPLE_ANCHOR_LIMIT - 1) < (TRIPLE_ORDINARY - TRIPLE_ANCHOR) as usize);
+const _: () = assert!(4 * TRIPLE_ANCHOR as u32 == 3 * TRIPLE_ORDINARY as u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::metal_scanner) enum Mode {
+    PairAnchors,
+    TripleAnchors,
+    Bitmap,
+}
 
 pub(in crate::metal_scanner) enum Decision {
     Unknown,
-    Off,
+    Off(Mode),
     Ready(Box<Residuals>),
 }
 
 pub(in crate::metal_scanner) struct Residuals {
+    pub(super) bitmap: Option<Buffer>,
     tags: Buffer,
     masks: Buffer,
     tails: Buffer,
@@ -26,6 +45,7 @@ impl Residuals {
 }
 
 pub(super) struct Pipeline {
+    mode: Mode,
     pub(super) scan: PairScan,
     builder: ComputePipelineState,
 }
@@ -34,8 +54,15 @@ pub(super) struct Pipeline {
 // existing 0-2 draws. The independent TESS probability cancels. Sampling is
 // for scheduling only. The shader checks every actual draw, including repeats.
 fn projected_gain(rows: usize, masks: &[u32], anchors: &[bool]) -> f64 {
+    if anchors.len() != masks.len() {
+        return 0.0;
+    }
+    estimate(rows, masks, |a, b, c| anchors[a] || anchors[b] || anchors[c])
+}
+
+fn estimate(rows: usize, masks: &[u32], covered: impl Fn(usize, usize, usize) -> bool) -> f64 {
     let n = masks.len();
-    if n == 0 || n >= rows || anchors.len() != n {
+    if n == 0 || n >= rows {
         return 0.0;
     }
     const TRIALS: usize = 32768;
@@ -49,7 +76,7 @@ fn projected_gain(rows: usize, masks: &[u32], anchors: &[bool]) -> f64 {
     let mut accepted = 0;
     for _ in 0..TRIALS {
         let (a, b, c) = (draw(), draw(), draw());
-        if (anchors[a] || anchors[b] || anchors[c]) && masks[a] & masks[b] & masks[c] == 0 {
+        if masks[a] & masks[b] & masks[c] == 0 && covered(a, b, c) {
             accepted += 1;
         }
     }
@@ -58,25 +85,37 @@ fn projected_gain(rows: usize, masks: &[u32], anchors: &[bool]) -> f64 {
     relative * accepted as f64 / TRIALS as f64
 }
 
-pub(super) fn select(s: &mut MetalScanner, pipeline: &mut Option<Pipeline>) -> bool {
+pub(super) fn select(s: &mut MetalScanner, pipeline: &mut Option<Pipeline>, can_triple: bool) -> bool {
     let Some(c) = s.rows.as_ref().and_then(|r| r.combos.as_ref()) else { return false };
     if c.args[0] != c.args[2] {
         return false;
     }
-    match c.recovery {
-        Decision::Ready(_) => return pipeline.is_some(),
-        Decision::Off => return false,
-        Decision::Unknown => {}
+    let mode = if !can_triple {
+        Mode::PairAnchors
+    } else if c.ranks.live_ids().len() > PAIR_LIMIT {
+        Mode::Bitmap
+    } else {
+        Mode::TripleAnchors
+    };
+    // A TESS change can switch the anchor tag layout without changing Kepler.
+    // Never reuse a decision or rank tags with a different shader.
+    match &c.recovery {
+        Decision::Ready(_) if pipeline.as_ref().is_some_and(|p| p.mode == mode) => {
+            return true;
+        }
+        Decision::Off(last) if *last == mode => return false,
+        _ => {}
     }
-    let decision = match build(s, pipeline) {
+    s.rows.as_mut().unwrap().combos.as_mut().unwrap().recovery = Decision::Unknown;
+    let decision = match build(s, pipeline, mode) {
         Ok(Some(data)) => {
             eprintln!("Metal Kepler recovery ready");
             Decision::Ready(Box::new(data))
         }
-        Ok(None) => Decision::Off,
+        Ok(None) => Decision::Off(mode),
         Err(e) => {
             eprintln!("Metal Kepler recovery unavailable: {e}");
-            Decision::Off
+            Decision::Off(mode)
         }
     };
     let ready = matches!(decision, Decision::Ready(_));
@@ -91,12 +130,12 @@ fn upload<T: Copy>(device: &Device, source: &[T]) -> Result<Buffer, String> {
     Ok(buffer)
 }
 
-fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Residuals>, String> {
+fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Result<Option<Residuals>, String> {
     let rows = s.rows.as_ref().ok_or("missing Kepler model")?;
     let c = rows.combos.as_ref().ok_or("missing Kepler pairs")?;
     let ids = c.ranks.checked_live_ids()?;
     let n = ids.len();
-    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=6000).contains(&n) {
+    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=DENSE_KEPLER_LIMIT).contains(&n) {
         return Ok(None);
     }
     let len = rows.live.len() * STRIDE;
@@ -105,17 +144,24 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
     }
     // SAFETY: prepare retired the last pair slice. Packed rows remain read-only.
     let data = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>(), len) };
-    let mut anchors = Vec::with_capacity(n);
+    if mode == Mode::TripleAnchors && n > TRIPLE_ANCHOR_LIMIT {
+        return Ok(None);
+    }
+    let dense = mode == Mode::Bitmap;
+    let mut anchors = Vec::with_capacity(if dense { 0 } else { n });
     for &sample in ids {
         if sample as usize >= rows.live.len() {
             return Err("invalid Kepler sample".into());
+        }
+        if dense {
+            continue;
         }
         let offset = sample as usize * STRIDE;
         anchors.push(data[offset..offset + 2800].iter().all(|&x| x == 0));
     }
     // Discovery found wins above 5% anchors and ~17% more eligible tickets.
     // Avoid even the mask scan on low-coverage models.
-    if anchors.iter().filter(|&&a| a).count() * 20 < n {
+    if !dense && anchors.iter().filter(|&&a| a).count() * 20 < n {
         return Ok(None);
     }
     let row = |sample: u32| &data[sample as usize * STRIDE..][..ROW];
@@ -129,7 +175,7 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
             r[2800..2832].iter().enumerate().fold(0, |m, (i, &v)| m | (u32::from(v != 0) << i))
         })
         .collect();
-    if projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
+    if !dense && projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
         return Ok(None);
     }
 
@@ -138,24 +184,88 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
     let mut tails = vec![[0i8; 64]; n + 1];
     for (rank, &sample) in ids.iter().enumerate() {
         let r = row(sample);
-        tags[sample as usize] = rank as u16 | if anchors[rank] { ANCHOR } else { ORDINARY };
+        let base = match mode {
+            Mode::Bitmap => LIVE,
+            Mode::PairAnchors => {
+                if anchors[rank] {
+                    ANCHOR
+                } else {
+                    ORDINARY
+                }
+            }
+            Mode::TripleAnchors => {
+                if anchors[rank] {
+                    TRIPLE_ANCHOR
+                } else {
+                    TRIPLE_ORDINARY
+                }
+            }
+        };
+        tags[sample as usize] = base + rank as u16;
         for (w, term) in tails[rank].iter_mut().enumerate() {
             *term = (r[3600 + w / 32] as i8) * (r[3602 + w % 32] as i8);
         }
     }
     let args = [c.args[2], n as u32];
     let count = args[0] + args[1] + 1;
+    if pipeline.as_ref().is_none_or(|p| p.mode != mode) {
+        let options = Options { overlap: false, indirect: true, triples: true };
+        let (scan, builder) = PairScan::compile(s, true, true, options, mode != Mode::PairAnchors, Some(mode))?;
+        *pipeline = Some(Pipeline { mode, scan, builder: builder.ok_or("missing residual builder")? });
+    }
+    let bitmap = if dense {
+        let mut support = vec![[0u32; 43]; n];
+        for (bits, &sample) in support.iter_mut().zip(ids) {
+            let r = row(sample);
+            for j in 0..1360 {
+                let term = if j < 40 { &r[4 * j..4 * j + 4] } else { &r[80 + 2 * j..82 + 2 * j] };
+                if term.iter().any(|&x| x != 0) {
+                    bits[j / 32] |= 1u32 << (j % 32);
+                }
+            }
+        }
+        let input = upload(&s.device, &support)?;
+        let words = (args[0] as usize).div_ceil(32);
+        let bits = shared_buffer(&s.device, words * 4)?;
+        let pipeline = pipeline.as_ref().unwrap().scan.bitmap_builder.as_ref().ok_or("missing bitmap pipeline")?;
+        let cmd = checked_command(&s.queue)?;
+        let enc = checked_encoder(cmd)?;
+        enc.set_compute_pipeline_state(pipeline);
+        enc.set_buffer(0, Some(&input), 0);
+        enc.set_buffer(1, Some(&bits), 0);
+        enc.set_bytes(2, 4, args.as_ptr().cast());
+        enc.dispatch_thread_groups(MTLSize::new(u64::from(args[0].div_ceil(128)), 1, 1), MTLSize::new(128, 1, 1));
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        if cmd.status() != MTLCommandBufferStatus::Completed {
+            return Err("bitmap dispatch failed".into());
+        }
+        // SAFETY: the completed dispatch initialized every word, including
+        // the partial last group. The bitmap stays read-only for this model.
+        let map = unsafe { std::slice::from_raw_parts(bits.contents().cast::<u32>(), words) };
+        let disjoint = |a: usize, b: usize| {
+            let hi = a.max(b);
+            let index = hi * (hi + 1) / 2 + a.min(b);
+            map[index / 32] & (1 << (index % 32)) != 0
+        };
+        // Screening lost about 4% in the paired replay. Skip marginal
+        // coverage before allocating the much larger residual table.
+        if estimate(rows.live.len(), &masks, |a, b, c| disjoint(a, b) || disjoint(a, c) || disjoint(b, c)) < 0.05 {
+            return Ok(None);
+        }
+        eprintln!("Metal dense Kepler bitmap ready");
+        Some(bits)
+    } else {
+        None
+    };
     let result = Residuals {
+        bitmap,
         tags: upload(&s.device, &tags)?,
         masks: upload(&s.device, &masks)?,
         tails: upload(&s.device, &tails)?,
         table: shared_buffer(&s.device, count as usize * 32)?,
     };
-    if pipeline.is_none() {
-        let options = Options { overlap: false, indirect: true, triples: true };
-        let (scan, builder) = PairScan::compile(s, true, true, options, false, true)?;
-        *pipeline = Some(Pipeline { scan, builder: builder.ok_or("missing residual builder")? });
-    }
     let singles = rows.singles.as_ref().ok_or("missing singles")?;
     let cmd = checked_command(&s.queue)?;
     let enc = checked_encoder(cmd)?;
@@ -171,6 +281,9 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
     if cmd.status() != MTLCommandBufferStatus::Completed {
         return Err("residual dispatch failed".into());
     }
+    if mode == Mode::TripleAnchors {
+        eprintln!("Metal intermediate Kepler anchors ready");
+    }
     Ok(Some(result))
 }
 
@@ -179,6 +292,8 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>) -> Result<Option<Res
 pub(super) fn recoverable(s: &MetalScanner, key: &[u8; 32]) -> bool {
     let rows = s.rows.as_ref().unwrap();
     let mut count = 0;
+    let dense = rows.combos.as_ref().unwrap().ranks.live_ids().len() > PAIR_LIMIT;
+    let mut selected = [&[][..]; 3];
     let mut anchor = false;
     let mut common = u32::MAX;
     for sample in slot_indices(key, 0, s.dataset.n()) {
@@ -192,6 +307,7 @@ pub(super) fn recoverable(s: &MetalScanner, key: &[u8; 32]) -> bool {
         let offset = sample as usize * STRIDE;
         // SAFETY: checked by build before the immutable cache became ready.
         let r = unsafe { std::slice::from_raw_parts(rows.buffer.contents().cast::<u8>().add(offset), ROW) };
+        selected[count - 1] = r;
         anchor |= r[..2800].iter().all(|&v| v == 0);
         if r[2832..3600].iter().all(|&v| v == 0) {
             common = 0;
@@ -203,7 +319,18 @@ pub(super) fn recoverable(s: &MetalScanner, key: &[u8; 32]) -> bool {
             }
         }
     }
-    count == 3 && anchor && common == 0
+    if count != 3 || common != 0 {
+        return false;
+    }
+    if anchor || !dense {
+        return anchor;
+    }
+    [(0, 1), (1, 2), (0, 2)].into_iter().any(|(i, j)| {
+        (0..1360).all(|w| {
+            let range = if w < 40 { 4 * w..4 * w + 4 } else { 80 + 2 * w..82 + 2 * w };
+            [i, j].into_iter().any(|q| selected[q][range.clone()].iter().all(|&x| x == 0))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -218,6 +345,9 @@ mod tests {
         assert_eq!(projected_gain(10, &[4; 4], &[true; 4]), 0.);
         assert_eq!(projected_gain(10, &[0; 4], &[false; 4]), 0.);
         assert_eq!(projected_gain(10, &[], &[]), 0.);
+        assert!((estimate(10, &[0; 4], |_, _, _| true) - expected).abs() < 1e-12);
+        assert_eq!(estimate(10, &[0; 4], |_, _, _| false), 0.);
+        assert_eq!(estimate(10, &[8; 4], |_, _, _| true), 0.);
     }
     #[test]
     #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
@@ -318,7 +448,7 @@ mod tests {
                 assert_eq!(scan.run_path::<true>(&mut slots, &h, start, 65539, &target)?, (below, total));
                 scan.pending = full;
             } else {
-                assert!(matches!(slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery, Decision::Off));
+                assert!(matches!(slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery, Decision::Off(_)));
                 assert_eq!(base.run(&mut slots, &h, start, 65539, &[255; 32])?, (expected, total));
                 assert_eq!(base.run(&mut slots, &h, start, 65539, &target)?, (below, total));
             }
