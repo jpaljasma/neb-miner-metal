@@ -13,7 +13,13 @@ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
     uint4 samples[4];
     slot_samples(key, slot, n, samples);
     constexpr uint tag = 1u<<(DEDICATED ? 15 : 27);
-    uint sum=0, high=0, low=0xffffffffu;
+    uint sum=0, high=0;
+    #if DEDICATED && TRIPLES
+    // A live rank carries bit 15. Signed min ignores idle zero draws.
+    short minima[4];
+    #else
+    uint low=0xffffffffu;
+    #endif
     #if DEDICATED
     if (slot==0) {
         // Rank tags fit in 16 bits. Widen before summing to preserve repeats.
@@ -36,15 +42,25 @@ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
         #pragma clang loop unroll(full)
         for (uint j=0;j<4;j++) {
             uint4 p=samples[j];
+            #if DEDICATED && TRIPLES
+            ushort4 codes=ushort4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
+            uint4 t=uint4(codes);
+            #else
             uint4 t=uint4(ranks[p.x],ranks[p.y],ranks[p.z],ranks[p.w]);
+            #endif
             sum += t.x+t.y+t.z+t.w;
             #if EARLY
             // Sparse TESS rows rarely reject early. Let their rank loads overlap.
             if ((slot==0 || !DEDICATED) && sum>=3u*tag) return missing;
             #endif
             if (TRIPLES && slot==1) {
+                #if DEDICATED && TRIPLES
+                short4 signed_codes=as_type<short4>(codes);
+                minima[j]=min(min(signed_codes.x,signed_codes.y),min(signed_codes.z,signed_codes.w));
+                #else
                 uint4 v=t-1u; // idle zero wraps to UINT_MAX
                 low=min(low,min(min(v.x,v.y),min(v.z,v.w)));
+                #endif
             }
             high=max(high,max(max(t.x,t.y),max(t.z,t.w)));
         }
@@ -55,7 +71,13 @@ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
     if (sum<2*tag) return single_tag | (1+ids[b_rank]);
     if (TRIPLES && slot==1 && sum>=3*tag) {
         if (b_rank>=1024) return missing;
-        uint l=low+1u-tag, m=sum-3*tag-b_rank-l;
+        #if DEDICATED && TRIPLES
+        short live_min=min(min(minima[0],minima[1]),min(minima[2],minima[3]));
+        uint l=uint(as_type<ushort>(live_min))-tag;
+        #else
+        uint l=low+1u-tag;
+        #endif
+        uint m=sum-3*tag-b_rank-l;
         uint address=b_rank*(b_rank+1)*(b_rank+2)/6+m*(m+1)/2+l;
         return address<triple_count ? (1u<<30)|address : missing;
     }

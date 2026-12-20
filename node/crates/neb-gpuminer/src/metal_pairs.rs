@@ -412,7 +412,9 @@ impl PairScan {
 // About 5.4 GiB per generation. Keep at most the active table and its
 // immutable predecessor. Tetrahedral addresses fit in 32 bits at this cap.
 const MAX_TESS: u32 = 1024;
-const TRIPLE_SLICE: u32 = 1 << 19;
+// Publish a completed prefix once per million entries. The last slice
+// still ends at the refresh boundary or the actual table length.
+const TRIPLE_SLICE: u32 = 1 << 20;
 fn tetra(n: u32) -> u32 {
     n * (n + 1) * (n + 2) / 6
 }
@@ -1425,7 +1427,13 @@ mod tests {
         let t = Table::build(&tess, &*ds[1], 4, vec![])?;
         let mut miner =
             PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
-        for (weights, live) in [(&packed, 6224), (base, 4014)] {
+        let rpc = include_bytes!(
+            "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-0.weights"
+        );
+        let hf =
+            include_bytes!("../../../../pow/bench/results/2026-12-04-combined-finish/fixtures/hf-15899/slot-0.weights");
+        for (weights, live) in [(&packed, 6224), (base, 4014), (rpc, 4762), (hf, 4897), (base, 4014)] {
+            miner.bitmap_enabled = false;
             let model = Model::from_packed(Arch::Kep1, weights)?;
             slots[0].set_weights(&model)?;
             let k = Table::build(&model, &*ds[0], 4, vec![])?;
