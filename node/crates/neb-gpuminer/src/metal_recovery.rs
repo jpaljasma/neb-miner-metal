@@ -35,19 +35,19 @@ pub(in crate::metal_scanner) struct Residuals {
     tags: Buffer,
     masks: Buffer,
     tails: Buffer,
-    table: Buffer,
+    table: Option<Buffer>,
 }
 
 impl Residuals {
-    pub(super) fn buffers(&self) -> [&Buffer; 4] {
-        [&self.tags, &self.masks, &self.tails, &self.table]
+    pub(super) fn buffers(&self) -> impl Iterator<Item = &Buffer> {
+        [&self.tags, &self.masks, &self.tails].into_iter().chain(&self.table)
     }
 }
 
 pub(super) struct Pipeline {
     mode: Mode,
     pub(super) scan: PairScan,
-    builder: ComputePipelineState,
+    builder: Option<ComputePipelineState>,
 }
 
 // Estimate the added probability of exactly three live draws relative to the
@@ -107,7 +107,7 @@ pub(super) fn select(s: &mut MetalScanner, pipeline: &mut Option<Pipeline>, can_
         _ => {}
     }
     s.rows.as_mut().unwrap().combos.as_mut().unwrap().recovery = Decision::Unknown;
-    let decision = match build(s, pipeline, mode) {
+    let decision = match build::<false>(s, pipeline, mode) {
         Ok(Some(data)) => {
             eprintln!("Metal Kepler recovery ready");
             Decision::Ready(Box::new(data))
@@ -130,12 +130,18 @@ fn upload<T: Copy>(device: &Device, source: &[T]) -> Result<Buffer, String> {
     Ok(buffer)
 }
 
-fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Result<Option<Residuals>, String> {
+fn build<const REPLAY: bool>(
+    s: &MetalScanner,
+    pipeline: &mut Option<Pipeline>,
+    mode: Mode,
+) -> Result<Option<Residuals>, String> {
     let rows = s.rows.as_ref().ok_or("missing Kepler model")?;
     let c = rows.combos.as_ref().ok_or("missing Kepler pairs")?;
     let ids = c.ranks.checked_live_ids()?;
     let n = ids.len();
-    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(4096..=DENSE_KEPLER_LIMIT).contains(&n) {
+    // Offline comparisons force the same anchor selector on lighter fixtures.
+    let minimum = if REPLAY { 1 } else { 4096 };
+    if !is_m1_max(&s.device) || rows.live.len() != 13_404 || !(minimum..=DENSE_KEPLER_LIMIT).contains(&n) {
         return Ok(None);
     }
     let len = rows.live.len() * STRIDE;
@@ -161,7 +167,7 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Resul
     }
     // Discovery found wins above 5% anchors and ~17% more eligible tickets.
     // Avoid even the mask scan on low-coverage models.
-    if !dense && anchors.iter().filter(|&&a| a).count() * 20 < n {
+    if !REPLAY && !dense && anchors.iter().filter(|&&a| a).count() * 20 < n {
         return Ok(None);
     }
     let row = |sample: u32| &data[sample as usize * STRIDE..][..ROW];
@@ -175,7 +181,7 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Resul
             r[2800..2832].iter().enumerate().fold(0, |m, (i, &v)| m | (u32::from(v != 0) << i))
         })
         .collect();
-    if !dense && projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
+    if !REPLAY && !dense && projected_gain(rows.live.len(), &masks, &anchors) < 0.15 {
         return Ok(None);
     }
 
@@ -209,9 +215,9 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Resul
     let args = [c.args[2], n as u32];
     let count = args[0] + args[1] + 1;
     if pipeline.as_ref().is_none_or(|p| p.mode != mode) {
-        let options = Options { overlap: false, indirect: true, triples: true };
+        let options = Options::TRIPLES;
         let (scan, builder) = PairScan::compile(s, true, true, options, mode != Mode::PairAnchors, Some(mode))?;
-        *pipeline = Some(Pipeline { mode, scan, builder: builder.ok_or("missing residual builder")? });
+        *pipeline = Some(Pipeline { mode, scan, builder });
     }
     let bitmap = if dense {
         let mut support = vec![[0u32; 43]; n];
@@ -259,18 +265,24 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Resul
     } else {
         None
     };
-    let result = Residuals {
+    let mut result = Residuals {
         bitmap,
         tags: upload(&s.device, &tags)?,
         masks: upload(&s.device, &masks)?,
         tails: upload(&s.device, &tails)?,
-        table: shared_buffer(&s.device, count as usize * 32)?,
+        table: None,
     };
+    let Some(builder) = &pipeline.as_ref().unwrap().builder else {
+        // The split anchor finisher reads the original pairs, IDs and singles.
+        eprintln!("Metal intermediate Kepler anchors ready");
+        return Ok(Some(result));
+    };
+    let table = shared_buffer(&s.device, count as usize * 32)?;
     let singles = rows.singles.as_ref().ok_or("missing singles")?;
     let cmd = checked_command(&s.queue)?;
     let enc = checked_encoder(cmd)?;
-    enc.set_compute_pipeline_state(&pipeline.as_ref().unwrap().builder);
-    for (i, b) in [&c.values, singles, c.ranks.ids_buffer(), &result.tails, &result.table].into_iter().enumerate() {
+    enc.set_compute_pipeline_state(builder);
+    for (i, b) in [&c.values, singles, c.ranks.ids_buffer(), &result.tails, &table].into_iter().enumerate() {
         enc.set_buffer(i as u64, Some(b), 0);
     }
     enc.set_bytes(5, size_of_val(&args) as u64, args.as_ptr().cast());
@@ -281,9 +293,7 @@ fn build(s: &MetalScanner, pipeline: &mut Option<Pipeline>, mode: Mode) -> Resul
     if cmd.status() != MTLCommandBufferStatus::Completed {
         return Err("residual dispatch failed".into());
     }
-    if mode == Mode::TripleAnchors {
-        eprintln!("Metal intermediate Kepler anchors ready");
-    }
+    result.table = Some(table);
     Ok(Some(result))
 }
 
@@ -337,6 +347,143 @@ pub(super) fn recoverable(s: &MetalScanner, key: &[u8; 32]) -> bool {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
+    fn direct_anchor_replay() -> Result<(), String> {
+        use neb_pow::shares::combined_ticket;
+        use std::time::Instant;
+        let ds = super::super::tests::public_data();
+        let mut a = MetalScanner::for_slot(ds[0].clone(), 0)?;
+        let mut b = MetalScanner::for_slot(ds[1].clone(), 1)?;
+        let mut slots = [&mut a, &mut b];
+        for s in &mut slots {
+            s.enable_screen();
+            s.set_combined_mode(true)?;
+        }
+        let recent = include_bytes!("../../../../pow/bench/results/2026-12-13-combined-pairs/recent/slot-0.bin");
+        let rpc = include_bytes!(
+            "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-0.weights"
+        );
+        let tess = Model::from_packed(
+            Arch::Kep1,
+            include_bytes!("../../../../pow/bench/results/2026-12-13-combined-pairs/recent/slot-1.bin"),
+        )?;
+        slots[1].set_weights(&tess)?;
+        let table1 = Table::build(&tess, &*ds[1], 4, vec![])?;
+        let mut miner = PairMiner { options: Options::TRIPLES, ..Default::default() };
+        let mode = Mode::TripleAnchors;
+        let options = Options { cached_anchors: true, ..Options::TRIPLES };
+        let (scan, builder) = PairScan::compile(slots[0], true, true, options, true, Some(mode))?;
+        let mut pipelines = [Some(Pipeline { mode, scan, builder }), None];
+        let seed = std::env::var("NEB_ANCHOR_SEED").ok();
+        let blocks = if seed.is_some() { 32 } else { 0 };
+        println!("\nfixture,block,arm,screened,completed,hits,wall_ns");
+        for (fixture, packed) in [("recent", recent), ("rpc", rpc)] {
+            let model = Model::from_packed(Arch::Kep1, packed)?;
+            slots[0].set_weights(&model)?;
+            super::super::tests::finish(&mut miner, &mut slots)?;
+            let table0 = Table::build(&model, &*ds[0], 4, vec![])?;
+            let mut caches = [Decision::Unknown, Decision::Unknown];
+            for i in [1, 0] {
+                let data = if fixture == "recent" {
+                    assert!(build::<false>(slots[0], &mut pipelines[i], mode)?.is_none());
+                    build::<true>(slots[0], &mut pipelines[i], mode)?
+                } else {
+                    build::<false>(slots[0], &mut pipelines[i], mode)?
+                }
+                .ok_or("unsupported anchor model")?;
+                assert_eq!(data.table.is_none(), i == 1);
+                eprintln!(
+                    "{fixture} direct={} extra_table_bytes={}",
+                    i == 1,
+                    data.table.as_ref().map_or(0, |t| t.length())
+                );
+                caches[i] = Decision::Ready(Box::new(data));
+            }
+            let swap = |slots: &mut [&mut MetalScanner; 2], cache: &mut Decision| {
+                std::mem::swap(&mut slots[0].rows.as_mut().unwrap().combos.as_mut().unwrap().recovery, cache);
+            };
+            let mut h = [0x79; 80];
+            let start = u32::MAX - 65538;
+            let mut scratch = vec![];
+            let mut witness = None;
+            let mut expected = Vec::new();
+            for nonce in start..=u32::MAX {
+                h[76..].copy_from_slice(&nonce.to_le_bytes());
+                let key = *blake3::hash(&h).as_bytes();
+                let draws = |i: usize, t: &Table| {
+                    slot_indices(&key, i, ds[i].n()).into_iter().filter(|&r| t.live_rows()[r as usize]).count()
+                };
+                if draws(1, &table1) > 3 {
+                    continue;
+                }
+                if draws(0, &table0) > 2 {
+                    if !recoverable(slots[0], &key) {
+                        continue;
+                    }
+                    let digests = [
+                        table0.eval_slot(&key, 0, &mut scratch).digest,
+                        table1.eval_slot(&key, 1, &mut scratch).digest,
+                    ];
+                    witness = Some((nonce, combined_ticket(&digests, &key)));
+                }
+                expected.push(nonce);
+            }
+            let (nonce, bound) = witness.ok_or("no recovered triple")?;
+            let mut lower = bound;
+            for byte in &mut lower {
+                *byte = byte.wrapping_sub(1);
+                if *byte != 255 {
+                    break;
+                }
+            }
+            for i in 0..2 {
+                swap(&mut slots, &mut caches[i]);
+                let scan = &mut pipelines[i].as_mut().unwrap().scan;
+                let small = shared_buffer(&slots[0].device, 80 * 127)?;
+                let full = std::mem::replace(&mut scan.pending, small);
+                let (hits, done) = scan.run_path::<true>(&mut slots, &h, start, 65539, &[255; 32])?;
+                assert_eq!(hits, expected);
+                assert_eq!(done as usize, expected.len());
+                scan.pending = full;
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &bound)?, (vec![nonce], 1));
+                assert_eq!(scan.run_path::<true>(&mut slots, &h, nonce, 1, &lower)?, (vec![], 1));
+                swap(&mut slots, &mut caches[i]);
+            }
+            let mut target = [255; 32];
+            target[30..].fill(0);
+            let chunk = miner.chunk;
+            for block in 0..=blocks {
+                let input = format!("anchor-pair:{}:{fixture}:{block}", seed.as_deref().unwrap_or("parity"));
+                h[..32].copy_from_slice(blake3::hash(input.as_bytes()).as_bytes());
+                let mut results = [Vec::with_capacity(4), Vec::with_capacity(4)];
+                let order = if block % 2 == 0 { [0, 1] } else { [1, 0] };
+                for arm in order {
+                    swap(&mut slots, &mut caches[arm]);
+                    let scan = &mut pipelines[arm].as_mut().unwrap().scan;
+                    let begin = Instant::now();
+                    for j in 0..4 {
+                        results[arm].push(scan.run_path::<true>(&mut slots, &h, j * chunk, chunk, &target)?);
+                    }
+                    let ns = begin.elapsed().as_nanos();
+                    swap(&mut slots, &mut caches[arm]);
+                    let done: u32 = results[arm].iter().map(|r| r.1).sum();
+                    let hits: usize = results[arm].iter().map(|r| r.0.len()).sum();
+                    println!("{fixture},{block},{},{},{done},{hits},{ns}", ["cached", "direct"][arm], 4 * chunk);
+                }
+                assert_eq!(results[0], results[1]);
+                if block == 0 {
+                    for (j, recovered) in results[1].iter().enumerate() {
+                        let stock =
+                            miner.scan.as_mut().unwrap().run(&mut slots, &h, j as u32 * chunk, chunk, &target)?;
+                        assert!(stock.1 < recovered.1 && stock.0.iter().all(|n| recovered.0.binary_search(n).is_ok()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn projection_counts_repeats_and_checks_shared_outputs() {
         let full = projected_gain(10, &[0; 4], &[true; 4]);
         let p = 0.4f64;
@@ -361,8 +508,7 @@ mod tests {
             s.enable_screen();
             s.set_combined_mode(true)?;
         }
-        let mut miner =
-            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..Default::default() };
+        let mut miner = PairMiner { options: Options::TRIPLES, ..Default::default() };
         let rpc = include_bytes!(
             "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-0.weights"
         );

@@ -6,6 +6,7 @@ inline uint recovery_pair(uint a, uint b) {
     return hi*(hi+1)/2+min(a,b);
 }
 
+#if !DIRECT_RECOVERY
 // A digest lane folds every eighth weight. Three signed four-bit products
 // have magnitude at most 192, so the final layer needs no saturation.
 inline uint4 final_words(device const char4 *tail, uint a, uint b, uint c, uint offset) {
@@ -41,6 +42,7 @@ kernel void build_residual(device const Hash *pairs [[buffer(0)]],
     }
     out[i]={h.lo-final_words(tail,a,b,empty,0),h.hi-final_words(tail,a,b,empty,1)};
 }
+#endif
 
 inline uint recovery_lookup(Hash key, uint n, device const ushort *tags, device const uint *ids,
                             device const uint *masks, thread uint &extra) {
@@ -219,6 +221,7 @@ kernel void recovery_groups(device atomic_uint *counts [[buffer(0)]],
     groups[1]=1; groups[2]=1;
 }
 
+#if !DIRECT_RECOVERY
 // For layers 1-5 each weight depends on at most two draws. Inclusion-exclusion
 // therefore works even after clipping and salting. Recompute layer 6 exactly.
 inline Hash recover(uint entry, uint c, device const char4 *tail, device const Hash *r, uint count) {
@@ -229,7 +232,38 @@ inline Hash recover(uint entry, uint c, device const char4 *tail, device const H
             ab.hi+ac.hi+bc.hi+zero.hi-x.hi-y.hi-z.hi+final_words(tail,a,b,c,1)};
 }
 
+#else
+// Pair inclusion-exclusion is exact for layers 1-5. Undo its layer-6
+// contribution in registers, then add the true three-row salted products.
+inline uint4 tail_correction(device const char4 *tail, uint a, uint b, uint c, uint offset) {
+    uint4 delta=0;
+    #pragma clang loop unroll(full)
+    for (uint w=offset; w<16; w+=2) {
+        int4 x=int4(tail[16*a+w]), y=int4(tail[16*b+w]), z=int4(tail[16*c+w]);
+        uint4 salt=7919u*6+4*w+uint4(0,1,2,3);
+        delta+=(uint4(x+y+z)^salt)+(uint4(x)^salt)+(uint4(y)^salt)+(uint4(z)^salt)
+              -(uint4(x+y)^salt)-(uint4(x+z)^salt)-(uint4(y+z)^salt)-salt;
+    }
+    return delta;
+}
+
+inline Hash direct_recover(uint entry, uint c, device const char4 *tail, device const Hash *pairs,
+                           device const uint *singles, device const uint *ids) {
+    uint a=entry&8191u,b=(entry>>13)&8191u;
+    Hash ab=pairs[recovery_pair(a,b)],ac=pairs[recovery_pair(a,c)],bc=pairs[recovery_pair(b,c)];
+    Hash zero=read_digest(single_tag,singles,pairs);
+    Hash x=read_digest(single_tag|(1+ids[a]),singles,pairs);
+    Hash y=read_digest(single_tag|(1+ids[b]),singles,pairs);
+    Hash z=read_digest(single_tag|(1+ids[c]),singles,pairs);
+    return {ab.lo+ac.lo+bc.lo+zero.lo-x.lo-y.lo-z.lo+tail_correction(tail,a,b,c,0),
+            ab.hi+ac.hi+bc.hi+zero.hi-x.hi-y.hi-z.hi+tail_correction(tail,a,b,c,1)};
+}
+#endif
+
 kernel void finish_recovery(constant const uint *args [[buffer(0)]],
+                            #if DIRECT_RECOVERY
+                            device const uint *ids0 [[buffer(2)]],
+                            #endif
                             device const uint *singles0 [[buffer(3)]],
                             device const Hash *pairs0 [[buffer(4)]],
                             device const Rank *ranks1 [[buffer(5)]],
@@ -240,7 +274,9 @@ kernel void finish_recovery(constant const uint *args [[buffer(0)]],
                             device uint *hits [[buffer(10)]],
                             device const Pending *pending [[buffer(11)]],
                             device const char4 *tail [[buffer(15)]],
+                            #if !DIRECT_RECOVERY
                             device const Hash *residual [[buffer(16)]],
+                            #endif
                             device const Hash *triples [[buffer(12)]],
                             uint i [[thread_position_in_grid]]) {
     uint normal=atomic_load_explicit(counts+2,memory_order_relaxed);
@@ -268,7 +304,11 @@ kernel void finish_recovery(constant const uint *args [[buffer(0)]],
     {
         uint c=(nonce>>24)|(((p.index>>26)&15u)<<8)|((p.index>>31)<<12);
         nonce=args[11]+(nonce&0xffffffu);
+        #if DIRECT_RECOVERY
+        kepler=direct_recover(p.index,c,tail,pairs0,singles0,ids0);
+        #else
         kepler=recover(p.index,c,tail,residual,args[13]);
+        #endif
     }
     if (combined_admits(combined_hash(kepler,tess,key,args),args+16))
         hits[atomic_fetch_add_explicit(counts+1,1u,memory_order_relaxed)]=nonce;

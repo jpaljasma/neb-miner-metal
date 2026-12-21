@@ -123,7 +123,13 @@ impl PairScan {
         ]
         .join("\n");
         let separate = recovery == Some(recovery::Mode::TripleAnchors);
+        let direct = separate;
+        #[cfg(test)]
+        let direct = direct && !options.cached_anchors;
         if recover {
+            if direct {
+                source.push_str("\n#define DIRECT_RECOVERY 1\n");
+            }
             // Dense bitmaps and pair-only jobs retain the original dispatch.
             source.push_str(if separate { "\n#define SEPARATE 1\n" } else { "\n#define SEPARATE 0\n" });
             source.push_str(include_str!("../../../../pow/gpu/kepler_recovery.metal"));
@@ -139,7 +145,7 @@ impl PairScan {
         } else {
             None
         };
-        let residual = if recover {
+        let residual = if recover && !direct {
             let f = library.get_function("build_residual", None)?;
             let builder = device.new_compute_pipeline_state_with_function(&f)?;
             if builder.max_total_threads_per_threadgroup() < 128 {
@@ -329,7 +335,7 @@ impl PairScan {
                 if RECOVER {
                     let cache = &slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap().recovery;
                     let Decision::Ready(table) = cache else { return Err("missing Kepler residuals".into()) };
-                    for (i, b) in table.buffers().into_iter().enumerate() {
+                    for (i, b) in table.buffers().enumerate() {
                         enc.set_buffer(13 + i as u64, Some(b), 0);
                     }
                     if self.bitmap_builder.is_some() && pass == 0 {
@@ -452,15 +458,25 @@ struct Options {
     overlap: bool,
     indirect: bool,
     triples: bool,
+    #[cfg(test)]
+    cached_anchors: bool,
 }
 impl Options {
+    const TRIPLES: Self = Self {
+        overlap: false,
+        indirect: true,
+        triples: true,
+        #[cfg(test)]
+        cached_anchors: false,
+    };
+
     fn experiment() -> Self {
         let Ok(flags) = std::env::var("NEB_CACHE_EXPERIMENT") else { return Self::default() };
         match flags.as_str() {
             "overlap" => Self { overlap: true, ..Self::default() },
             "indirect" => Self { indirect: true, ..Self::default() },
-            "both" => Self { overlap: true, indirect: true, triples: false },
-            "triples" => Self { overlap: false, indirect: true, triples: true },
+            "both" => Self { overlap: true, indirect: true, ..Self::default() },
+            "triples" => Self::TRIPLES,
             _ => Self::default(),
         }
     }
@@ -1453,8 +1469,7 @@ mod tests {
         }
         slots[1].set_weights(&tess)?;
         let t = Table::build(&tess, &*ds[1], 4, vec![])?;
-        let mut miner =
-            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
+        let mut miner = PairMiner { options: Options::TRIPLES, ..PairMiner::default() };
         let rpc = include_bytes!(
             "../../../../pow/bench/results/2026-12-04-combined-inputs/fixtures/rpc-23729/slot-0.weights"
         );
@@ -1632,8 +1647,7 @@ mod tests {
             slot.set_combined_mode(true)?;
         }
         slots[0].set_weights(&kepler)?;
-        let mut miner =
-            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
+        let mut miner = PairMiner { options: Options::TRIPLES, ..PairMiner::default() };
         let mut scratch = ShareBuffers::new();
         let mut previous = None;
         for (model, triple) in [(&dense, false), (&sparse, true), (&dense, false)] {
@@ -1695,8 +1709,7 @@ mod tests {
             s.set_combined_mode(true)?;
             s.set_weights(&Model::from_packed(Arch::Kep1, bytes)?)?;
         }
-        let mut miner =
-            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
+        let mut miner = PairMiner { options: Options::TRIPLES, ..PairMiner::default() };
         let mut previous = 0;
         for _ in 0..20 {
             match miner.prepare(&mut slots)? {
@@ -1760,6 +1773,22 @@ mod tests {
         assert!(tetra(MAX_TESS) < (1 << 29));
     }
 
+    pub(super) fn finish(miner: &mut PairMiner, slots: &mut [&mut MetalScanner; 2]) -> Result<(), String> {
+        for _ in 0..2000 {
+            miner.prepare(slots)?;
+            let c = slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap();
+            let t = c.triples.as_ref().ok_or("missing TESS table")?;
+            let kepler = slots[0].rows.as_ref().unwrap().combos.as_ref().unwrap();
+            if kepler.args[0] == kepler.args[2] && t.ready == tetra(t.limit) {
+                return Ok(());
+            }
+            if let Some(b) = &c.builder {
+                b.cmd.wait_until_completed();
+            }
+        }
+        Err("cache did not complete".into())
+    }
+
     #[test]
     #[ignore = "exclusive M1 Max, NEB_COMBINED_PAIRS=1 and NEB_MAINNET_DATASET required"]
     fn changed_weights_reuse_complete_triples_and_match_cpu() -> Result<(), String> {
@@ -1781,22 +1810,7 @@ mod tests {
             s.set_combined_mode(true)?;
             s.set_weights(m)?;
         }
-        let mut miner =
-            PairMiner { options: Options { overlap: false, indirect: true, triples: true }, ..PairMiner::default() };
-        fn finish(miner: &mut PairMiner, slots: &mut [&mut MetalScanner; 2]) -> Result<(), String> {
-            for _ in 0..2000 {
-                miner.prepare(slots)?;
-                let c = slots[1].rows.as_ref().unwrap().combos.as_ref().unwrap();
-                let t = c.triples.as_ref().ok_or("missing TESS table")?;
-                if t.ready == tetra(t.limit) {
-                    return Ok(());
-                }
-                if let Some(b) = &c.builder {
-                    b.cmd.wait_until_completed();
-                }
-            }
-            Err("cache did not complete".into())
-        }
+        let mut miner = PairMiner { options: Options::TRIPLES, ..PairMiner::default() };
         let started = std::time::Instant::now();
         finish(&mut miner, &mut slots)?;
         let cold = started.elapsed();
@@ -1911,8 +1925,7 @@ mod tests {
             s.set_combined_mode(true)?;
             s.set_weights(m)?;
         }
-        let mut miner =
-            PairMiner { options: Options { overlap: true, indirect: true, triples: true }, ..PairMiner::default() };
+        let mut miner = PairMiner { options: Options { overlap: true, ..Options::TRIPLES }, ..PairMiner::default() };
         // Drive the actual asynchronous path deterministically, leaving a slice in flight.
         for _ in 0..400 {
             miner.prepare(&mut slots)?;
@@ -2180,8 +2193,7 @@ mod tests {
             assert_eq!(count as usize, expected.len());
             // Large TESS models keep the dedicated Kepler pass but only use pairs.
             if second == 2 {
-                let options = Options { overlap: false, indirect: true, triples: true };
-                let mut dedicated = PairScan::configured(slots[0], true, true, options, false)?;
+                let mut dedicated = PairScan::configured(slots[0], true, true, Options::TRIPLES, false)?;
                 assert_eq!(dedicated.run(&mut slots, &h, start, 4099, &[255; 32])?, (expected, count));
             }
             for nonce in hits {
