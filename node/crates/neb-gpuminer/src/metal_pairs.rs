@@ -512,7 +512,7 @@ fn retained_prefix(remap: &[u32], ready: u32, limit: u32) -> u32 {
 // convolution or final layer changes. Retain just the old outer layers.
 // Restrict the mask path to large refreshes. Smaller changes did not
 // clear the whole-worker gate even when the refresh itself was faster.
-const SPARSE_REFRESH_MIN: u32 = 20_000_000;
+const SPARSE_REFRESH_MIN: u32 = 15_000_000;
 
 struct Refresh {
     sparse: bool,
@@ -1022,7 +1022,7 @@ impl PairMiner {
             self.audited = false;
             eprintln!("Metal combined pair tables enabled");
             if self.options.triples {
-                let builder = "short4 + hidden masks";
+                let builder = "eight weights + hidden masks";
                 eprintln!("Metal lookup builder: {builder}");
             }
             let variant = match self.options {

@@ -80,7 +80,9 @@ Other models with complete TESS triples keep the ordinary Kepler scan. Look for 
 
 When TESS weights change, the miner can reuse the hidden layer of a completed triple table. It keeps up to 3.56 MiB of old row data and updates the other layers when this covers more than 10% additional triples. The cache log separates immediately ready entries from exact matches that need remapping. A separate message counts refreshed triples. [Model-change replay and limitations](../pow/bench/results/2026-12-15-tess-refresh/README.md)
 
-In triple mode, the builder reads four aligned convolution weights at a time and reuses hidden error masks even when only pairs fit. The Kepler scanner changes how often it checks for a third live draw based on whether the TESS triple cache is available. Switching preserves an unchanged Kepler table and triggers another CPU audit. [Measurements and verification](../pow/bench/results/2026-12-15-supr94/README.md)
+When at least 15 million triples need a hidden-layer refresh, the miner skips unchanged groups of weights. [Two M1 Max replays](../pow/bench/results/2026-12-20-tess-pairs/README.md) measured about 20% less time to update the table. Throughput stayed about the same once the table was ready.
+
+In triple mode, the builder reads eight aligned convolution weights at a time and reuses hidden error masks even when only pairs fit. The Kepler scanner changes how often it checks for a third live draw based on whether the TESS triple cache is available. Switching preserves an unchanged Kepler table and triggers another CPU audit. [Measurements and verification](../pow/bench/results/2026-12-15-supr94/README.md)
 
 On M1 Max, `--combined-triples` can also recover Kepler triples when both pair tables are complete and TESS has no triple table. The miner checks each Kepler model before allocating the extra cache. It keeps the ordinary scanner when the projected increase in eligible tickets is below 15%. A qualifying model logs `Metal Kepler recovery ready`. [Selection rules, memory use and paired results](../pow/bench/results/2026-12-15-adaptive-recovery/README.md)
 

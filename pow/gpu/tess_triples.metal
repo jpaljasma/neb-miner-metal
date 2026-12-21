@@ -100,50 +100,33 @@ inline uint convolution(device const uchar *a, device const uchar *b, device con
         int grad=((device const int *)a)[w]+((device const int *)b)[w]+(triple ? ((device const int *)c)[w] : 0);
         sum+=triple_fold(grad,1,w);
     }
-    if (triple) {
-        // Eight signed shorts per aligned load. Layer boundaries at 80
-        // and 85 groups preserve weight modulo eight in every layer.
-        uint4 lower=0,upper=0;
-        #pragma clang loop unroll(full)
-        for (uint q=lane;q<165;q+=32) {
-            uint4 aa=((device const uint4 *)(a+160))[q];
-            uint4 bb=((device const uint4 *)(b+160))[q];
-            int4 l=int4(as_type<short4>(aa.xy))+int4(as_type<short4>(bb.xy));
-            int4 h=int4(as_type<short4>(aa.zw))+int4(as_type<short4>(bb.zw));
+    // The 3,648-byte stride and byte offset 160 are both 16-byte aligned.
+    // Each load spans one digest cycle. Layers begin at groups 0, 80 and 85.
+    uint4 lower=0,upper=0;
+    #pragma clang loop unroll(full)
+    for (uint q=lane;q<165;q+=32) {
+        uint4 aa=((device const uint4 *)(a+160))[q];
+        uint4 bb=((device const uint4 *)(b+160))[q];
+        int4 l=int4(as_type<short4>(aa.xy))+int4(as_type<short4>(bb.xy));
+        int4 h=int4(as_type<short4>(aa.zw))+int4(as_type<short4>(bb.zw));
+        if (triple) {
             uint4 cc=((device const uint4 *)(c+160))[q];
             l+=int4(as_type<short4>(cc.xy));
             h+=int4(as_type<short4>(cc.zw));
-            uint layer=q<80 ? 2 : (q<85 ? 3 : 4);
-            uint w=8*(q-(q<80 ? 0 : (q<85 ? 80 : 85)));
-            uint4 salt=uint4(0,1,2,3)+w+7919u*layer;
-            lower+=fold_conv(l,salt);
-            upper+=fold_conv(h,salt+4u);
         }
-        lower+=simd_shuffle_xor(lower,4);
-        upper+=simd_shuffle_xor(upper,4);
-        uint4 v=(lane&4)?upper:lower;
-        v+=simd_shuffle_xor(v,2);
-        uint2 halves=(lane&2)?v.zw:v.xy;
-        halves+=simd_shuffle_xor(halves,1);
-        sum+=(lane&1)?halves.y:halves.x;
-        return sum;
+        uint layer=q<80 ? 2 : (q<85 ? 3 : 4);
+        uint w=8*(q-(q<80 ? 0 : (q<85 ? 80 : 85)));
+        uint4 salt=uint4(0,1,2,3)+w+7919u*layer;
+        lower+=fold_conv(l,salt);
+        upper+=fold_conv(h,salt+4u);
     }
-    // Pairs keep the four-weight path.
-    uint4 conv4=0;
-    #pragma clang loop unroll(full)
-    for (uint q=lane;q<330;q+=32) {
-        int4 g=int4(((device const short4 *)(a+160))[q])+int4(((device const short4 *)(b+160))[q]);
-        uint layer=q<160 ? 2 : (q<170 ? 3 : 4);
-        uint w=4*(q-(q<160 ? 0 : (q<170 ? 160 : 170)));
-        conv4+=uint4(clamp(g,int4(-256),int4(256)))^(uint4(0,1,2,3)+w+7919u*layer);
-    }
-    // Fold groups with equal weight mod 8. Select a component using
-    // lane bits 1 and 2, then move parity into bit 2 of the digest index.
-    conv4+=simd_shuffle_xor(conv4,2);
-    uint2 halves=(lane&2)?conv4.zw:conv4.xy;
-    halves+=simd_shuffle_xor(halves,4);
-    uint word=(lane&4)?halves.y:halves.x;
-    sum+=simd_shuffle(word,(lane&26u)|((lane&1u)<<2)|((lane>>2)&1u));
+    lower+=simd_shuffle_xor(lower,4);
+    upper+=simd_shuffle_xor(upper,4);
+    uint4 v=(lane&4)?upper:lower;
+    v+=simd_shuffle_xor(v,2);
+    uint2 halves=(lane&2)?v.zw:v.xy;
+    halves+=simd_shuffle_xor(halves,1);
+    sum+=(lane&1)?halves.y:halves.x;
     return sum;
 }
 
