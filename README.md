@@ -106,6 +106,7 @@ The last interval in the screenshot shows **199.48 MH/s** and **4.98 MH/W** at *
 <details>
 <summary>Offline M1 Max benchmarks</summary>
 
+- With tables ready, [Kepler screening](pow/bench/results/2026-12-21-kepler-screen/README.md) improved combined throughput by **0.81%** across 16 model pairs. Another app used Metal during the replay, so the estimate is provisional.
 - A [five-minute replay](pow/bench/results/2026-12-13-kepler-batches/README.md) averaged **121.30 MH/s** including startup, with triples and four Sky threads processing synthetic data.
 - Faster [TESS triple construction](pow/bench/results/2026-12-15-tess-fold/README.md#whole-worker-confirmation) raised throughput by **3.04%** and **2.94%** in two tests that included startup and a model change. The gain depends on how often the worker rebuilds the table.
 - With Sky off, [six CPU helpers](pow/bench/results/2026-12-16-cpu-assist/README.md) improved throughput by **2.24%** and **2.09%** in two replays that included startup and a model change.

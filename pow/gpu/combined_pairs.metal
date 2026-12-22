@@ -8,6 +8,7 @@ typedef ushort Rank;
 #else
 typedef uint Rank;
 #endif
+template<bool light = false>
 inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
                    device const Rank *ranks, device const uint *ids) {
     uint4 samples[4];
@@ -24,18 +25,35 @@ inline uint lookup(Hash key, uint slot, uint n, uint ready, uint triple_count,
     if (slot==0) {
         // Rank tags fit in 16 bits. Widen before summing to preserve repeats.
         // The sets of early checks differ, but the final bound applies to all draws.
+        #if OPTIMIZED_KEPLER
+        // Keep the maximum off the running sum's rejection chain. Reduce
+        // independent pair maxima as a tree only for surviving nonces.
+        ushort peaks[8];
+        #else
         ushort peak=0;
+        #endif
         #pragma clang loop unroll(full)
         for (uint k=0;k<8;k++) {
             uint4 group=samples[k/2];
             uint2 p=(k&1)?group.zw:group.xy;
             ushort x=ranks[p.x], y=ranks[p.y];
             sum+=uint(x)+uint(y);
-            bool check=TRIPLES ? (k==1 || k>=3) : (k==2 || k==4 || k==6);
+            // Light Kepler models also test after draw six.
+            bool check=TRIPLES ? (k==1 || (light && k==2) || k>=3) : (k==2 || k==4 || k==6);
             if (check && sum>=3u*tag) return missing;
+            #if OPTIMIZED_KEPLER
+            peaks[k]=max(x,y);
+            #else
             peak=max(peak,max(x,y));
+            #endif
         }
+        #if OPTIMIZED_KEPLER
+        ushort left=max(max(peaks[0],peaks[1]),max(peaks[2],peaks[3]));
+        ushort right=max(max(peaks[4],peaks[5]),max(peaks[6],peaks[7]));
+        high=max(left,right);
+        #else
         high=peak;
+        #endif
     } else
     #endif
     {
@@ -106,7 +124,8 @@ kernel void survivor_groups(device atomic_uint *counts [[buffer(0)]],
 #endif
 
 #if DEDICATED
-kernel void screen_kepler(constant const uint *args [[buffer(0)]],
+template<bool light>
+kernel void screen_rows(constant const uint *args [[buffer(0)]],
                            device const Rank *ranks0 [[buffer(1)]],
                            device const uint *ids0 [[buffer(2)]],
                            device atomic_uint *counts [[buffer(9)]],
@@ -114,7 +133,7 @@ kernel void screen_kepler(constant const uint *args [[buffer(0)]],
                            uint i [[thread_position_in_grid]]) {
     uint nonce=args[11]+i;
     Hash key=nonce_key<true>(args,nonce);
-    uint first=lookup(key,0,args[12],args[13],0,ranks0,ids0);
+    uint first=lookup<light>(key,0,args[12],args[13],0,ranks0,ids0);
     // Sparse Kepler survivors reserve directly. Count past capacity so the
     // host can replay the entire range without publishing a partial result.
     if (first!=missing && i<args[41]) {
@@ -122,6 +141,15 @@ kernel void screen_kepler(constant const uint *args [[buffer(0)]],
         if (at<args[43]) pending[at]={packed_uint4(key.lo),packed_uint4(key.hi),nonce,first};
     }
 }
+
+template [[host_name("screen_kepler")]]
+kernel void screen_rows<false>(constant const uint *, device const Rank *, device const uint *,
+    device atomic_uint *, device Pending *, uint);
+#if OPTIMIZED_KEPLER
+template [[host_name("screen_kepler_light")]]
+kernel void screen_rows<true>(constant const uint *, device const Rank *, device const uint *,
+    device atomic_uint *, device Pending *, uint);
+#endif
 #endif
 
 kernel void combined_pairs(constant const uint *args [[buffer(0)]],
@@ -182,9 +210,23 @@ kernel void combined_pairs(constant const uint *args [[buffer(0)]],
     if (second==missing) return;
     atomic_fetch_add_explicit(counts,1u,memory_order_relaxed);
     #endif
+    #if OPTIMIZED_KEPLER
+    // Singles have nine-word strides: packed loads require only word alignment.
+    device const packed_uint4 *kepler = (first & single_tag)
+        ? reinterpret_cast<device const packed_uint4 *>(singles0 + 9*(first^single_tag)+1)
+        : reinterpret_cast<device const packed_uint4 *>(pairs0 + first);
+    device const packed_uint4 *tess = (second & single_tag)
+        ? reinterpret_cast<device const packed_uint4 *>(singles1 + 9*(second^single_tag)+1)
+        : reinterpret_cast<device const packed_uint4 *>((second & (1u<<30))
+            ? triples + (second^(1u<<30)) : pairs1 + second);
+    uint4 k0=kepler[0], t0=tess[0];
+    uint4 k1=kepler[1], t1=tess[1];
+    Hash ticket=combined_hash({k0,k1},{t0,t1},key,args);
+    #else
     Hash tess=(TRIPLES && (second & (1u<<30))) ?
         triples[second^(1u<<30)] : read_digest(second,singles1,pairs1);
     Hash ticket=combined_hash(read_digest(first,singles0,pairs0),tess,key,args);
+    #endif
     if (!combined_admits(ticket,args+16)) return;
     uint at=atomic_fetch_add_explicit(counts+1,1u,memory_order_relaxed);
     hits[at]=nonce;

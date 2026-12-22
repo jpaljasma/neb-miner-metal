@@ -1,0 +1,11 @@
+{
+  "base": "396528d2ba7ff95f3a77cdd608499a5149b0bc14",
+  "seed": "bf25af72f4c33b0e4948716be593c816",
+  "smoke": false,
+  "sha256": {
+    "main": "aaa28e206c77361f27b18e0fd959ca5c11dd196244e499cfa104c5397a296b2e",
+    "candidate": "8e12a2b08df0e559575264f89cfa5763749ffd7543eea020d7399507f82b6ddb"
+  },
+  "provisional": true,
+  "other_metal_client": "Chrome Helper"
+}

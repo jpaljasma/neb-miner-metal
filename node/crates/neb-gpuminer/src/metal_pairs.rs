@@ -9,6 +9,14 @@ use metal_screen::RankLayout;
 mod assist;
 #[path = "metal_recovery.rs"]
 mod recovery;
+#[cfg(test)]
+#[path = "kepler_screen_replay.rs"]
+mod screen_replay;
+#[cfg(test)]
+fn check_replay_screen(scan: &PairScan, live: usize) {
+    assert!(scan.light_first.is_some(), "light Kepler pipeline unavailable");
+    assert_eq!(scan.use_light, live <= 4014, "unexpected Kepler screen");
+}
 pub(super) use recovery::Decision;
 
 pub const CAP: u32 = 1 << 22;
@@ -42,6 +50,8 @@ pub struct PairScan {
     header_cache: Option<([u8; 76], [u32; 41])>,
     pipeline: ComputePipelineState,
     first: Option<ComputePipelineState>,
+    light_first: Option<ComputePipelineState>,
+    use_light: bool,
     layout: RankLayout,
     can_triple: bool,
     output: Output,
@@ -111,10 +121,12 @@ impl PairScan {
         debug_assert!(!dedicated || split);
         debug_assert!(!can_triple || dedicated);
         let device = &s.device;
+        let optimized = can_triple && !recover && s.dataset.n() == 13_404 && is_m1_max(device);
         let mut source = [
             &format!("#define SPLIT {}\n#define EARLY {}\n", split as u8, early as u8)[..],
             &format!("#define INDIRECT {}\n#define TRIPLES {}\n", options.indirect as u8, can_triple as u8)[..],
             &format!("#define DEDICATED {}\n", dedicated as u8)[..],
+            &format!("#define OPTIMIZED_KEPLER {}\n", optimized as u8)[..],
             &format!("#define KEP1_ROW_BYTES {STRIDE}\n#define KEP1_HIDDEN_MASK {HIDDEN_MASK}\n")[..],
             BLAKE3_SHADER,
             metal_combined::COMMON_SHADER,
@@ -221,6 +233,17 @@ impl PairScan {
         } else {
             None
         };
+        let light_first = if optimized {
+            // A failed optional specialization must not disable the stock scanner.
+            library
+                .get_function("screen_kepler_light", None)
+                .and_then(|f| device.new_compute_pipeline_state_with_function(&f))
+                .map_err(|e| eprintln!("Metal light Kepler screen unavailable: {e}"))
+                .ok()
+                .filter(|p| p.thread_execution_width() == 32 && p.max_total_threads_per_threadgroup() >= 128)
+        } else {
+            None
+        };
         let counters = if recover { 4 } else { 3 };
         let records = if dedicated { SURVIVORS } else { CAP } as usize;
         Ok((
@@ -229,6 +252,8 @@ impl PairScan {
                 bitmap_builder,
                 header_cache: None,
                 first,
+                light_first,
+                use_light: false,
                 can_triple,
                 layout: if dedicated { RankLayout::Tagged16 } else { RankLayout::Tagged32 },
                 groups,
@@ -310,11 +335,12 @@ impl PairScan {
                     size.end_encoding();
                 }
                 let enc = checked_encoder(cmd)?;
-                enc.set_compute_pipeline_state(if pass == 0 {
-                    self.first.as_ref().unwrap_or(&self.pipeline)
-                } else {
-                    &self.pipeline
-                });
+                let pipeline = match pass {
+                    0 if self.use_light => self.light_first.as_ref().unwrap(),
+                    0 => self.first.as_ref().unwrap_or(&self.pipeline),
+                    _ => &self.pipeline,
+                };
+                enc.set_compute_pipeline_state(pipeline);
                 for (i, s) in slots.iter_mut().enumerate() {
                     let rows = s.rows.as_mut().ok_or("missing combined model")?;
                     let combos = rows.combos.as_mut().ok_or("missing pairs")?;
@@ -1049,6 +1075,13 @@ impl PairMiner {
                 _ => "control",
             };
             eprintln!("Metal cache variant {variant} enabled");
+        }
+        // Kepler can change density without changing the TESS pipeline or tables.
+        let scan = self.scan.as_mut().unwrap();
+        let light = live[0] <= 4014 && scan.light_first.is_some();
+        if scan.use_light != light {
+            scan.use_light = light;
+            self.audited = false;
         }
         let mut available = 1.;
         let mut settled = true;
