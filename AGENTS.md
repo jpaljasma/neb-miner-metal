@@ -31,6 +31,8 @@
 
 ## Selective combined mining
 
+- [Ordinary Kepler screening](pow/bench/results/2026-12-21-kepler-screen/README.md) adds a rejection check after draw six through 4,014 live rows on the M1 Max. Keep 128 threads and test both sides of the cutoff when changing the model or tag layout. Keep recovery separate. Compare ordered hits and completed tickets, not just screened nonces. The prepared-table replay gained 0.81% across 16 model pairs with another Metal client active.
+
 - Compare like workloads. The single-slot figures predate activation at 30,420. The combined worker needs both digests for each counted ticket. Use completed tickets and wall time, including initial setup, model changes and extranonce rolls. Keep screened nonces separate.
 - [Paired lookup replay](pow/bench/results/2026-12-13-combined-pairs/README.md) uses a Kepler pass followed by a TESS pass over packed survivors. [Warp-aggregated filtering](https://developer.nvidia.com/blog/cuda-pro-tip-optimized-filtering-warp-aggregated-atomics/) maps to one allocation per nonempty SIMD group with a prefix sum. Count repeated row draws, bound every read by the ready prefix, and keep equality and predecessor probes. Verify every submitted share on CPU.
 - An unchanged model can retain its table across headers. Changed models can share pair entries only if both packed rows match exactly. Before expanding to triples, compare the extra completed tickets with construction cost and the number of headers the table survives. Use the [example](node/crates/neb-gpuminer/examples/combined_pairs.rs) on both ordinary and end-of-range nonces.
